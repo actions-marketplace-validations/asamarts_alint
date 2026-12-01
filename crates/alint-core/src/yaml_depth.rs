@@ -200,13 +200,13 @@ impl Expansion {
 /// of a 1 MB scalar -- are rejected in well under a second without
 /// allocating). It builds NO value, so it cannot change the real parse's
 /// output. A document ayaml refuses for another reason (malformed YAML, a
-/// limit other than the alias budget) is [`Expansion::Unparsed`]: ayaml scans
-/// the whole stream before parsing, and on documents up to 4 KiB builds the
-/// tree before the visitor sees a node, while on larger documents it streams
-/// events into the visitor (so an alias bomb before a later parser error is
-/// still caught as [`Expansion::OverLimit`], and any refusal before the budget
-/// overflows leaves [`Expansion::Unparsed`]). A real bomb is ordinary scalars /
-/// sequences / maps (and tagged nodes, via `visit_enum`) and is counted.
+/// limit other than the alias budget) is [`Expansion::Unparsed`]: ayaml
+/// streams events directly into the visitor at every input size in bounded
+/// line windows, so an alias bomb before a later parser or scanner error is
+/// still caught as [`Expansion::OverLimit`], while any refusal before the
+/// budget overflows leaves [`Expansion::Unparsed`]. A real bomb is ordinary
+/// scalars / sequences / maps (and tagged nodes, via `visit_enum`) and is
+/// counted.
 #[must_use]
 pub fn expansion(text: &str) -> Expansion {
     expansion_with(text, expansion_budget(text.len()))
@@ -333,7 +333,7 @@ impl GuardScan {
             return (expansion, expanded, 0);
         }
         // Only perform the linear event scan when the total expanded tree can
-        // exceed the retained-lease threshold (`> 32 MiB` expanded bytes).
+        // exceed the retained-lease threshold (`> 16 MiB` expanded bytes).
         let threshold = crate::yaml_budget::YAML_BUDGET_THRESHOLD_BYTES
             .saturating_mul(crate::yaml_budget::EXPANSION_BYTES_PER_COST_BYTE);
         let alias_replayed = if self.has_alias && expanded > threshold {
@@ -732,6 +732,11 @@ struct Lexer<'a> {
     after_json_node: bool,
     /// How a byte order mark that starts a line reads (see [`lex`]).
     bom: Bom,
+    /// Whether content, a directive, or a BOM-prefixed document marker has
+    /// appeared in the current document, where ayaml's `owner_of` returns
+    /// `Owner::Unknown` and requires standalone plain-scalar continuations to
+    /// stay at or past the scalar's starting column.
+    saw_content: bool,
     /// The anchor names so far in this document that end in `:`, which an
     /// alias keeps whole.
     colon_anchors: std::collections::HashSet<&'a [u8]>,
@@ -757,6 +762,7 @@ impl<'a> Lexer<'a> {
             key: None,
             after_json_node: false,
             bom,
+            saw_content: false,
             colon_anchors: std::collections::HashSet::new(),
         }
     }
@@ -856,6 +862,34 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn scan_directive(&mut self) {
+        // A directive (`%YAML` / `%TAG`) runs to the end of its line.
+        self.unroll_indent(-1);
+        self.remove_simple_key();
+        self.simple_key_allowed = false;
+        self.saw_content = true;
+        while !self.is_breakz_at(0) {
+            self.advance();
+        }
+    }
+
+    fn scan_document_marker(&mut self) {
+        self.unroll_indent(-1);
+        self.remove_simple_key();
+        self.simple_key_allowed = false;
+        // In ayaml compat mode, a stream-initial BOM before `...` or `---`
+        // leaves the mark on line 0 when `owner_of` inspects previous lines,
+        // yielding `Owner::Unknown` for the next line.
+        self.saw_content =
+            self.bom == Bom::Ayaml && self.line == 0 && self.b.starts_with("\u{feff}".as_bytes());
+        // An alias keeps a final `:` only for an anchor of its own document,
+        // as ayaml forgets the names at either marker.
+        self.colon_anchors.clear();
+        for _ in 0..3 {
+            self.advance();
+        }
+    }
+
     /// Run the scanner to the end (or until `emit` returns `false`).
     fn run(mut self, mut emit: impl FnMut(Tok) -> bool) {
         loop {
@@ -877,27 +911,14 @@ impl<'a> Lexer<'a> {
             let start = self.i;
             let after_json_node = std::mem::take(&mut self.after_json_node);
             if self.col == 0 && c == b'%' {
-                // A directive (`%YAML` / `%TAG`) runs to the end of its line.
-                self.unroll_indent(-1);
-                self.remove_simple_key();
-                self.simple_key_allowed = false;
-                while !self.is_breakz_at(0) {
-                    self.advance();
-                }
+                self.scan_directive();
             } else if self.at_document_marker() {
-                self.unroll_indent(-1);
-                self.remove_simple_key();
-                self.simple_key_allowed = false;
-                // An alias keeps a final `:` only for an anchor of its own
-                // document, as ayaml forgets the names at either marker.
-                self.colon_anchors.clear();
-                for _ in 0..3 {
-                    self.advance();
-                }
+                self.scan_document_marker();
             } else if c == b'[' || c == b'{' {
                 self.save_simple_key();
                 self.flow += 1;
                 self.simple_key_allowed = true;
+                self.saw_content = true;
                 self.advance();
                 if !emit(Tok::FlowOpen(self.flow)) {
                     return;
@@ -906,11 +927,13 @@ impl<'a> Lexer<'a> {
                 self.remove_simple_key();
                 self.flow = self.flow.saturating_sub(1);
                 self.simple_key_allowed = false;
+                self.saw_content = true;
                 self.advance();
                 self.after_json_node = true;
             } else if c == b',' {
                 self.remove_simple_key();
                 self.simple_key_allowed = true;
+                self.saw_content = true;
                 self.advance();
             } else if c == b'-' && self.is_blankz_at(1) {
                 self.roll_indent(self.col);
@@ -926,6 +949,9 @@ impl<'a> Lexer<'a> {
             } else if c == b'*' || c == b'&' {
                 self.save_simple_key();
                 self.simple_key_allowed = false;
+                if c == b'*' {
+                    self.saw_content = true;
+                }
                 self.scan_anchor(c == b'*');
                 if c == b'*' && !emit(Tok::Alias) {
                     return;
@@ -937,10 +963,12 @@ impl<'a> Lexer<'a> {
             } else if (c == b'|' || c == b'>') && self.flow == 0 {
                 self.remove_simple_key();
                 self.simple_key_allowed = true;
+                self.saw_content = true;
                 self.scan_block_scalar();
             } else if c == b'\'' || c == b'"' {
                 self.save_simple_key();
                 self.simple_key_allowed = false;
+                self.saw_content = true;
                 self.scan_flow_scalar(c == b'\'');
                 self.after_json_node = true;
             } else if self.can_start_plain(c) {
@@ -950,6 +978,7 @@ impl<'a> Lexer<'a> {
             } else {
                 // A character that cannot start a token: the parser stops
                 // here. Step over it and keep scanning (never hides input).
+                self.saw_content = true;
                 self.advance();
             }
             // Every token consumes input. One that did not would be read
@@ -1102,15 +1131,17 @@ impl<'a> Lexer<'a> {
         self.advance();
         let start = self.i;
         while !self.is_blankz_at(0) && !self.is_flow_indicator_at(0) {
+            let unicode_nl_at_1 = self.b[self.i + 1..].starts_with("\u{85}".as_bytes())
+                || self.b[self.i + 1..].starts_with("\u{2028}".as_bytes())
+                || self.b[self.i + 1..].starts_with("\u{2029}".as_bytes());
             let stop = match self.at(0) {
-                b'?' => !self.is_flow_indicator_at(1),
+                b'?' => {
+                    !self.is_blankz_at(1)
+                        && !self.is_flow_indicator_at(1)
+                        && (self.flow != 0 || !unicode_nl_at_1)
+                }
                 b':' => {
-                    self.flow == 0
-                        && self.i > start
-                        && !self.is_blankz_at(1)
-                        && !self.b[self.i + 1..].starts_with("\u{85}".as_bytes())
-                        && !self.b[self.i + 1..].starts_with("\u{2028}".as_bytes())
-                        && !self.b[self.i + 1..].starts_with("\u{2029}".as_bytes())
+                    self.flow == 0 && self.i > start && !self.is_blankz_at(1) && !unicode_nl_at_1
                 }
                 _ => false,
             };
@@ -1206,7 +1237,12 @@ impl<'a> Lexer<'a> {
     /// Consumes the trailing blanks / breaks, and re-allows a simple key if it
     /// ended on a line break.
     fn scan_plain_scalar(&mut self) {
-        let min_col = self.indent + 1;
+        let min_col = if self.indent < 0 && self.saw_content {
+            self.col
+        } else {
+            self.indent + 1
+        };
+        self.saw_content = true;
         let mut leading_blanks = false;
         loop {
             if self.at_document_marker() || self.at(0) == b'#' {
@@ -1251,7 +1287,10 @@ impl<'a> Lexer<'a> {
                     in_indent = true;
                 }
             }
-            if self.flow == 0 && (self.col < min_col || (leading_blanks && indent_spaces < min_col))
+            if self.flow == 0
+                && (self.col < min_col
+                    || (leading_blanks
+                        && (indent_spaces < min_col || self.continuation_looks_like_block_start())))
             {
                 break;
             }
@@ -1259,6 +1298,38 @@ impl<'a> Lexer<'a> {
         if leading_blanks {
             self.simple_key_allowed = true;
         }
+    }
+
+    /// Whether a block plain-scalar continuation line starting at `self.i`
+    /// holds a mapping value indicator (`:` followed by blank/break/EOF before
+    /// any ` #` comment), matching ayaml's `looks_like_block_start`. Compat
+    /// continues a plain scalar onto a line starting with a BOM regardless.
+    fn continuation_looks_like_block_start(&self) -> bool {
+        if self.eof() || self.b[self.i..].starts_with("\u{feff}".as_bytes()) {
+            return false;
+        }
+        let mut idx = self.i;
+        let mut prev_blank = idx > 0 && matches!(self.b[idx - 1], b' ' | b'\t');
+        while idx < self.b.len() {
+            match self.b[idx] {
+                b'\n' | b'\r' => break,
+                b'#' if prev_blank => break,
+                b':' if idx + 1 >= self.b.len()
+                    || matches!(self.b[idx + 1], b' ' | b'\t' | b'\n' | b'\r') =>
+                {
+                    return true;
+                }
+                b' ' | b'\t' => {
+                    prev_blank = true;
+                    idx += 1;
+                }
+                _ => {
+                    prev_blank = false;
+                    idx += 1;
+                }
+            }
+        }
+        false
     }
 
     /// `yaml_parser_scan_block_scalar`: the `|` / `>` header (chomping and
@@ -1300,10 +1371,20 @@ impl<'a> Lexer<'a> {
         };
         self.block_scalar_breaks(&mut content_indent);
         let fixed_indent = content_indent.unwrap_or(0);
+        let mut seen_content = false;
         while self.col == fixed_indent && !self.eof() {
-            if fixed_indent == 0 && self.at_document_marker() {
+            // Match ayaml's compat block-scalar termination at column 0:
+            // document markers always end the scalar, a column-0 BOM always
+            // ends it, and a column-0 `#` before any content is a comment
+            // ending an empty root scalar.
+            if fixed_indent == 0
+                && (self.at_document_marker()
+                    || self.b[self.i..].starts_with("\u{feff}".as_bytes())
+                    || (!seen_content && self.at(0) == b'#'))
+            {
                 break;
             }
+            seen_content = true;
             while !self.is_breakz_at(0) {
                 self.advance();
             }

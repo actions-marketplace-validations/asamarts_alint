@@ -304,7 +304,7 @@ expect_sources "a #[path] a macro builds fails" 2 "a macro builds an attribute" 
   'macro_rules! m { ($p:literal) => { #[path = $p] pub mod x; } }
 m!("../../../outside.rs");'
 expect_sources "an allow a macro builds fails" 2 "a macro builds an attribute" \
-  'macro_rules! m { ($l:ident) => { mod hidden { #[allow($l)] pub struct U(pub ayaml::Marker); } } }
+  'macro_rules! m { ($l:ident) => { mod hidden { #[allow($l)] pub struct U(pub ayaml::Position); } } }
 m!(unnameable_types);'
 expect_sources "an attribute a macro builds after a # it is given fails" 2 \
   "a macro builds an attribute" \
@@ -709,7 +709,7 @@ mod tests;' crates/alint-core/src/extra_tests.rs 'fn t() {
 expect_sources "an allow of unnameable_types fails" 2 "an \`allow\` of unnameable_types" \
   'mod hidden {
     #[allow(unnameable_types)]
-    pub struct U { pub inner: ayaml::Marker }
+    pub struct U { pub inner: ayaml::Position }
 }
 pub fn f() -> hidden::U { todo!() }'
 root="$sandbox/no-deny"
@@ -762,8 +762,8 @@ pub use ayaml::Span as ParserSpan;'
 expect_sources "a glob re-export of a parser crate fails" 1 "\`pub use ayaml::*\` re-exports" \
   'pub use ayaml::*;'
 expect_sources "a re-export in a public module fails" 1 \
-  "extra.rs:2: \`pub use ayaml::Marker\` re-exports" 'pub mod parser {
-    pub use ayaml::Marker;
+  "extra.rs:2: \`pub use ayaml::Position\` re-exports" 'pub mod parser {
+    pub use ayaml::Position;
 }'
 expect_sources "a re-export of a parser crate itself fails" 1 \
   "\`pub use ::ayaml as parser\` re-exports" 'pub use ::ayaml as parser;'
@@ -774,7 +774,7 @@ expect_sources "a parser item in a use group fails" 1 \
   'pub use {crate::yaml::Value, ::serde_yaml::Mapping};'
 expect_sources "narrower re-exports, private uses and lookalikes pass" 0 "" \
   'pub(crate) use ayaml::Value;
-pub(super) use ayaml::Marker;
+pub(super) use ayaml::Position;
 pub (in crate::x) use saphyr::Yaml;
 use ayaml::Mapping;
 pub use crate::yaml::ayaml_from_str;

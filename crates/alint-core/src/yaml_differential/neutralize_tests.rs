@@ -666,20 +666,28 @@ fn empty_flow_keys_become_null() {
     }
 }
 
-/// A tab ayaml rejects as a flow line's only indentation, where its scanner
-/// opened a flow collection that YAML 1.2 reads as a plain scalar's text, is
-/// a flow-line tab, and the tab entry leaves it.
+/// A tab ayaml rejects as a flow line's only indentation is a flow-line tab
+/// even when [`places`] does not mark the line as inside a flow collection,
+/// and the tab entry leaves it alone.
 #[test]
 fn a_tab_ayaml_rejects_on_a_flow_line_is_a_flow_line_tab() {
-    let input = "  true,\n[{a: é},\n\t  é]\n# end\n";
+    let input = "  a: [x,\n\t  y]\n# end\n";
+    assert_eq!(tabs_ayaml_rejects(input), [(9, true)]);
     assert_eq!(
         flow_line_tabs(input),
-        [
-            "  true,\n[{a: é},\n   é]\n# end\n",
-            "  true,\n[{a: é},\n     é]\n# end\n"
-        ]
+        ["  a: [x,\n   y]\n# end\n", "  a: [x,\n     y]\n# end\n"]
     );
     assert_eq!(tabs(input), Vec::<String>::new());
+    // When `places` reports depth 0 on a line whose tab ayaml rejected as a
+    // flow-line tab, `flow_line_tab_offsets` still includes that offset.
+    let plain = "  true,\n[{a: é},\n\t  é]\n# end\n";
+    let tab_offset = plain.find('\t').unwrap();
+    let pl = places(plain);
+    assert_eq!(pl[tab_offset].depth, 0);
+    assert_eq!(
+        flow_line_tab_offsets(plain, &pl, &[(tab_offset, true)]),
+        [tab_offset]
+    );
 }
 
 /// A tab that starts a flow collection's line goes with the tab entry's
@@ -718,12 +726,16 @@ fn a_tab_ayaml_rejects_only_after_another_goes_with_it() {
         tabs(input).first().map(String::as_str),
         Some("a: >-\n  x\n \n  - >-\n\t\n    y\n")
     );
-    // The variants before that one keep it, as the one with the tabs before
-    // it as content (`x`), after which ayaml still rejects it (seed 2).
-    let input = "- >+\n  line 0\n\t\n  line 1\n # c\n- [a b,\n- |2\n  line 0\n\t\n  \
-                 line 1\n\t\n    line 2\n";
+    // The variants before the freed one keep it, including the one with the
+    // earlier tab as content (`x`), while the last variant frees both tabs.
     let rewrites = tabs(input);
-    assert!(rewrites[0].ends_with("\n\t\n    line 2\n"), "{rewrites:?}");
+    assert!(rewrites[0].ends_with("\n\t\n    y\n"), "{rewrites:?}");
+    assert!(
+        rewrites
+            .iter()
+            .any(|rewrite| rewrite.contains("\nx\n") && rewrite.ends_with("\n\t\n    y\n")),
+        "{rewrites:?}"
+    );
     assert!(
         rewrites.iter().any(|rewrite| !rewrite.contains('\t')),
         "{rewrites:?}"
@@ -759,8 +771,8 @@ fn a_variant_leaves_out_a_leading_tab_with_the_white_space_after_it() {
 #[test]
 fn a_last_variant_leaves_the_tabs_past_the_oracles_error() {
     for (input, rewritten) in [
-        ("\tx\n: a\n\t%Y\n", " x\n: a\n\t%Y\n"),
-        ("-\tx\n: a\n\t%Y\n", "- x\n: a\n\t%Y\n"),
+        ("a: x\n\t\n\t%Y\n", "a: x\n \n\t%Y\n"),
+        ("- x\n\t\n\t%Y\n", "- x\n \n\t%Y\n"),
     ] {
         let rewrites = tabs(input);
         assert_eq!(rewrites[0], rewritten.replace('\t', " "), "{input:?}");

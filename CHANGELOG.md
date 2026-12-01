@@ -41,8 +41,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Library users (`alint-core`): `baseline::BaselineEntry` gains `pub paths: Vec<String>` and
   `baseline::FingerprintedViolation` gains `pub path_free_identity: bool` (ADR-0049; prefer
   `FingerprintedViolation::from_violation` when constructing violations, #601); `StructuredExtract`
-  and `EditVerifier::Structured` gain `strict: bool` (ADR-0050 D7); and the pinned `ayaml` version
-  advances from `=0.2.2` to `=0.2.3` (#614).
+  and `EditVerifier::Structured` gain `strict: bool` (ADR-0050 D7); `yaml_budget::EXPANSION_BYTES_PER_COST_BYTE`
+  tightens from `32` to `16` alongside `ayaml 1.0.0`'s lower peak heap; and the `ayaml` dependency
+  upgrades from exact pre-1.0 pin `=0.2.2` to SemVer caret `1.0.0`.
 
 ### Security
 
@@ -185,13 +186,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Upgraded `ayaml` from `=0.2.2` to `=0.2.3`, migrated deprecated `*_with_limits` calls onto
+- Upgraded `ayaml` from `=0.2.2` through `=0.2.3` (#614) to `1.0.0` (moving from exact pre-1.0
+  pins to a SemVer caret `1.0.0` dependency), migrated deprecated `*_with_limits` calls onto
   `compat::ParseOptions::with_limits`, adopted `ayaml::Error::masked()` on redacted error paths,
   migrated `structured_fix::yaml_`, `extract::yaml_rows`, and `pinned_references` onto `ayaml`'s
   spanned event stream and native UTF-8 byte spans, and removed `saphyr` and `saphyr-parser` from
   default release builds (`saphyr` stays test-only behind `alint-core/yaml-reference`; enforced by
   `ci/scripts/yaml-reference-gate.sh` and verified by an `ayaml` vs `saphyr-parser` event-stream
-  differential check, #614).
+  differential check). With `ayaml 1.0.0`'s bounded `LineWindow` streaming parser and unified
+  direct-from-events typed decoding, peak heap across all nine `yaml_memory` shapes drops to
+  `0.27x`–`0.72x` libyaml (OpenAPI 37 KB–4.4 MB at `0.38x`–`0.39x` / `14.1`–`14.7 B/B`, down from
+  `0.58x` / `21.8 B/B`; block mappings and sequences at `0.27x`–`0.29x`, down from `0.67x`–`0.97x`),
+  and `EXPANSION_BYTES_PER_COST_BYTE` tightens from `32` to `16`.
 - Migrated `alint-lsp` from unmaintained `tower-lsp 0.20` and `tokio` to synchronous `lsp-server`
   and `lsp-types` with a dedicated full-check thread, a 4-thread 8 MiB interactive worker pool,
   unbounded outbound relay, and `$/cancelRequest` support aligned with alint's `rayon` engine,

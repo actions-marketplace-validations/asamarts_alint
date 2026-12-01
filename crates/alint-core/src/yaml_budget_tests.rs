@@ -260,7 +260,7 @@ fn a_parse_costs_its_length_or_its_expansion_s_share() {
     let scan = crate::yaml_depth::scan_guards(&plain);
     assert_eq!(scan.expansion_and_size(&plain).1, 0);
     // A few small aliases stay within the allowance.
-    let anchored = aliases_of(100, 5);
+    let anchored = aliases_of(500, 5);
     let (_, expanded) = crate::yaml_depth::scan_guards(&anchored).expansion_and_size(&anchored);
     assert!(expanded > 0 && parse_cost(anchored.len(), expanded) == anchored.len());
 }
@@ -521,9 +521,10 @@ fn producer_waits_after_dropping_shared_alias_tree_held_by_another_thread() {
 fn multi_thread_partial_holders_reenter_without_deadlock_and_retain_lease() {
     use std::sync::{Arc, Barrier};
 
-    // Budget fits two ~2.09 MiB leases (total ~4.18 MiB) but not a third parse.
+    // Budget fits two ~2.1 MiB leases (total ~4.2 MiB) but not a third parse.
     let budget = budget(5 * MIB);
-    let text: &'static str = Box::leak(aliases_of(140_000, 500).into_boxed_str());
+    let scalar_len = (2 * MIB * EXPANSION_BYTES_PER_COST_BYTE) / 500;
+    let text: &'static str = Box::leak(aliases_of(scalar_len, 500).into_boxed_str());
     let barrier = Arc::new(Barrier::new(2));
 
     let handles: Vec<_> = (0..2)

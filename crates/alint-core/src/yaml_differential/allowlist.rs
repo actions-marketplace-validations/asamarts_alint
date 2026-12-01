@@ -115,10 +115,10 @@ impl Deviation {
 /// The ayaml errors a [`Deviation`]'s trigger hides.
 pub(crate) enum Hidden {
     Nothing,
-    /// A parser error, when the trigger is a scanner error: ayaml reads the
-    /// whole stream's tokens before it parses them, so a scanner error hides
-    /// a parser error before it, which a rewrite that leaves the tokens as
-    /// they were, only moved along their line, did not make.
+    /// A parser error, when the trigger is a scanner error: a scanner error on
+    /// the current line window can hide a parser error before it, which a
+    /// rewrite that leaves the tokens as they were, only moved along their
+    /// line, did not make.
     ParserErrors,
 }
 
@@ -1032,9 +1032,11 @@ pub(crate) const LOCATIONS: &[Location] = &[
             "in block scalar header",
         ],
         places: Some(errors_about_one_character),
-        ayaml: "the character YAML does not allow, or, where it ends a tag or stands in a \
-                verbatim tag, its error about the tag, and where it follows a block scalar's \
-                indicators, the header's, which names it",
+        ayaml: "the character YAML does not allow (validated inline while scanning, so an \
+                earlier syntax or composition error can be reported before a later control \
+                character), or, where it ends a tag or stands in a verbatim tag, its error about \
+                the tag, and where it follows a block scalar's indicators, the header's, which \
+                names it",
         oracle: "line 1, column 1, with the character's byte offset in its message, since \
                  its reader checks each character before the scanner reads it",
         example: ("a: x\u{1}y\n", Entry::Value),
@@ -1065,10 +1067,9 @@ pub(crate) const LOCATIONS: &[Location] = &[
         ],
         messages: &[],
         places: None,
-        ayaml: "the node a value error is about; ayaml scans the whole stream's tokens before \
-                parsing, streams document-building errors (duplicate key, bad core tag, unknown \
-                anchor, recursive alias) with the parser, and reports typed Serde errors after \
-                the document builds",
+        ayaml: "the node a value error is about; ayaml streams bounded line windows directly \
+                into document-building (duplicate key, bad core tag, unknown anchor, recursive \
+                alias) and typed Serde decoding",
         oracle: "the first error in the input, as it builds values while it reads, at its \
                  own position for a value error (often the start of the enclosing \
                  collection)",

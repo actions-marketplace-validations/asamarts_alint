@@ -504,8 +504,8 @@ fn leading_bom_does_not_desync_the_line_one_column() {
     let refs = "*a,".repeat(50);
     let doc =
         format!("\u{feff}--- 'k: {{a: &a [{anchor}], b: [{refs}], c: \"{{{{env.HOME}}}}\"}}\n'\n");
-    // ayaml checks the whole stream's syntax before it replays an alias,
-    // so the quote that `---` leaves open on line 2 stops it first.
+    // The trailing quote on line 2 leaves an unterminated single-quoted scalar
+    // that ayaml rejects before any alias in the payload is parsed.
     assert_eq!(
         crate::yaml::ayaml_from_str::<ayaml::Value>(&doc)
             .unwrap_err()
@@ -999,13 +999,13 @@ fn a_text_ayaml_refuses_is_not_vouched_for() {
     assert_eq!(expansion("a: &a [1]\nb: *a\n"), Expansion::WithinLimit);
 }
 
-/// ayaml 0.2.2 switches to streaming deserialization above 4 KiB
-/// (`SMALL_INPUT_BYTES`), feeding [`NodeBudget`] as events arrive and falling
-/// back to building the tree on any error. Verify all five paths above 4 KiB:
-/// valid within limit, over-limit bomb, syntax error before budget ->
-/// `Unparsed`, bomb before a trailing parser error -> `OverLimit` (the
-/// `exceeded` flag survives the fallback), and a trailing scanner error ->
-/// `Unparsed` (the scanner runs whole-stream first).
+/// ayaml 1.0 streams bounded line windows directly into [`NodeBudget`] at
+/// every input size (removing the 4 KiB tree-fallback cliff) and parks
+/// prefetched scanner errors on future lines until demanded. Verify all paths
+/// above and below 4 KiB: valid within limit, over-limit bomb, parser or
+/// scanner error before budget -> `Unparsed`, and a bomb before a trailing
+/// parser or scanner error -> `OverLimit` (the budget overflow stops parsing
+/// before trailing malformed lines are demanded).
 #[test]
 fn streaming_expansion_over_four_kib_counts_and_refuses_unparsed() {
     let pad = format!("# {}\n", "p".repeat(5_000));
@@ -1034,6 +1034,15 @@ fn streaming_expansion_over_four_kib_counts_and_refuses_unparsed() {
         "parser error before budget must yield Unparsed"
     );
 
+    let scanner_error_before_budget = format!("{pad}a: &a [1]\nb: *a\nc: 'unterminated\n");
+    assert!(
+        matches!(
+            expansion_with(&scanner_error_before_budget, 500 * YAML_NODE_COST),
+            Expansion::Unparsed(_)
+        ),
+        "scanner error before budget must yield Unparsed"
+    );
+
     let bomb_then_parser_error = format!("{pad}a: &a [{anchor}]\nb: [{refs}]\nc: [1, 2}}\n");
     assert_eq!(
         expansion_with(&bomb_then_parser_error, 500 * YAML_NODE_COST),
@@ -1042,12 +1051,19 @@ fn streaming_expansion_over_four_kib_counts_and_refuses_unparsed() {
     );
 
     let bomb_then_scanner_error = format!("{pad}a: &a [{anchor}]\nb: [{refs}]\nc: 'unterminated\n");
-    assert!(
-        matches!(
-            expansion_with(&bomb_then_scanner_error, 500 * YAML_NODE_COST),
-            Expansion::Unparsed(_)
-        ),
-        "scanner error runs whole-stream first and must yield Unparsed"
+    assert_eq!(
+        expansion_with(&bomb_then_scanner_error, 500 * YAML_NODE_COST),
+        Expansion::OverLimit,
+        "streaming NodeBudget overflow before a trailing scanner error must stay OverLimit"
+    );
+
+    let small_bomb_then_scanner_error =
+        format!("a: &a [{anchor}]\nb: [{refs}]\nc: 'unterminated\n");
+    assert!(small_bomb_then_scanner_error.len() < 4 * 1024);
+    assert_eq!(
+        expansion_with(&small_bomb_then_scanner_error, 500 * YAML_NODE_COST),
+        Expansion::OverLimit,
+        "ayaml 1.0 streams below 4 KiB too, catching the bomb before a trailing scanner error"
     );
 }
 
@@ -1066,10 +1082,38 @@ fn the_literal_subtree_check_reads_as_alint_decodes_without_recursion() {
             .join()
             .unwrap()
     };
-    let deep = "- ".repeat(100_000);
-    let saphyr_deep = format!("requires:\n  alint: '0.1.0'\nvars:\n  x: &ak:---\n    {deep}x\n");
+    let deep = bomb(300);
+    // Regression: in ayaml compat mode, a column-0 `#` line before any content
+    // ends an empty root block scalar as a comment, and a column-0 BOM ends a
+    // column-0 root block scalar even after content. Neither may hide a flow
+    // bomb or alias on a later line.
+    for doc in [
+        format!("|\n#k: |\n  \n{deep}\nc: \"\"\n"),
+        format!("|\n\n# comment\n{deep}\nc: \"\"\n"),
+        format!("|\nhello\n\u{feff}{deep}\nc: \"\"\n"),
+        format!(" ---\n[: . {deep}\nc: \"\"\n"),
+        format!("\u{feff}----\n[ : ---\n|\n{deep}\nc: \"\"\n"),
+        format!("\u{feff}...\n .\n{deep}\nc: \"\"\n"),
+    ] {
+        assert!(
+            !flow_depth_within_limit_with(&doc, 200),
+            "block scalar / plain continuation termination must not hide flow bomb: {doc:?}"
+        );
+    }
+    // A column-0 `#` AFTER real content is still literal scalar text, so a
+    // deep flow bracket after it is NOT a flow bomb.
+    let literal_hash = format!("|\nhello\n# not a comment\n{deep}\n");
+    assert!(flow_depth_within_limit_with(&literal_hash, 200));
+
+    let saphyr_deep = format!(
+        "requires:\n  alint: '0.1.0'\nvars:\n  x: &ak:---\n    {}x\n",
+        "- ".repeat(100_000)
+    );
     assert_eq!(on_small_stack(saphyr_deep), Ok(true));
-    let ayaml_deep = format!("requires:\n  alint: '0.1.0'\nvars:\n  x:\n    {deep}x\n");
+    let ayaml_deep = format!(
+        "requires:\n  alint: '0.1.0'\nvars:\n  x:\n    {}x\n",
+        "- ".repeat(100_000)
+    );
     assert!(on_small_stack(ayaml_deep).is_err());
     assert_eq!(
         mapping_subtree_is_literal("requires:\n  alint: '0.1.0'\na:\tx\n", &["requires"]),

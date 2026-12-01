@@ -114,11 +114,15 @@ pub(super) fn ayaml_accepts_single_document(input: &str) -> bool {
     })
 }
 
-/// The byte offset of ayaml's parser error on `input`'s event stream, if any.
-pub(super) fn preexisting_ayaml_parser_offset(input: &str) -> Option<usize> {
+/// The kind and byte offset of ayaml's pre-existing syntax error (`Parser` or
+/// `Scanner`) on `input`'s event stream, if any.
+pub(super) fn preexisting_ayaml_syntax_error(input: &str) -> Option<(ayaml::ErrorKind, usize)> {
     let error = crate::yaml::stream_events(input).err()?;
-    (error.kind() == ayaml::ErrorKind::Parser)
-        .then(|| error_offset(input, &Err(super::ayaml_rejection(&error))))
+    let kind = error.kind();
+    matches!(kind, ayaml::ErrorKind::Parser | ayaml::ErrorKind::Scanner)
+        .then(|| {
+            error_offset(input, &Err(super::ayaml_rejection(&error))).map(|offset| (kind, offset))
+        })
         .flatten()
 }
 
@@ -429,25 +433,31 @@ pub(super) fn ayaml_points_at_a_yaml_directive_with_an_adjacent_number_sign(
 /// The oracle's error about a character its reader does not allow.
 pub(super) const ORACLE_READER_ERROR: &str = "control characters are not allowed";
 
+/// Whether `ch` is a C0 control character that neither YAML 1.2 nor the
+/// oracle allows anywhere (below U+0020 other than tab, LF and CR).
+pub(super) fn is_c0_control(ch: char) -> bool {
+    ch < ' ' && !matches!(ch, '\t' | '\n' | '\r')
+}
+
 /// Whether the oracle's error is about the character ayaml rejects: the
 /// first its reader does not allow, which it reports at line 1, column 1.
 /// Or ayaml's is about the first C0 control, other than a tab or a line
-/// break, which its reader rejects anywhere before its scanner rejects a
-/// character YAML allows only in a quoted scalar, outside one: the input
-/// then shows nothing of how ayaml reads such a character before it, about
-/// which the oracle's error may be. Otherwise the oracle's error about an
-/// earlier character, which ayaml keeps in a quoted scalar, is another.
+/// break, which ayaml rejects anywhere before a character YAML allows only
+/// in a quoted scalar, outside one: the input then shows nothing of how
+/// ayaml reads such a character before it, about which the oracle's error
+/// may be. Otherwise the oracle's error about an earlier character, which
+/// ayaml keeps in a quoted scalar, is another.
 pub(super) fn errors_about_one_character(case: &Case<'_>) -> bool {
     let Some(ayaml) = error_offset(case.input, &case.ayaml) else {
         return false;
     };
-    let control = |ch: char| ch < ' ' && !matches!(ch, '\t' | '\n' | '\r');
     match super::oracle_error_offset(case.input, &case.oracle) {
         Some(oracle) if oracle == ayaml => true,
         // The oracle's reader refuses that control too, so its error, if
         // it is the reader's, is then before ayaml's.
         Some(_) => {
-            rejects(&case.oracle, ORACLE_READER_ERROR) && case.input.find(control) == Some(ayaml)
+            rejects(&case.oracle, ORACLE_READER_ERROR)
+                && case.input.find(is_c0_control) == Some(ayaml)
         }
         None => false,
     }

@@ -308,7 +308,7 @@ impl Hash for SharedYamlKey {
 
 /// Resolve a YAML mapping key or anchored scalar into a shared, O(1)-cloneable
 /// typed key + display label, preserving custom and unknown core tags as
-/// distinct key types (matching `ayaml-0.2.3/src/resolver.rs`).
+/// distinct key types (matching `ayaml` 1.0's resolver).
 fn resolve_yaml_key(
     value: &str,
     style: ayaml::ScalarStyle,

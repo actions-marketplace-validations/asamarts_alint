@@ -15,7 +15,7 @@
 //! in place.
 //!
 //! The ratio of the two peaks must stay within each shape's regression bound,
-//! its ratio with ayaml 0.2.2 and about 10%. With
+//! its ratio with ayaml 1.0.0 plus margin. With
 //! `ALINT_YAML_MEMORY_RELEASE=1`, as the release preflight runs it, it must be
 //! within [`RELEASE_BOUND`] for every shape: ADR-0042 requires ayaml's peak
 //! heap to stay within 1.2x of libyaml's.
@@ -50,66 +50,66 @@ const MEASURED: &str = "yaml-memory-measured:";
 struct Shape {
     name: &'static str,
     /// The most ayaml's peak heap may be, as a multiple of libyaml's, in
-    /// every run: the shape's ratio with ayaml 0.2.2, measured on 2026-11-20,
-    /// and about 10%.
+    /// every run: the shape's ratio with ayaml 1.0.0, measured on 2026-12-01,
+    /// plus headroom for debug/allocator variance.
     regression_bound: f64,
     document: fn() -> String,
 }
 
-/// The shapes, each with its ratio with ayaml 0.2.2 in its bound's comment.
+/// The shapes, each with its ratio with ayaml 1.0.0 in its bound's comment.
 const SHAPES: &[Shape] = &[
-    // 0.578
+    // 0.389 (was 0.578 on ayaml 0.2.x)
     Shape {
         name: "OpenAPI, 37 KB",
-        regression_bound: 0.65,
+        regression_bound: 0.45,
         document: || openapi(40),
     },
-    // 0.583
+    // 0.379 (was 0.583 on ayaml 0.2.x)
     Shape {
         name: "OpenAPI, 1.1 MB",
-        regression_bound: 0.65,
+        regression_bound: 0.45,
         document: || openapi(1_200),
     },
-    // 0.584
+    // 0.379 (was 0.584 on ayaml 0.2.x)
     Shape {
         name: "OpenAPI, 4.4 MB",
-        regression_bound: 0.65,
+        regression_bound: 0.45,
         document: || openapi(4_800),
     },
-    // 0.673
+    // 0.292 (was 0.673 on ayaml 0.2.x)
     Shape {
         name: "block mapping of `kN: 1`, 1 MB",
-        regression_bound: 0.75,
+        regression_bound: 0.35,
         document: block_mapping,
     },
-    // 0.626
+    // 0.623 (was 0.626 on ayaml 0.2.x)
     Shape {
         name: "flow mapping of `kN: 1`, 1 MB",
         regression_bound: 0.70,
         document: flow_mapping,
     },
-    // 0.517
+    // 0.516 (was 0.517 on ayaml 0.2.x)
     Shape {
         name: "flow sequence of integers, 1 MB",
         regression_bound: 0.58,
         document: flow_sequence,
     },
-    // 0.719
+    // 0.719 (was 0.719 on ayaml 0.2.x)
     Shape {
         name: "flow sequence of `1`, 1 MB",
         regression_bound: 0.80,
         document: flow_ones,
     },
-    // 0.731
+    // 0.271 (was 0.731 on ayaml 0.2.x)
     Shape {
         name: "block sequence of `value N`, 1 MB",
-        regression_bound: 0.81,
+        regression_bound: 0.33,
         document: block_sequence,
     },
-    // 0.965
+    // 0.267 (was 0.965 on ayaml 0.2.x)
     Shape {
         name: "block sequence of words, 1 MB",
-        regression_bound: 1.07,
+        regression_bound: 0.33,
         document: block_words,
     },
 ];

@@ -11,10 +11,10 @@ and test-only reference parsers);
 until v0.25).
 
 v0.24 completes Phase 3 of [`general-linter.md`](../general-linter.md) (section 11.6), removes
-`saphyr` and `saphyr-parser` from default release builds on `ayaml 0.2.3`, replaces `tower-lsp`
-with `lsp-server` and `ignore`'s walker with an owned parallel walker, and drains all 41 open
-GitHub issues (#545 to #621) filed through v0.23.0. Plugin hosts Slice P2 (native Rust plugins and
-`alint build`) moves to v0.25 at the earliest (ADR-0048 decision 2).
+`saphyr` and `saphyr-parser` from default release builds and upgrades to `ayaml 1.0.0`, replaces
+`tower-lsp` with `lsp-server` and `ignore`'s walker with an owned parallel walker, and drains all
+41 open GitHub issues (#545 to #621) filed through v0.23.0. Plugin hosts Slice P2 (native Rust
+plugins and `alint build`) moves to v0.25 at the earliest (ADR-0048 decision 2).
 
 ## 1. Scope and issue map (41/41 issues)
 

@@ -698,8 +698,8 @@ fn value_error(rejection: &Rejection) -> bool {
     .any(|message| rejection.message.contains(message))
 }
 
-/// Whether `rejection` is one of ayaml's errors about a value, which it
-/// reports only once the whole stream's tokens are scanned.
+/// Whether `rejection` is one of ayaml's errors about a value, composition,
+/// resolution, or resource limit (as opposed to scanner/parser syntax).
 fn ayaml_value_error(rejection: &Rejection) -> bool {
     matches!(
         rejection.kind,
@@ -749,17 +749,19 @@ fn side_fairness(
         (_, Ok(_)) => Some(Fairness::Kept),
         // A syntax error the rewrite makes hides the value error, unless a
         // document-building error uncovered a second document or the exact
-        // pre-existing parser error masked by streaming value construction.
+        // pre-existing syntax error (parser or, with ayaml 1.0's streaming
+        // LineWindow, a later scanner error) masked by streaming value
+        // construction.
         (Err(before), Err(after))
             if ayaml_value_error(before)
                 && ayaml_syntax_error(after)
                 && !(before.kind != Some(ErrorKind::Serde)
                     && (after.message.contains(AYAML_SECOND_DOCUMENT)
-                        || (after.kind == Some(ErrorKind::Parser)
-                            && predicates::preexisting_ayaml_parser_offset(case.input)
-                                .is_some_and(|pre| {
-                                    place(next, side).map(moved) == Some(pre)
-                                })))) =>
+                        || predicates::preexisting_ayaml_syntax_error(case.input)
+                            .is_some_and(|(kind, pre)| {
+                                after.kind == Some(kind)
+                                    && place(next, side).map(moved) == Some(pre)
+                            }))) =>
         {
             None
         }
@@ -775,10 +777,16 @@ fn side_fairness(
         ) && next.class == Class::RejectedAtSameLocation
             && case.entry != Entry::Rule)
             .then_some(Fairness::Kept),
-        // A value error, or one about an alias, is reported where its node
-        // starts, not where the parser stopped reading.
+        // A value error, an alias error, or a multi-line implicit key error is
+        // reported where its node or key starts, not where the parser stopped
+        // reading.
         (Err(before), Err(after))
-            if before.message == after.message || value_error(after) || alias_error(after) =>
+            if before.message == after.message
+                || value_error(after)
+                || alias_error(after)
+                || after
+                    .message
+                    .contains("implicit mapping keys must be on one line") =>
         {
             Some(Fairness::Kept)
         }
@@ -1124,6 +1132,93 @@ fn after_prefix(input: &str, end: usize) -> String {
 }
 
 impl Search {
+    /// When the oracle's whole-buffer reader fails on a character neither
+    /// parser allows there (a C0 control anywhere, or a quoted-only character
+    /// outside a quoted scalar) strictly after ayaml's own error (which ayaml
+    /// 1.0's inline scanner reported before reaching that character), test the
+    /// counterfactual with later forbidden characters replaced by `x`: if ayaml
+    /// still rejects on the same line before `oracle_off` (allowing mid-line
+    /// truncation by the character to re-classify the parser error on that
+    /// line), and the unblocked case is explained (checking lines before the
+    /// error when the unblocked case agrees on location), the earlier error
+    /// and the reader's lookahead explain the case. Quoted-only characters
+    /// inside quoted scalars are untouched so `quoted-only-characters` stays
+    /// required whenever the oracle stops on one.
+    fn explain_before_later_control(&mut self, case: &Case<'_>) -> bool {
+        if !predicates::rejects(&case.oracle, predicates::ORACLE_READER_ERROR) {
+            return false;
+        }
+        let Err(Rejection {
+            location: Some((ayaml_line, _)),
+            ..
+        }) = &case.ayaml
+        else {
+            return false;
+        };
+        let (Some(ayaml_off), Some(oracle_off)) = (
+            predicates::error_offset(case.input, &case.ayaml),
+            oracle_error_offset(case.input, &case.oracle),
+        ) else {
+            return false;
+        };
+        if ayaml_off >= oracle_off {
+            return false;
+        }
+        let places = neutralize::places(case.input);
+        let forbidden_at = |at: usize, ch: char| {
+            predicates::is_c0_control(ch)
+                || (neutralize::quoted_only_character(ch) && !places[at].quoted)
+        };
+        if !case.input[oracle_off..]
+            .chars()
+            .next()
+            .is_some_and(|ch| forbidden_at(oracle_off, ch))
+        {
+            return false;
+        }
+        if self.comparisons == MAX_COMPARISONS {
+            return false;
+        }
+        let mut unblocked = String::with_capacity(case.input.len());
+        unblocked.push_str(&case.input[..oracle_off]);
+        for (rel, ch) in case.input[oracle_off..].char_indices() {
+            if forbidden_at(oracle_off + rel, ch) {
+                unblocked.push('x');
+            } else {
+                unblocked.push(ch);
+            }
+        }
+        self.comparisons += 1;
+        let (next, panicked) = compare_at(&unblocked, case.entry, case.rule);
+        let same_line_before_control = matches!(
+            &next.ayaml,
+            Err(Rejection {
+                location: Some((line, _)),
+                ..
+            }) if line == ayaml_line
+        ) && predicates::error_offset(&unblocked, &next.ayaml)
+            .is_some_and(|at| at < oracle_off);
+        if panicked
+            || !same_line_before_control
+            || oracle_error_offset(&unblocked, &next.oracle) == Some(oracle_off)
+        {
+            return false;
+        }
+        let mut branch = self.clone();
+        let explained = if next.class == Class::RejectedAtSameLocation {
+            branch.explain_before(case)
+        } else {
+            branch.explain(&next)
+        };
+        if explained {
+            branch.ids.push("non-printable-character");
+            *self = branch;
+            return true;
+        }
+        self.comparisons = branch.comparisons;
+        false
+    }
+
     /// Whether the split of `case`, which both parsers reject at different
     /// places, shows its two errors to be two (see [`Search::split`]), or, as
     /// `Err`, whether the split settles the case: the prefix and the rest
@@ -1179,6 +1274,9 @@ impl Search {
             };
             if let Some(class) = one_rejects_the_syntax(case) {
                 return self.explain(&as_class(class));
+            }
+            if self.explain_before_later_control(case) {
+                return true;
             }
             // A location class takes the two errors for one. The prefix
             // through the earlier error's line, which the parser with the
@@ -1326,7 +1424,7 @@ impl Search {
             (&prefix.oracle, &prefix.ayaml)
         };
         // Both reject the prefix's syntax at one place, and the other error is
-        // past it (ayaml scans whole-stream first). Shared value errors stay unsplit.
+        // past it. Shared value errors stay unsplit.
         let shared = prefix.class == Class::RejectedAtSameLocation
             && matches!(&prefix.ayaml, Err(rejection) if ayaml_syntax_error(rejection))
             && later_error.is_some_and(|later| later >= end);

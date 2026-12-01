@@ -1220,7 +1220,7 @@ fn a_value_error_and_a_syntax_error_at_one_place_differ() {
         );
         assert_eq!(explanation_without(&case, &[UNEXPLAINED_ENTRY]), None);
     }
-    // ayaml 0.2.2 streams parser events into value construction, so an earlier
+    // ayaml 0.2.2+ streams parser events into value construction, so an earlier
     // alias or value error stops before a later parser error that both parsers
     // reject; a control character still needs its own entry.
     let (case, _) = compare("*b\t? {", Entry::Value);
@@ -1230,11 +1230,13 @@ fn a_value_error_and_a_syntax_error_at_one_place_differ() {
         Some(vec!["values-after-syntax"]),
         "{case:?}"
     );
+    // In ayaml 1.0, `?` followed by whitespace stays in the alias name (`*b?`),
+    // so `anchor-name-characters` explains `*b?` alongside `quoted-only-characters`.
     let (case, _) = compare("*b? {'\u{7f}'-.Inf", Entry::Value);
     assert_eq!(case.class, Class::RejectedAtDifferentLocation, "{case:?}");
     assert_eq!(
         explanation(&case),
-        Some(vec!["quoted-only-characters", "values-after-syntax"]),
+        Some(vec!["quoted-only-characters", "anchor-name-characters"]),
         "{case:?}"
     );
     assert_eq!(
@@ -1264,6 +1266,114 @@ fn a_value_error_and_a_syntax_error_at_one_place_differ() {
         None,
         "{case:?}"
     );
+}
+
+#[test]
+fn inline_non_printable_characters_do_not_mask_earlier_errors() {
+    // ayaml 1.0 validates non-printable characters inline while scanning, so an
+    // earlier syntax or composition error precedes a later C0 control that the
+    // oracle's whole-buffer reader reports at 1:1. Unblocking later C0 controls
+    // explains legitimate earlier errors without ever masking a planted defect
+    // before the control or an unexplained difference on earlier lines.
+    for (input, entry, expected) in [
+        (
+            "|2x\u{1}y\n",
+            Entry::Value,
+            &["non-printable-character"][..],
+        ),
+        (
+            "*missing\nx: \u{1}\n",
+            Entry::Value,
+            &["non-printable-character"][..],
+        ),
+        (
+            "k1: &a1 \"d\\r\\u00'q''s'e9\\t\"\na b:\n- *a1\na b: {true: \"d\"\u{1f}}\n",
+            Entry::Json,
+            &["at-the-token", "non-printable-character"][..],
+        ),
+    ] {
+        let (case, panicked) = compare(input, entry);
+        assert!(!panicked);
+        assert_eq!(case.class, Class::RejectedAtDifferentLocation, "{case:?}");
+        assert_eq!(explanation(&case).as_deref(), Some(expected), "{case:?}");
+    }
+    let reject_valid: planted::Plant = |_, _, _| {
+        Err(Rejection {
+            message: "unexpected token after node".to_string(),
+            location: Some((1, 5)),
+            kind: Some(ErrorKind::Parser),
+        })
+    };
+    let (_, planted) =
+        planted::clean_and_planted("a: [1, 2] # \u{1}\n", Entry::Value, reject_valid);
+    assert_eq!(
+        planted.class,
+        Class::RejectedAtDifferentLocation,
+        "{planted:?}"
+    );
+    assert_eq!(
+        planted::planted_explanation(&planted, reject_valid),
+        None,
+        "a planted defect before a trailing C0 control must never be masked"
+    );
+    let (masked_before, _) = compare("a: ! 1\nb: |2x\u{1}y\n", Entry::Value);
+    assert_eq!(
+        explanation_without(&masked_before, &["non-specific-tag"]),
+        None,
+        "an unexplained difference before a shared error + trailing C0 control must stay unexplained"
+    );
+    // Regression cases from the 300k ayaml 1.0 differential run:
+    // 1. Anchors ending in `?` before whitespace or line breaks (`&a? `, `&? `)
+    //    keep `?` in the anchor name in ayaml 1.0 (YAML 1.2), so
+    //    `anchor-name-characters` rewrites them cleanly.
+    // 2. Mid-line C0 controls after an earlier flow opener can truncate the
+    //    line's tokens and change the parser diagnostic on the same line once
+    //    unblocked, while keeping the error on that line before the control.
+    for (input, entry, expected) in [
+        (
+            "\u{feff}&a? 1 ['s']\n",
+            Entry::Json,
+            &["anchor-name-characters"][..],
+        ),
+        (
+            "key: &? a b\u{2029}\n: |+2\n  line 0\u{85}\n  line 1\u{85}\n  \n",
+            Entry::Json,
+            &[
+                "yaml-1.2-line-breaks",
+                "anchor-name-characters",
+                "empty-implicit-key",
+            ][..],
+        ),
+        (
+            "? {}  \n \n\t,- x\u{1}y",
+            Entry::Value,
+            &["tab-as-white-space", "non-printable-character"][..],
+        ),
+        (
+            "!t ? {\nx\u{1}y,!!str 'open[\"\\U0001F600\"? [\n- -ayes",
+            Entry::Value,
+            &["indentation", "non-printable-character"][..],
+        ),
+        (
+            "null: &a1\n  <<: {}\n  true:\n    - 1e3\n    - &a2 >-\n      line 0\n\
+             *b    - .nan\u{1b}\n  <<: !e!z []\n1:\n  - &a3 !!str \n  - \"d\\\\\\u00e9\\t\"\n",
+            Entry::Value,
+            &["after-the-root-node", "non-printable-character"][..],
+        ),
+        (
+            "!<tag:x,2000:y> \n\n \n'q''s'&b !!map &a'open@~\n>1-\"\\U0001F600\"- !!str x\u{1}ya-0.0",
+            Entry::Value,
+            &[
+                "anchor-name-characters",
+                "after-the-root-node",
+                "non-printable-character",
+            ][..],
+        ),
+    ] {
+        let (case, panicked) = compare(input, entry);
+        assert!(!panicked, "{input:?}");
+        assert_eq!(explanation(&case).as_deref(), Some(expected), "{case:?}");
+    }
 }
 
 /// A lone carriage return ends a line for the predicates as it does for
@@ -1399,9 +1509,9 @@ fn a_block_scalar_error_is_ayaml_s_own_only_before_the_oracle_s() {
     }
 }
 
-/// Each syntax error message of ayaml 0.2.2, the version the workspace pins,
-/// with sample values in place of its format arguments, as compatibility
-/// mode reports it.
+/// Each syntax error message of ayaml 1.0.0, refreshed from its scanner and
+/// parser sources, with sample values in place of its format arguments, as
+/// compatibility mode reports it.
 ///
 /// The list is every string literal and `format!` template that ayaml's
 /// scanner and parser pass as an error message (to `Scanner::error_at`,

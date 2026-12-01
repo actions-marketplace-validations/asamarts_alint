@@ -2,9 +2,10 @@
 
 Status: Accepted and implemented (2026-10-19). Superseded by ayaml 0.1.2 (#510,
 [ADR-0035](../adr/0035-keep-the-early-ayaml-cutover.md)), bumped to ayaml 0.2.2 in phase 9,
-and bumped to ayaml 0.2.3 in v0.24 Phase 2 (#614, removing `saphyr` and `saphyr-parser` from
-default release builds): the decision below is the one of 2026-10-19, and the re-evaluation
-log records the move and its qualification.
+bumped to ayaml 0.2.3 in v0.24 Phase 2 (#614, removing `saphyr` and `saphyr-parser` from
+default release builds), and upgraded to ayaml 1.0.0 (`version = "1.0.0"`) ahead of v0.24.0:
+the decision below is the one of 2026-10-19, and the re-evaluation log records the move and
+its qualification.
 Tracking: [#334](https://github.com/asamarts/alint/issues/334).
 
 ## Decision
@@ -304,9 +305,9 @@ superseding ADR-0039); the parser facade below uses it as its libyaml backend.
   Markdown report with the class counts, the entries that explained each difference, and the
   allowlist.
 - **Another ayaml.** To qualify ayaml's main branch, point a `[patch.crates-io]` entry at it and
-  run the long run. Cargo applies the patch only while main's version satisfies the workspace's
-  exact pin (`=0.2.3`); once main's version moves past it, change the pin as well. A release
-  moves the pin as "Bumping ayaml" below describes.
+  run the long run. Cargo applies the patch while main's version satisfies the workspace's
+  dependency requirement (`"1.0.0"`, SemVer caret for 1.x); if main moves to a new major version,
+  update the requirement as well. Qualifying a new release follows "Bumping ayaml" below.
 
 The documented differences fall into four active groups (every ayaml defect that 0.1.2 carried is
 fixed in 0.2.2, summarized below); the report lists every entry.
@@ -336,16 +337,16 @@ fixed in 0.2.2, summarized below); the report lists every entry.
   in 0.2.2, and the four defect entries (`block-scalar-under-an-anchor`,
   `ayaml-error-without-a-place`, `document-marker-after-indented-empty-lines` and
   `anchor-name-before-a-colon-and-a-flow-indicator`) are removed from the allowlist.
-- **Error locations.** ayaml scans the whole stream's tokens before parsing, streams
-  document-building errors (duplicate key, bad core tag, alias errors) with the parser so an
-  earlier value or alias error can stop parsing before a later parser error, and reports typed
-  Serde errors after the document builds; it reports an error about an empty node where what
-  follows starts, and a character YAML does not allow where it stands; the oracle reports where
-  its look-ahead stopped, a disallowed character at line 1, column 1, and once the first document
-  ends, "more than one document" with no place. Of a rule both refuse, each may name another
-  problem: ayaml calls a null rule a unit value, which the oracle finds without `id`. alint
-  refuses a one-entry mapping in an enum's place, as the oracle does, so it no longer names the
-  variant ayaml read there.
+- **Error locations.** ayaml 1.0 streams bounded line windows (`LineWindow`) directly into
+  document building (duplicate key, bad core tag, alias errors) and typed Serde decoding while
+  validating non-printable characters inline, so errors are reported in document order rather than
+  having a later scanner or non-printable error shadow an earlier parser or composition error; it
+  reports an error about an empty node where what follows starts, and a character YAML does not
+  allow where it stands; the oracle reports where its look-ahead stopped, a disallowed character
+  at line 1, column 1 (from its whole-buffer reader), and once the first document ends, "more than
+  one document" with no place. Of a rule both refuse, each may name another problem: ayaml calls a
+  null rule a unit value, which the oracle finds without `id`. alint refuses a one-entry mapping in
+  an enum's place, as the oracle does, so it no longer names the variant ayaml read there.
 
 ## Parser facade
 
@@ -436,10 +437,10 @@ records what landed (2026-11-16: all three phases, in #530).
 
 ## Bumping ayaml
 
-The workspace pins ayaml exactly (`=0.2.3` in `[workspace.dependencies]`), because the harness
-qualifies one version. The published crates carry the same pin, so a project that depends on
-them gets that ayaml and cannot use another 0.2.x beside it, and each ayaml release needs an alint
-release before alint's users get it. To move the pin (ADR-0040 decision 2):
+While ayaml was pre-1.0, the workspace pinned it exactly (`=0.2.x`). Since ayaml 1.0.0 is
+SemVer-stable, `[workspace.dependencies]` uses a SemVer caret requirement (`"1.0.0"`) while
+`Cargo.lock` pins the exact qualified release (`1.0.0`) for alint's binary builds and CI. To
+qualify a new ayaml release (ADR-0040 decision 2):
 
 1. Change the pin and the lockfile entry, and refresh `AYAML_SYNTAX_MESSAGES` in
    `yaml_differential_tests.rs` from the new release's scanner and parser sources, as its comment
@@ -853,3 +854,39 @@ maintained libyaml fork is the lower-risk ownership boundary.
     exact repeated key (including typed, tagged, and escaped keys), added 1-based line/column
     reporting for unknown top-level keys in version 2 configs, and placed `alint lsp` config
     load and rule-build errors at their exact UTF-16 key-path ranges in `.alint.yml`.
+- **2026-12-01: pre-v0.24.0 upgrade to ayaml 1.0.0.** Upgraded `[workspace.dependencies]` from
+  `=0.2.3` to SemVer caret `"1.0.0"` (`Cargo.lock` locked to `ayaml 1.0.0`, MSRV Rust 1.88,
+  `#![forbid(unsafe_code)]`).
+  - **API & public-API gate.** Zero production code breakages (`alint-core` had already migrated off
+    the removed 0.2.x `*_with_limits` shims and `Marker` in #614); replaced synthetic `ayaml::Marker`
+    references in `ci/scripts/test-public-api-parser-gate.sh` with `ayaml::Position`.
+  - **Streaming `LineWindow` & inline non-printable validation.** `ayaml 1.0.0` replaced eager
+    whole-stream token buffering and the whole-input non-printable pre-pass with bounded `LineWindow`
+    streaming (`<= 128` logical lines / `<= 384` tokens per batch) and inline non-printable checks,
+    and unified single-document typed Serde decoding to stream directly from events at every input
+    size (removing the 4 KiB tree-fallback cliff). Updated `yaml_depth`'s streaming expansion test
+    (an alias bomb before a trailing scanner error now stops at `Expansion::OverLimit` below and
+    above 4 KiB) and the differential harness (`explain_before_later_control` for forbidden
+    characters strictly after ayaml's own earlier error, `preexisting_ayaml_syntax_error` covering
+    pre-existing `Scanner` as well as `Parser` errors masked by earlier streaming resolution errors,
+    `implicit mapping keys must be on one line` in `side_fairness`, and `compat_question_stops_name`
+    in `neutralize::tokens`). Zero new deviations added (**34 deviations**, **8 location classes**);
+    refreshed `AYAML_SYNTAX_MESSAGES` against `ayaml 1.0.0` (no unmatched syntax messages).
+  - **Depth-guard lexer parity (`yaml_depth.rs`).** Fixed four parity cases found by proptest and
+    differential testing against `ayaml 1.0.0`: column-0 block scalar termination on leading `#`
+    comments and column-0 BOMs, `looks_like_block_start` on block plain-scalar continuations,
+    BOM-prefixed `...` / `saw_content` continuation indentation, and `?` before whitespace in compat
+    anchor/alias names. Both `scanner_never_misses_what_the_parser_sees` and its BOM variant passed
+    500,000 cases each (1,000,000 cases total) with 0 failures.
+  - **Differential long runs & compare mode.** Seeds 1 to 5 (`321,987` inputs per seed, `1,609,935`
+    inputs total) passed with **0** unexplained differences, **0** panics, and **0** differences
+    only saphyr's vote explains; full workspace compare mode (`ci/scripts/yaml-compare.sh`) passed.
+  - **Memory gate & parse budget (ADR-0042, ADR-0046 decision 7).** `yaml_memory.rs` improved
+    dramatically across all OpenAPI and block shapes (constant ~19–20 KiB transient parser overhead
+    from 37 KB to 4.4 MB): OpenAPI 37 KB `0.389x` (14.7 B/B vs 37.8), OpenAPI 1.1 MB `0.379x`
+    (14.2 vs 37.4), OpenAPI 4.4 MB `0.379x` (14.1 vs 37.3), block mapping `0.292x` (10.7 vs 36.6),
+    flow mapping `0.623x` (22.2 vs 35.7), flow sequence of ints `0.516x` (17.7 vs 34.3), flow
+    sequence of `1` `0.719x` (48.8 vs 67.8), block sequence of `value N` `0.271x` (5.0 vs 18.4),
+    and block sequence of words `0.267x` (4.8 vs 18.1). Tightened per-shape regression bounds to
+    `0.33`–`0.80` and lowered `EXPANSION_BYTES_PER_COST_BYTE` in `yaml_budget.rs` from `32` to `16`
+    (14.2 B/B rounded up to a power of two).

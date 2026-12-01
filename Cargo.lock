@@ -331,9 +331,9 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "ayaml"
-version = "0.2.3"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "815269782f3815288f23f1effff6d1b66a502f24fc3ebabdf1985a727d16e598"
+checksum = "1428ad835b624bc429b98789258ed81f91709feb695e4ff1437f9d9821520ac7"
 dependencies = [
  "indexmap",
  "serde",

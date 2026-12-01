@@ -148,14 +148,13 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         &["comment-needs-white-space"],
     ),
     // The oracle's reader rejects the input at the first character it does
-    // not allow, DEL in a quoted scalar, which ayaml keeps, and ayaml at
-    // U+FFFF in a plain one: two errors. The rewrite of quoted-only
-    // characters leaves that one, which both reject, and the oracle's error
-    // is then about it (seed 1).
+    // not allow, DEL in a quoted scalar, which ayaml keeps. With ayaml 1.0's
+    // streaming LineWindow parser, ayaml rejects the earlier indentation error
+    // on line 2 before demanding line 3's U+FFFF (seed 1).
     (
         "'\u{7f}'\n  - \n--- b c---'\u{ffff}'False-",
         Entry::Value,
-        &["quoted-only-characters", "non-printable-character"],
+        &["quoted-only-characters", "indentation"],
     ),
     // A first line of a tab alone, which the oracle rejects, is a prefix
     // that the rest reads as well without (seed 1).
@@ -199,58 +198,44 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         Entry::Value,
         &["empty-implicit-key", "verbatim-non-specific-tag"],
     ),
-    // ayaml's flow-line tab error, which it gives first since it reads the
-    // stream's tokens before it parses them, hides the parser error that both
-    // give before it: two errors, not one found at two places (seed 2).
-    (
-        "- >-\n  line 0\n    line 1\n  line 2\n - [!!str [-2.5,\n  ~,\n  -2.5],\n\t  a b]\n\
-         - {a b: {null: ~,\n\t  b: true}}\n",
-        Entry::Value,
-        &["flow-line-tab-indentation"],
-    ),
+    // With ayaml 1.0's streaming LineWindow parser, earlier parser errors are
+    // reported before a trailing flow-line tab is demanded (seed 2).
     (
         "\t  null,\n{a b: [\"d\",\n\t  a b], null: 'q, true: 's'}\n",
         Entry::Value,
-        &[
-            "tab-as-white-space",
-            "flow-line-tab-indentation",
-            "after-the-root-node",
-        ],
+        &["tab-as-white-space", "after-the-root-node"],
     ),
     (
         "  - ~\n\t\n  line 0\n? [a b,{1: -2.5},\n\t  -2.5]\n:\n  - \ntrue: >2-\n  - |\n\n    \
          line 0\n  \n",
         Entry::Value,
-        &[
-            "tab-as-white-space",
-            "flow-line-tab-indentation",
-            "indentation",
-        ],
+        &["tab-as-white-space", "indentation"],
     ),
     (
         "\u{feff}\t'a b'? [1>+%\n- \u{85}<<: \n   \n\t0o17",
         Entry::Value,
-        &[
-            "byte-order-mark-starting-a-line",
-            "tab-as-white-space",
-            "flow-line-tab-indentation",
-        ],
+        &["byte-order-mark-starting-a-line", "tab-as-white-space"],
     ),
-    // ayaml keeps DEL in a quoted scalar, and rejects U+009F where its
-    // scanner reads a plain scalar that line 7 continues; the oracle's error
-    // is about DEL (seed 2).
+    // ayaml keeps DEL in a quoted scalar, and with ayaml 1.0's streaming
+    // LineWindow parser rejects the earlier indentation error on line 2 before
+    // demanding line 7's U+009F; the oracle's error is about DEL (seed 2).
     (
         "'\u{7f}'\n  - \n\n    \r\n\tNull\n'a b'\"\\U0001F600\"12:30-20o17\ta#b\n  - \"\u{9f}\"",
         Entry::Value,
-        &["quoted-only-characters", "non-printable-character"],
+        &["quoted-only-characters", "indentation"],
     ),
-    // ayaml's reader rejects a C0 control before its scanner rejects a
-    // quoted-only character outside a quoted scalar, so whether it keeps
-    // U+009F here the input does not show (bounded run).
+    // With ayaml 1.0's inline non-printable validation, ayaml rejects the
+    // earlier `@` on line 1 before reaching line 2's U+009F and C0 control,
+    // while the oracle's whole-buffer reader fails at 1:1 on U+009F and then
+    // on the C0 control (bounded run).
     (
         ", @1?a\r\n\"\u{9f}\"x\u{1}y?: \n",
         Entry::Value,
-        &["non-printable-character"],
+        &[
+            "quoted-only-characters",
+            "at-the-token",
+            "non-printable-character",
+        ],
     ),
     // A leading line of spaces and a tab, not past the parent's column,
     // after which ayaml ends the scalar and reads the line as white space,
@@ -270,12 +255,12 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         Entry::Value,
         &["tab-as-white-space"],
     ),
-    // ayaml's scanner opens a flow collection where YAML 1.2 goes on with a
-    // plain scalar, and rejects the tab on its next line (seed 2).
+    // With ayaml 1.0's streaming LineWindow parser, ayaml rejects line 2 after
+    // the root node before demanding line 3's flow-line tab (seed 2).
     (
         "  true,\n[{a: é},\n\t  é]\n# end\n",
         Entry::Value,
-        &["flow-line-tab-indentation", "after-the-root-node"],
+        &["after-the-root-node"],
     ),
     // The oracle rejects a later flow-line tab in a plain scalar, after an
     // error ayaml's first tab hides: only ayaml's tab is rewritten (seed 1).
@@ -285,13 +270,14 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         Entry::Value,
         &["flow-line-tab-indentation", "where-a-construct-opened"],
     ),
-    // A tab ayaml rejects is not white space, and the tab entry leaves it
-    // (seeds 3 and 7).
+    // A tab ayaml reads as white space precedes an indentation error on line 3;
+    // with ayaml 1.0 streaming, both parsers agree on line 3 once line 2's tab
+    // is replaced (seeds 3 and 7).
     (
         "a b: &a1 []\n\t\n  - &a2 \"d\\e\\u00e9\\t\"\n  - |+\n1:\n    line 0\n\t\n    line 1\n\
          &a3 b: .nan\n# end\n",
         Entry::Value,
-        &["tab-as-white-space", "indentation"],
+        &["tab-as-white-space"],
     ),
     (
         "key: |+\n    line 0\n    line 1\n\t\n  line 2\n\n\nk1: 18446744073709551616\n\t\n  \
@@ -376,8 +362,8 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
             "quoted-scalar-continuation-indentation",
         ],
     ),
-    // `!<!>` named as `!<!t>` is no global tag, whose rewrites would spend
-    // the search's comparisons before it reaches the explanation (seed 7).
+    // With ayaml 1.0 streaming, ayaml stops at line 3 before demanding the
+    // later flow-line tabs and `!<!>` tag (seed 7).
     (
         "null: &a1 |\n    line 0\n  line 1\n\t\n  line 2\n  \na b:\t\"d\\n\\u00e9\\t\"\n1:\n  -\n  \
          - {k1: \"\\x41\",\n\t  k1: \"\\x41\",\n\t  k1\u{feff}: \"d\",}\n  -\n    k1: \n  -\n    1\
@@ -386,8 +372,6 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         Entry::Value,
         &[
             "quoted-only-characters",
-            "flow-line-tab-indentation",
-            "verbatim-non-specific-tag",
             "tab-as-white-space",
             "after-the-root-node",
         ],
@@ -444,14 +428,14 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         Entry::Value,
         &["tab-as-white-space"],
     ),
-    // Tabs ayaml reads as white space, then one it rejects, which it still
-    // does with them as content (`x`): that variant, which keeps it,
-    // explains the case, where the one that frees it too does not (seed 2).
+    // With ayaml 1.0 streaming, ayaml stops at line 4 (`line 1` after the tab
+    // that ended `>+`) before demanding line 11's tab; with line 3's tab as
+    // content, both parsers agree on line 4 (seed 2).
     (
         "- >+\n  line 0\n\t\n  line 1\n # c\n- [a b,\n- |2\n  line 0\n\t\n  \
          line 1\n\t\n    line 2\n",
         Entry::Value,
-        &["tab-as-white-space", "indentation"],
+        &["tab-as-white-space"],
     ),
     // Once the core tags go, ayaml reports the second document it reports
     // only after the first one's values (seeds 9 and 12).
@@ -505,23 +489,20 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         &["non-printable-character"],
     ),
     // The oracle rejects the tab that starts the second line, and reads no
-    // further; ayaml reads it as white space, and rejects the `%` after the
-    // tab that starts the last line, as it would not after a space: the
-    // line would be the text of the plain scalar above it. With the first
-    // tab alone a space, the oracle finds a second document on the third
-    // line, where ayaml's parser rejects the input, after its scanner
-    // rejected the `%` (seed 8 without specials).
+    // further; with ayaml 1.0 streaming, ayaml reads it as white space and
+    // rejects line 3 after the root scalar before demanding line 5's `%YAML`
+    // (seed 8 without specials).
     (
         "\n\t-0.0|2'q''s'%YAML 1.2\n: \t18446744073709551616+11e3:a\n- -null? [\t *b\r\n\
          \t%YAML 1.2\n",
         Entry::Value,
-        &["tab-as-white-space", "at-the-token"],
+        &["tab-as-white-space", "after-the-root-node"],
     ),
     (
         "\n\t-0.0|2'q''s'%YAML 1.2\n: \t18446744073709551616+11e3:a\n- -null? [\t *b\r\n\
          \t%YAML 1.2\n",
         Entry::Json,
-        &["tab-as-white-space", "at-the-token"],
+        &["tab-as-white-space", "after-the-root-node"],
     ),
     // An empty `!!null` block scalar (which ayaml reads as null and the oracle
     // rejects) followed by a duplicate key with a non-empty `!!null` block
@@ -561,6 +542,42 @@ const FINDINGS: &[(&str, Entry, &[&str])] = &[
         Entry::Json,
         &["core-tag-on-another-kind"],
     ),
+    // Removing line 3's unquoted U+009F lets ayaml 1.0 finish scanning the flow
+    // mapping and report `implicit mapping keys must be on one line` where the
+    // key starts at 1:1 (seed 2, ayaml 1.0).
+    (
+        "{a: !!binary {b\u{2029}: 'q,\n\t  1: [1\u{80},~]},true: {<<: {a b: 'q,k1: \u{feff},\n  \t  <<: null\u{2028}\u{9f}}}, true: é\u{2029}}\n",
+        Entry::Value,
+        &["quoted-only-characters", "indentation"],
+    ),
+    (
+        "{a: !!binary {b\u{2029}: 'q,\n\t  1: [1\u{80},~]},true: {<<: {a b: 'q,k1: \u{feff},\n  \t  <<: null\u{2028}\u{9f}}}, true: é\u{2029}}\n",
+        Entry::Json,
+        &["quoted-only-characters", "indentation"],
+    ),
+    // With ayaml 1.0's streaming LineWindow, an earlier `!!int` resolution error
+    // on line 1 can mask a pre-existing later flow-line-tab scanner error on
+    // line 7; removing `!!int` uncovers that exact pre-existing scanner error
+    // (seed 3, ayaml 1.0).
+    (
+        "!!int k1: {}\nkey: |\n  line 0\n  line 1\n  line 2\na: !t {null: a b,\n\t  true: ~}\n",
+        Entry::Json,
+        &["core-tag-on-another-kind", "flow-line-tab-indentation"],
+    ),
+    // An unquoted U+009F on line 2 (disallowed by both parsers) after ayaml
+    // 1.0's cyclic-alias composition error on line 1; unblocking the later
+    // forbidden character exposes the shared line-1/line-2 syntax/alias
+    // mismatch (seed 4, ayaml 1.0).
+    (
+        "&a1 [*a1, -2.5,\n  \u{9f},]<<: \n",
+        Entry::Value,
+        &["indentation", "non-printable-character"],
+    ),
+    (
+        "&a1 [*a1, -2.5,\n  \u{9f},]<<: \n",
+        Entry::Json,
+        &["indentation", "non-printable-character"],
+    ),
 ];
 
 #[test]
@@ -570,6 +587,16 @@ fn long_run_findings_are_explained() {
         assert!(!panicked && case.class.is_difference(), "{case:?}");
         assert_eq!(explanation(&case).as_deref(), Some(*expected), "{input:?}");
     }
+    // Previously a flow-line tab difference under ayaml 0.2.x whole-stream
+    // scanning (seed 2); ayaml 1.0's streaming LineWindow parser now reports
+    // the earlier indentation error at 5:2, matching the oracle's location.
+    let (agreed, panicked) = compare(
+        "- >-\n  line 0\n    line 1\n  line 2\n - [!!str [-2.5,\n  ~,\n  -2.5],\n\t  a b]\n\
+         - {a b: {null: ~,\n\t  b: true}}\n",
+        Entry::Value,
+    );
+    assert!(!panicked);
+    assert_eq!(agreed.class, Class::RejectedAtSameLocation, "{agreed:?}");
     // A long flow key cut to 1,000 bytes would meet a key of 1,000, an
     // error the rewrite made.
     let input = format!(

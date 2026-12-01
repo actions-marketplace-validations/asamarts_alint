@@ -70,16 +70,24 @@ pub(super) fn tokens(input: &str, sigils: &[char]) -> Vec<Range<usize>> {
                 rest.char_indices()
                     .find(|(offset, ch)| {
                         let after = rest[offset + ch.len_utf8()..].chars().next();
+                        let depth = places[at + 1 + offset].depth;
+                        let yaml_blank = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+                        let unicode_nl = |c: char| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
                         ch.is_whitespace()
                             || ",[]{}".contains(*ch)
                             || (name
                                 && *ch == '?'
-                                && after.is_some_and(|after| !",[]{}".contains(after)))
+                                && after.is_some_and(|after| {
+                                    !yaml_blank(after)
+                                        && !",[]{}".contains(after)
+                                        && (depth > 0 || !unicode_nl(after))
+                                }))
                             || (name
                                 && *offset > 0
                                 && *ch == ':'
-                                && places[at + 1 + offset].depth == 0
-                                && after.is_some_and(|after| !after.is_whitespace()))
+                                && depth == 0
+                                && after
+                                    .is_some_and(|after| !yaml_blank(after) && !unicode_nl(after)))
                     })
                     .map_or(rest.len(), |(offset, _)| offset)
             };
