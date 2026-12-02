@@ -39,6 +39,7 @@ mkdir -p "$repo/target/release" "$repo/docs/benchmarks/macro/results/linux-x86_6
 cat > "$repo/target/release/xtask" <<'SH'
 #!/usr/bin/env bash
 printf 'ARGS:%s\n' "$*"
+exit "${STUB_XTASK_RC:-0}"
 SH
 chmod +x "$repo/target/release/xtask"
 printf 'version = "v0.1.0"\n' > "$repo/docs/benchmarks/ANCHOR"
@@ -69,13 +70,15 @@ awk '/^gate_baseline=/,/^ab_md=/ { if (!/^ab_md=/) print }' "$sandbox/open_pr.sh
 printf 'printf "%%s" "$gate_baseline_desc"\n' >> "$sandbox/desc.sh"
 
 run_step() {
-  local label=$1 prev=$2
+  local label=$1 prev=$2 stub_rc=${3:-0}
   rm -rf "$sandbox/tmp"
   mkdir -p "$sandbox/tmp"
   : > "$sandbox/summary.md"
+  # Run with `bash -e` to match GitHub Actions' default `/usr/bin/bash -e {0}`.
   out="$(cd "$repo" && env OUT_LABEL="$label" PREV_TAG="$prev" \
+    STUB_XTASK_RC="$stub_rc" \
     RUNNER_TEMP="$sandbox/tmp" GITHUB_STEP_SUMMARY="$sandbox/summary.md" \
-    bash "$sandbox/bench_gate.sh" 2>&1)"
+    bash -e "$sandbox/bench_gate.sh" 2>&1)"
   baseline_recorded="$(cat "$sandbox/tmp/bench-gate-baseline.txt")"
   baseline_desc="$(env PREV_TAG="$prev" RUNNER_TEMP="$sandbox/tmp" bash "$sandbox/desc.sh")"
 }
@@ -136,6 +139,22 @@ if [[ "$out" != *"--baseline "* &&
   ok "empty PREV_TAG omits --baseline and reports none in PR body"
 else
   bad "empty-PREV_TAG case failed: baseline='${baseline_recorded}' desc='${baseline_desc}' out='${out}'"
+fi
+
+# Case 6: failing xtask bench-gate (exit 1) under `bash -e` must still record
+# bench-gate.rc, emit the report + step summary + ::error annotation, and let
+# the workflow continue to publish micro benches and open the review PR.
+run_step v0.3.0 "" 1
+gate_rc="$(cat "$sandbox/tmp/bench-gate.rc" 2>/dev/null || true)"
+gate_txt="$(cat "$sandbox/tmp/bench-gate.txt" 2>/dev/null || true)"
+summary_txt="$(cat "$sandbox/summary.md" 2>/dev/null || true)"
+if [[ "$gate_rc" == "1" &&
+      "$gate_txt" == *"ARGS:bench-gate "* &&
+      "$summary_txt" == *"### bench-gate (exit 1)"* &&
+      "$out" == *"::error title=bench-gate::the release gate failed (exit 1); see the review PR"* ]]; then
+  ok "failing bench-gate (exit 1) under bash -e is captured and reported without aborting"
+else
+  bad "failing bench-gate capture failed: rc='${gate_rc}' txt='${gate_txt}' summary='${summary_txt}' out='${out}'"
 fi
 
 echo "[bench-gate-baseline-fallback] $pass passed, $fail failed"

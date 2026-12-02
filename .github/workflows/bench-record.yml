@@ -394,7 +394,7 @@ jobs:
           OUT_LABEL: ${{ steps.label.outputs.label }}
           PREV_TAG: ${{ needs.guard.outputs.prev }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           arch_dir="docs/benchmarks/macro/results/linux-x86_64"
           args=(--results "${arch_dir}/${OUT_LABEL}/results.json")
           baseline_tag=""
@@ -429,8 +429,11 @@ jobs:
           elif [ -n "$anchor" ]; then
             echo "::warning title=bench-gate::no committed results for the anchor '${anchor}'; anchor check skipped"
           fi
-          ./target/release/xtask bench-gate "${args[@]}" > "$RUNNER_TEMP/bench-gate.txt" 2>&1
-          rc=$?
+          # Capture bench-gate's exit code without aborting under GitHub
+          # Actions' default `bash -e`: a failing gate must still print its
+          # report, run the micro suite, and open the review PR.
+          rc=0
+          ./target/release/xtask bench-gate "${args[@]}" > "$RUNNER_TEMP/bench-gate.txt" 2>&1 || rc=$?
           echo "$rc" > "$RUNNER_TEMP/bench-gate.rc"
           cat "$RUNNER_TEMP/bench-gate.txt"
           {
@@ -460,7 +463,7 @@ jobs:
         env:
           PREV_TAG: ${{ needs.guard.outputs.prev }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if [ -z "$PREV_TAG" ]; then
             echo "no previous release; no same-session comparison"
             exit 0
