@@ -3624,7 +3624,7 @@
       "type": "object"
     },
     "rule_constraint": {
-      "description": "An assertion over the rows of a relation: equal values, unique keys, or a set of values per group compared with a reference group or another relation's field.",
+      "description": "An assertion over the rows of a relation: equal values, unique keys, set comparisons, foreign-key references, row or distinct-value counts, pairwise comparisons, or semantic version range satisfaction.",
       "not": {
         "anyOf": [
           {

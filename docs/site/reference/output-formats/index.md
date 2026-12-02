@@ -23,12 +23,10 @@ A single `Report` fans out to each format:
 | `gitlab` | `gitlab-codequality`, `code-quality` | GitLab Code Quality report. |
 | [`agent`](/docs/reference/output-formats/agent/) | `agentic`, `ai` | LLM-shaped JSON with a templated `agent_instruction` per violation. |
 
-<!-- alint:since=0.24 -->
 Display sanitization: `junit` escapes terminal controls, bidirectional overrides and isolates,
 zero-width characters, and astral tag characters across `<testcase>`, `<failure>`, `<error>`, and
 `<system-out>` text and attributes while normalizing bare CR to LF and stripping XML 1.0-illegal C0
 controls.
-<!-- /alint:since -->
 
 Each format is shown by example in the [quickstart](/docs/getting-started/quickstart/). The [`agent` format](/docs/reference/output-formats/agent/) has its own reference because its shape is purpose-built for AI coding agents.
 
@@ -132,14 +130,12 @@ suppresses the first findings of a fingerprint in that order, up to its count. W
 SARIF and GitLab give each finding the same value (before 0.23.0, GitLab numbered repeats in the
 order it wrote them). A run in which no fingerprint repeats is written as before.
 
-<!-- alint:since=0.24 -->
 From v0.24 (ADR-0049), baseline entries for non-hidden repeated fingerprints record an optional
 `paths` list of the visible paths they suppressed, and `baseline::apply` suppresses those paths
 before filling any remaining count in deterministic order. Adding a new visible repeat that sorts
 earlier therefore leaves unchanged baselined findings suppressed and preserves their SARIF
 occurrence fingerprints. Older baselines without `paths`, and hidden-path entries, keep count-order
 matching.
-<!-- /alint:since -->
 
 ## Baseline suppression
 

@@ -43,7 +43,9 @@ alint ships **25 bundled rulesets** compiled straight into the binary, with no n
 
 ## What they are
 
-The 25 sets fall into a few families: `oss-baseline` (the migration starting point for the archived [Repolinter](https://github.com/todogroup/repolinter)); seven **language** sets (`rust`, `python`, `node`, `go`, `java`, `php`, `dotnet`); cross-file consistency sets (`versioning`, `toolchain-pins`); a `monorepo` base with Cargo, pnpm, and Yarn workspace overlays; `ci/github-actions`; `tooling/editorconfig`; hygiene sets (`hygiene/lockfiles`, `hygiene/no-tracked-artifacts`); compliance (`compliance/reuse`, `compliance/apache-2`) and `apache/governance`; `docs/adr`; and the two agent-aware sets (`agent-context`, `agent-hygiene`). Each is a hand-curated group of rules, compiled into the binary, referenced as `alint://bundled/<name>@v1`. `alint init` scaffolds a starting config for you: it always extends `oss-baseline` and the fact-gated language sets, while policy-specific consistency/compliance/agent sets remain deliberate opt-ins.
+<!-- alint:since=0.24.0 -->
+The 25 sets fall into a few families: `oss-baseline` (the migration starting point for the archived [Repolinter](https://github.com/todogroup/repolinter)); seven **language** sets (`rust`, `python`, `node`, `go`, `java`, `php`, `dotnet`); cross-file consistency sets (`versioning`, `toolchain-pins`); a `monorepo` base with Cargo, pnpm, and Yarn workspace overlays; `ci/github-actions`; `tooling/editorconfig`; hygiene sets (`hygiene/lockfiles`, `hygiene/no-tracked-artifacts`); compliance (`compliance/reuse`, `compliance/apache-2`) and `apache/governance`; `docs/adr`; and the two agent-aware sets (`agent-context`, `agent-hygiene`). Each is a hand-curated group of rules, compiled into the binary, referenced as `alint://bundled/<name>@v1` (or `@v2` for `version: 2` sets). `alint init` scaffolds a starting config for you: it always extends `oss-baseline` and the fact-gated language sets, while policy-specific consistency/compliance/agent sets remain deliberate opt-ins.
+<!-- /alint:since -->
 
 ## Fact-gating
 
@@ -55,7 +57,6 @@ Add the sets you want to `extends:`, then tune them in your own config. A rule y
 
 ## In practice
 
-<!-- alint:since=0.23.0 -->
 Extend the OSS baseline and the Rust set, and elevate one inherited rule to an error for this repository:
 
 ```yaml
@@ -67,15 +68,12 @@ rules:
   - id: oss-readme-exists
     level: error
 ```
-<!-- /alint:since -->
 
 `alint list` shows the union of the inherited rules with your override applied; `alint check` runs the Rust rules only if the tree actually has Rust.
 
-<!-- alint:since=0.24.0 -->
 ### Version 2 bundled rulesets
 
 Starting in v0.24, bundled rulesets may also use `version: 2`, referenced as `alint://bundled/<name>@v2` (beginning with `alint://bundled/js/workspace-deps@v2` for JS/TS monorepo dependency range consistency, bringing the catalog from 24 `@v1` sets to 25 total). Adopting a `version: 2` bundled ruleset requires `version: 2` in your `.alint.yml` (a `version: 1` config cannot extend a `version: 2` source), and you can attach `as: <alias>` on the `extends:` entry to reference its exported selectors and relations (`<alias>.<name>`) from your own `constraint` rules.
-<!-- /alint:since -->
 
 ## Going deeper
 

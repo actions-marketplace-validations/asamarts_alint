@@ -210,9 +210,7 @@ Default `shebang:` is `^#!`, which only enforces presence; almost every useful c
 **Categories:** Content, Encoding
 
 Content is detected as text (magic bytes + UTF-8 validity check) — fails on binary files matched by `paths`.
-<!-- alint:since=0.24 -->
 From v0.24, detection uses an owned heuristic over the first 8 KiB covering BOMs, NUL bytes, common binary magic headers (PNG, JPEG, GIF, PDF, ZIP, GZIP, ELF, Mach-O, PE/MZ, WebAssembly), and control-byte density.
-<!-- /alint:since -->
 
 ### `file_is_ascii`
 
@@ -290,18 +288,14 @@ HCL (Terraform / Nomad / Packer) maps via `hcl-rs` 0.20 (`hcl-edit` 0.10), which
 
 JSON parsing is **JSONC-tolerant**: a `.json` file that carries `//` or `/* … */` comments or trailing commas (`tsconfig.json`, `.vscode/*.json`, and other JS/TS-ecosystem files) still parses — strict JSON is tried first (and is byte-identical), the tolerant retry only kicks in on failure, and a genuinely-malformed document still reports the strict parser's error. The same tolerance applies to the `json:` extract used by `cross_file` / `registry_paths_resolve`.
 
-<!-- alint:since=0.24 -->
 From v0.24, opt-in `strict: true` enforces strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, empty/whitespace-only files, and invalid UTF-8 / raw NUL bytes as `resource_parse` analysis failures, cache-isolated from tolerant JSONC reads) across `json_path_equals`, `json_path_matches`, `json_path_absent`, `json_schema_passes`, `key_parity`, `no_duplicate_keys`, `extract: { json: ..., strict: true }` (including `facts:`), and version 2 `entries:`/`records:`/`read:` JSON readers.
-<!-- /alint:since -->
 
 **Value-mapping caveats (all formats).** The eight formats coerce into one `serde_json::Value` tree, but their data models differ, so a rule that works on one format can behave differently on another. Nine sharp edges:
 
 - **Filter comparators are type-sensitive.** In a `$[?(…)]` filter, RFC 9535 compares by type: a numeric or boolean literal (`$[?(@.port < 1024)]`, `$[?(@.debug == true)]`) matches only a numeric / boolean value. On XML, `.properties`, INI, and **assigned** dotenv values, numeric/boolean source spellings are strings, so such a comparator matches **nothing**. A rule ported from JSON can therefore silently no-op, and a `*_path_absent` built on it can silently pass. Compare against a quoted string (`== '1024'`) or use `*_path_matches` with a regex. A dotenv bare declaration is different: it maps to `null`.
 - **`inf` / `nan` are not numbers you can match normally.** TOML (`inf` / `nan`) and YAML (`.inf` / `.nan`, with the leading dot) accept non-finite floats, but the query tree cannot represent one, so they arrive as `null` (an `equals: null` matches; a "must have a value" check passes). In YAML a bare `nan` / `inf` (no dot) is just the string `"nan"` / `"inf"`. HCL does NOT error on them either: it keeps them as the opaque expression strings `${inf}` / `${nan}`. JSON has no such literal.
 - **Duplicate keys differ.** A key repeated within one scope: JSON / YAML / dotenv / `.properties` keep the **last** (earlier ones are invisible); TOML and HCL **reject the file** as a parse error (in HCL, identical attribute or object keys are rejected, though an identifier key `a = 1` and a quoted expression key `"a" = 2` in the same object literal remain distinct AST keys that resolve last-wins in the JSON tree); XML and INI collect them into a **document-order array**. A "detect duplicate key" rule is only expressible on the latter two pairs.
-<!-- alint:since=0.24 -->
   From v0.24, use [`no_duplicate_keys`](#no_duplicate_keys) to detect duplicate keys directly across YAML, JSON/JSONC, dotenv, `.properties`, INI, TOML, and HCL (including mixed identifier/quoted/parenthesized HCL object keys).
-<!-- /alint:since -->
 - **Empty value is `null` vs `""`.** An empty leaf is `null` in XML (`<a/>`) and YAML (`a:`), but `""` in JSON / TOML / dotenv / INI / `.properties`. A dotenv bare declaration (`A`) is also `null`, while the assigned forms `A=` and `A=""` are `""`. A "must be non-empty" check must account for the format and, for dotenv, both declaration states.
 - **A TOML date/time is an object, not a string.** `a = 1979-05-27` maps to a magic-key object `{"$__toml_private_datetime": "1979-05-27"}` (a serde-internal shape), so a `toml_path_equals` / `_matches` on a date field silently will NOT match a plain string value — query `$['a']['$__toml_private_datetime']`, or store the date quoted. YAML's `2002-12-14` is the plain string `"2002-12-14"`.
 - **Large / based numbers diverge.** An integer outside `i64` (`> i64::MAX` or `< i64::MIN`; for positive integers, beyond `u64::MAX` in JSON and HCL) becomes a lossy IEEE-754 `f64` in JSON and HCL (`hcl-edit` 0.10+, with values outside finite `f64` range failing parsing as `resource_parse`) but a parse error in YAML / TOML. A JSON number outside the finite IEEE-754 `f64` range (for example `1e400`) fails parsing for the entire JSON file with a `resource_parse` analysis failure across every JSON-reading rule and selector surface (`json_path_*`, `json_schema_passes` target and schema JSON, `key_parity` on JSON, `cross_file` / `file_graph` / `registry_paths_resolve` `extract: { json: ... }`, `scope_filter` manifest extraction, and version 2 `read: { json: ... }` / `entries: { format: json, at: ... }`), even when the rule only reads keys or other members of the document; under `facts:` `file_content_matches` with `extract: { json: ... }`, a parse failure evaluates to `false`. TOML parses `0x1F` / `0o17` / `0b101` / `1_000` (underscores included) as numbers; YAML parses the base prefixes (`0x1F` -> 31, `0o17`, `0b101`) but keeps an underscored `1_000` as the string `"1_000"`; HCL **rejects** non-decimal literals like `0x1F` / `1_000` as parse errors; the stringly formats keep every such literal as a string.
@@ -356,9 +350,7 @@ Each schema-validation mismatch becomes one policy violation, with the failing i
 
 Check-only — fixing schema violations is a "the user knows what value belongs there" problem, not alint's.
 
-<!-- alint:since=0.24 -->
 From v0.24, pass `strict: true` to enforce strict RFC 8259 JSON parsing on JSON targets (rejecting `//`/`/* */` comments, trailing commas, leading UTF-8 BOM, and empty/whitespace-only files as `resource_parse` analysis failures). `strict: true` is rejected at load time when `format:` is explicitly non-JSON; the same `strict: true` option is also supported on `json_path_equals`, `json_path_matches`, `json_path_absent`, `key_parity`, `no_duplicate_keys`, `extract: { json: ..., strict: true }`, and version 2 `entries:`/`records:`/`read:` JSON readers.
-<!-- /alint:since -->
 
 ### `no_duplicate_keys`
 
@@ -671,7 +663,7 @@ jobs:
       - name: alint check
         env:
           ALINT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        uses: asamarts/alint@465e70c48ec13774c8cb3bb58856b58b71e3a93d # v0.23.0
+        uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
 ```
 
 ### `git_commit_signed_off`
@@ -892,9 +884,7 @@ As with `generated_file_fresh`, the optional `workdir` (the child's working dire
 
 For every matching directory / file, evaluate a nested `require:` block with the entry as context. Template tokens (`{dir}`, `{stem}`, `{ext}`, `{basename}`, `{path}`, `{parent_name}`) expand against each match. `select:` is a single glob or a list with `!`-prefixed excludes (e.g. `["src/*", "!src/internal"]`).
 
-<!-- alint:since=0.24 -->
 From v0.24, `{path}` and `{dir}` always render with `/` separators on every platform (including Windows), so messages, rendered globs, and baseline fingerprints agree across operating systems.
-<!-- /alint:since -->
 
 **`when_iter:` — per-iteration filter.** Optional expression in the `when:` grammar, with one extra namespace: `iter.*` references the entry currently being iterated. Iterations whose verdict is false are skipped before any nested rule is built — the canonical use case for monorepos shaped like Cargo / pnpm / Bazel workspaces.
 
@@ -912,11 +902,11 @@ The `iter` namespace exposes:
 
 `when_iter:` composes with the rule's outer `when:` (whole-rule gate, evaluated once) and with each nested rule's `when:` (which now also sees the same `iter.*` context). Same field is available on `for_each_file` and `every_matching_has`.
 
-**Token values are literal paths.** When a token expands into a nested option that alint compiles as a glob (`paths:`, and per kind options such as `dir_contains`'s `select` / `require`, `dir_only_contains`'s `select` / `allow`, `unique_by`'s `select`, `pair`'s `primary`, or a nested `for_each_*`'s own `select`), its value is glob-escaped, so a directory named `app/[slug]` or `pkgs/*` matches only itself rather than acting as a character class or wildcard. The template text around the token keeps its glob meaning (`"{path}/*.tsx"`). Options that are regexes (`for_each_match`'s `select`, `pattern`) or literal paths (`pair`'s `partner`) receive the value unescaped. Messages show the real path, not its escaped form.
-
-<!-- alint:since=0.24 -->
-From v0.24, syntax-aware escaping extends to every syntax-bearing nested option: regex options (`pattern`, `shebang`, `for_each_match`'s `select`, `*_path_matches`'s `matches`, `scope_filter` regex extractors, etc.) are regex-escaped (including whitespace for `(?x)` patterns); `JSONPath` options (`*_path_*`'s `path`, `extract.*`, `exclude_query`) quote or escape values inside string literals, dot-members, and `match()`/`search()` I-Regexp arguments; `when_iter:` and nested `when:` expressions escape strings, `iter.has_file(...)` globs, and `matches` regexes; `key_parity`'s `ignore_keys` escapes bracketed segments and bracket-quotes punctuation; keyword-bearing path options (`registry_paths_resolve.base`) prefix `./` if a token expands to a reserved keyword; and `file_graph` / `scope_filter` `derive_target.to` replacement templates double `$` in substituted values. Literal path and text options (`pair`'s `partner`, `cross_file`'s `file`, `message`) remain unescaped.
+<!-- alint:since=0.24.0 -->
+**Token values are literal paths.** When a token expands into a nested option that alint compiles as a glob (`paths:`, and per kind options such as `dir_contains`'s `select` / `require`, `dir_only_contains`'s `select` / `allow`, `unique_by`'s `select`, `pair`'s `primary`, or a nested `for_each_*`'s own `select`), its value is glob-escaped, so a directory named `app/[slug]` or `pkgs/*` matches only itself rather than acting as a character class or wildcard. The template text around the token keeps its glob meaning (`"{path}/*.tsx"`). Messages show the real path, not its escaped form.
 <!-- /alint:since -->
+
+From v0.24, syntax-aware escaping extends to every syntax-bearing nested option: regex options (`pattern`, `shebang`, `for_each_match`'s `select`, `*_path_matches`'s `matches`, `scope_filter` regex extractors, etc.) are regex-escaped (including whitespace for `(?x)` patterns); `JSONPath` options (`*_path_*`'s `path`, `extract.*`, `exclude_query`) quote or escape values inside string literals, dot-members, and `match()`/`search()` I-Regexp arguments; `when_iter:` and nested `when:` expressions escape strings, `iter.has_file(...)` globs, and `matches` regexes; `key_parity`'s `ignore_keys` escapes bracketed segments and bracket-quotes punctuation; keyword-bearing path options (`registry_paths_resolve.base`) prefix `./` if a token expands to a reserved keyword; and `file_graph` / `scope_filter` `derive_target.to` replacement templates double `$` in substituted values. Literal path and text options (`pair`'s `partner`, `cross_file`'s `file`, `message`) remain unescaped.
 
 **A value is substituted once.** The outermost iteration substitutes every token of the rules
 nested in it, and the value it inserts is text: a file or directory name that spells a token,
@@ -946,9 +936,7 @@ Every direct-child file of a directory matching `select:` must match at least on
 
 No two files matching `select` may share the value of `key` (a path template; tokens `{path}`/`{dir}`/`{basename}`/`{stem}`/`{ext}`/`{parent_name}`). Catches basename collisions across subdirectories. With `case_insensitive: true` the key is folded to lowercase before grouping, so `README.md` and `readme.md` collide — the case-insensitive-filesystem hazard (Windows / macOS).
 
-<!-- alint:since=0.24 -->
 From v0.24, `{path}` and `{dir}` always render with `/` separators on every platform (including Windows), so rendered `key` values and baseline fingerprints agree across operating systems.
-<!-- /alint:since -->
 
 ### `key_parity`
 
@@ -962,21 +950,20 @@ In a rule nested under `for_each_file`, `for_each_dir` or `every_matching_has`, 
 
 A missing reference or literal peer, an unparsable reference or peer, and a `peers` glob that matches no file are fail-loud analysis outcomes, never a pass; a peer with no keys reports every reference key as missing. `allow_missing_peers: true` turns an absent peer (a literal `peers` path that does not exist, or a glob that selects nothing) into an informational note, for a file such as `.env` that exists on developer machines but not in CI; a missing reference still fails. Findings quote keys only, never values. The kind has no fix: inserting missing keys waits for the generic edit plan. Under `--changed` the rule is skipped only when neither the reference nor a peer changed, and otherwise evaluates over the full index; a rule with a literal peer runs whenever anything changed, because Git does not report edits to an ignored file such as `.env`.
 
-<!-- alint:since=0.24 -->
 From v0.24, under `strip_root: true`, an empty object root (`fr: {}`, `{"fr": {}}`, or TOML `[fr]` / `fr = {}`) is treated as an empty locale with zero keys, a null root (`fr:` or `{"fr": null}`) names `null` explicitly, an array root (`fr: []`, `{"fr": []}`, or `[[fr]]`) names `array` explicitly, and top-level non-object files (`null`, arrays, scalars) fail loudly instead of passing as empty locales. Optional `strict: true` enforces strict RFC 8259 JSON parsing on JSON reference and peer files (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; refused at load time when `format:` or the reference extension is non-JSON). Emitted findings per `key_parity` rule are bounded by `limits.findings_per_rule` (default `10,000`), past which remaining findings are omitted and one non-baselinable analysis failure names the cap, and decoded key paths per file are bounded by `limits.key_path_bytes_per_decode` (default 32 MiB). Both limits can be raised in a top-level `.alint.yml` under `limits:`.
-<!-- /alint:since -->
 
 ### `constraint`
 
 **Categories:** Cross-file
 
-An assertion over the rows of a relation: equal values, unique keys, or a set of values per group compared with a reference group or another relation's field. Version 2 only, and experimental as `version: 2` is: a config of `version: 1` that uses it is refused at load with an error that names version 2, and its syntax may change before a release declares version 2 stable (v0.24 at the earliest). See [Version 2](/docs/configuration/version-2/) for selectors and relations.
+<!-- alint:since=0.24.0 -->
+An assertion over the rows of a relation: equal values, unique keys, set comparisons, foreign-key references, row or distinct-value counts, pairwise comparisons, or semantic version range satisfaction. Version 2 only, and experimental as `version: 2` is: a config of `version: 1` that uses it is refused at load with an error that names version 2, and its syntax may change before a release declares version 2 stable (v0.25 at the earliest). See [Version 2](/docs/configuration/version-2/) for selectors and relations.
 
-A rule takes `input:`, the relation it reads (a name, bare or qualified by an `extends:` alias as `deps.ranges`, or an inline relation written as a relation under `relations:` is, whose values may not read the environment), and `assert:`, which holds exactly one of `equal`, `unique` and `set`. An optional key written as null (`equal:` with no value) is refused, never read as left out. It takes the common keys `id`, `level`, `message`, `when`, `policy_url` and `sensitive`, but no `paths:` and no `scope_filter:`: the selectors of its relation pick what it reads. It cannot be nested under a `for_each_*` kind's `require:`, it has no fix, and under `--changed` it runs when a changed path is one its selectors read (see below), then judges the whole repository. Every field it names (and every `{{row.FIELD}}` in its `message:`) must be a field of the relation, and a literal must be a string, or a boolean for a field that can hold one; a number cannot be written as a literal (YAML does not keep the text it is written with), and null matches nothing.
+A rule takes `input:`, the relation it reads (a name, bare or qualified by an `extends:` alias as `deps.ranges`, or an inline relation written as a relation under `relations:` is, whose values may not read the environment), and `assert:`, which holds exactly one of `equal`, `unique`, `set`, `reference`, `count`, `compare`, and `satisfies`. An optional key written as null (`equal:` with no value) is refused, never read as left out. It takes the common keys `id`, `level`, `message`, `when`, `policy_url` and `sensitive`, but no `paths:` and no `scope_filter:`: the selectors of its relation pick what it reads. It cannot be nested under a `for_each_*` kind's `require:`, it has no fix, and under `--changed` it runs when a changed path is one its selectors read (see below), then judges the whole repository. Every field it names (and every `{{row.FIELD}}` in its `message:`) must be a field of the relation, and a literal must be a string, or a boolean for a field that can hold one; a number cannot be written as a literal (YAML does not keep the text it is written with), and null matches nothing.
+<!-- /alint:since -->
 
 Values compare by their type and their text: a number by its lexeme (`1.0` is not `1`), and a path or path token as a string. Null, and a missing value, match nothing. A message calls a value a `read:` matched nothing `missing`, and a null `null`, in every family. With a `union:` input, the message names the part that read nothing, by its place and its query (`` `relations.node-pins.union[2]`, `read.json: $.volta.node` ``); when that part's relation reads the environment or the field is `sensitive`, it names the place alone. A key, group or membership comparison between two types (a number against a string) is an analysis failure that names both rows, never a silent non-match, and so is a null `group_by:` value; in `equal`, values of two types differ, and the finding shows both types. A relation that fails to evaluate gives the rule its analysis failures, never a pass, and so does one that reaches a relation limit (see [Version 2](/docs/configuration/version-2/#limits-in-this-release) for the limits and their values).
 
-<!-- alint:since=0.24 -->
 From v0.24, `constraint` rules also enforce the per-decode `key_path_bytes_per_decode` limit (default 32 MiB) and the per-rule `findings_per_rule` cap (default `10,000`, emitting one non-baselinable analysis failure after capping emitted findings), both configurable via top-level `limits:`. Relations also gain:
 - Optional `bound:` fields: `{ source: "bound: <JSONPath>", optional: true }` (default `on_missing: skip`, skipping resources that lack the bound path and excluding them from path-token `resource_groups`; or `on_missing: missing`, keeping rows with a missing cell; multi-match and non-scalar results still fail loud).
 - Array-of-objects extraction (`records:`): `records: { format: json | yaml | toml, at: <JSONPath or list> }` emits one row per matched object element, read with `record: <JSONPath>` (or `{ source: "record: <JSONPath>", optional: true }`), preserving exact source spans and numeric lexemes for object members (scalar elements inside nested arrays match `bound:`'s rules: numbers fail loud and strings/booleans carry no span; YAML aliases, `<<:` merges, and multi-document streams remain unsupported, matching `entries:`).
@@ -990,7 +977,6 @@ From v0.24, `constraint` rules also enforce the per-decode `key_path_bytes_per_d
   - **`satisfies`:** semantic version range satisfaction (`version:` or `version_literal:`, `range:` or `range_literal:` with at least one input field, `dialect?: node | cargo | pep440-basic` defaulting to `node`, `include_prerelease?: bool` defaulting to `false`). Evaluates offline with bounded pure-Rust parsing, fails loud on `Null`/`Missing`/non-string/unparseable values (rejecting PEP 440 epochs/post/dev/`===`), propagates `version <-> range` sensitivity bidirectionally, and anchors findings at the version cell (or range cell when using `version_literal:`) with a related location on `range`.
 - Orthogonal multi-field `group_by: [F1, F2, ...]` across `equal`, `set`, and `count` (1-element `group_by: [F]` keeps byte-identical `baseline_key` to `group_by: F`).
 - Bundled `version: 2` rulesets (`alint://bundled/<name>@v2`, such as `alint://bundled/js/workspace-deps@v2`) are supported from `version: 2` configs (including `as:` aliases); `version: 2` remains experimental until v0.25 at the earliest.
-<!-- /alint:since -->
 
 #### `equal`
 
@@ -1014,7 +1000,6 @@ A group is the rows that share a `G` value. When `G` is a `path` field or a path
 
 `plurals: cldr` collapses CLDR plural groups before comparing, as `key_parity` does: `F` must be an `entry.path` field (with no transform but `strip-root`), and each comparison of a group with the reference group merges nested CLDR objects (`inbox: { one, other }`), then i18next siblings (`items_one`, `items_other`), decided over the two groups together. A merged value is the group's key path, at its `other` member, or at its first member when it has no `other`. It takes a `{ group: }` target only.
 
-<!-- alint:since=0.24 -->
 From v0.24:
 - **Multi-field `group_by:`, per-group cross-relation targets, and inline `values:` targets:** `group_by:` accepts a single field or a non-empty list `[F1, F2, ...]` (matching scalar or tuple literals in `{ group: ... }` and `groups:`). Cross-relation targets `{ relation: R, field: F2 }` accept optional `group_by:` of matching arity (plus `all_target_groups: true` on `equal_to:` to report missing values for target groups absent from the input). All three `set` modes also accept inline literal sets `{ values: [<string or bool>, ...] }`.
 - **Target-file placement:** when `set` reports a missing value against a same-relation `{ group: ... }` target and single path-token `group_by:` (`parent_name`, `dir`, `basename`, `stem`, `ext`), alint anchors the finding at the unique structural counterpart file in the target group whose non-token path components match the reference row's file (for example `locales/fr/errors.json` for a key missing from `locales/en/errors.json`), falling back to the group's first file when no unique counterpart exists or for cross-relation `{ relation: R, field: F }` targets; baseline fingerprints remain path-free and unchanged.
@@ -1036,7 +1021,6 @@ From v0.24:
 #### `satisfies`
 
 `assert: { satisfies: { version: F | version_literal: "1.2.3", range: R | range_literal: "^1.0.0", dialect?: node | cargo | pep440-basic, include_prerelease?: bool } }`: verifies each row's semantic version satisfies a version range offline with bounded pure-Rust parsing (at least one of `version:` or `range:` must be an input field). Defaults to `dialect: node` and `include_prerelease: false` (prereleases match only when an explicit comparator in the same clause shares the exact `(major, minor, patch)` tuple with a prerelease tag). Fails loud on `Null`, `Missing`, non-string, or unparseable versions/ranges (including unsupported PEP 440 epochs, post/dev releases, local versions, and `===`).
-<!-- /alint:since -->
 
 #### Findings and baselines
 
@@ -1062,9 +1046,7 @@ The changed paths are the ones Git reports, so several kinds of change that can 
 
 For every file or directory matching `select:`, every nested rule under `require:` must be satisfied. Lightweight sibling of `pair` that iterates both file and directory entries. `select:` is a single glob or a list with `!`-prefixed excludes (e.g. `["packages/*", "!packages/internal"]`).
 
-<!-- alint:since=0.24 -->
 From v0.24, `{path}` and `{dir}` always render with `/` separators on every platform (including Windows), so messages, rendered globs, and baseline fingerprints agree across operating systems.
-<!-- /alint:since -->
 
 ---
 
@@ -1105,15 +1087,11 @@ Output is drained while the child runs (a child writing more than a pipe buffer 
 
 ## Fix operations
 
-<!-- alint:since=0.23.0 -->
 Every `fix:` block uses one of these ops (each op also accepts an optional `applicability: safe | unsafe` override). See [ARCHITECTURE.md](https://github.com/asamarts/alint/blob/main/docs/design/ARCHITECTURE.md#fix-operations) for the full cross-reference of which op pairs with which rule kind.
-<!-- /alint:since -->
 
 **Path-only** (ignore `fix_size_limit`):
 
-<!-- alint:since=0.23.0 -->
 - `file_create: {content?, content_from?, path?, create_parents?}`
-<!-- /alint:since -->
 - `file_remove: {}`
 - `file_rename: {}` (target derived from rule config)
 - `dir_create: {}`
@@ -1124,10 +1102,8 @@ Every `fix:` block uses one of these ops (each op also accepts an optional `appl
 
 **Content-editing** (skipped on files over `fix_size_limit`; default 1 MiB, `null` disables the cap):
 
-<!-- alint:since=0.23.0 -->
 - `file_prepend: {content?, content_from?}`
 - `file_append: {content?, content_from?}`
-<!-- /alint:since -->
 - `file_trim_trailing_whitespace: {}`
 - `file_append_final_newline: {}`
 - `file_normalize_line_endings: {}` (target read from parent rule)
@@ -1135,9 +1111,7 @@ Every `fix:` block uses one of these ops (each op also accepts an optional `appl
 - `file_strip_zero_width: {}`
 - `file_strip_bom: {}`
 - `file_collapse_blank_lines: {}` (max read from parent rule)
-<!-- alint:since=0.23.0 -->
 - `replace: {replacement, pattern?}` (pattern from parent rule, or required `pattern` for the 8 `*_path_matches` kinds) — located, one splice per match
-<!-- /alint:since -->
 - `set_value: {}` (value from the rule's `equals:`) — for the `*_path_equals` kinds
 - `remove_value: {}` (target from parent rule) — for the `*_path_absent` kinds
 - `sync_from: {}` (source + relation from parent rule) — for `cross_file`
@@ -1580,9 +1554,7 @@ At load time, alint walks the tree (respecting `.gitignore` + `ignore:`), picks 
 ### Restrictions (MVP)
 
 - Only the root config sets `nested_configs: true`. Nested configs can't spawn further nesting.
-<!-- alint:since=0.23.0 -->
 - Nested configs can only declare `version:`, optional `requires:`, and `rules:` — `extends:`, `facts:`, `vars:`, `ignore:`, `respect_gitignore:`, `fix_size_limit:`, `nested_configs:`, `allow_out_of_root:`, `baseline:`, `trusted_extends:`, `templates:`, and `limits:` are root-only and rejected at load time.
-<!-- /alint:since -->
 - Every rule in a nested config must have a path-like scope field (`paths`, `select`, or `primary`). Rules without any (e.g. `no_submodules`, which is hardcoded to repo root) can't be nested.
 - The regex `select:` of `for_each_match` and `ordered_block` is a line selector, not a path, so it is not prefixed; their `paths:` is.
 - Kinds whose selectors can't be confined to a subdirectory are rejected in nested configs, including inside a `require:` block and when the kind comes from a root template through `extends_template:`: `cross_file` (and `cross_file_value_equals`), `registry_paths_resolve`, `file_graph`, `pair_hash`, `pair_changed_together`, `changeset_requires_path`, `git_no_denied_paths`, and the `git_commit_*` kinds. Declare them in the root config.
