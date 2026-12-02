@@ -7,5 +7,5 @@
 #
 # To accept a deliberate cost, bump `version` in a reviewed commit and say why
 # in `reason`. Earlier anchors and reasons are in this file's git history.
-version = "v0.23.0"
-reason = "accept deliberate v0.23.0 security confinement, ADR-0047 fingerprint ordering, and version: 2 / ayaml 0.2.2 costs (bench-record #619, run 44972684089); also restores a non-RESET macro anchor after v0.21.0's r2/r4 workload resets (nested-rule optimization tracked in #620)"
+version = "v0.24.0"
+reason = "accept v0.24.0 widened S4 monorepo globs (node.yml **/src/**, python.yml **/pyproject.toml; S4 100k full +10.9% min_ms while S1/S2/S3/SFIX are flat or faster), fixed fix_throughput/trim_trailing_whitespace bench harness (dry_run=false real writes + .with_spec), and deliberate run_for_file FileStructuredCache/#596 cap overhead (+3.6k Ir); v0.24.0's output_formats/*/markdown micro-det regression was already fixed to -17.27%..-33.02% in #684 (bench-record #686, run 46955061662)"
