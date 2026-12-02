@@ -6,6 +6,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-02
+
+v0.24.0 completes Phase 3 of the general-linter program, finishes the pure-Rust YAML transition
+on `ayaml` 1.0.0 with `saphyr` removed from default release builds, replaces `ignore`'s walker
+and `tower-lsp` with owned synchronous implementations, and drains the v0.23 security, parity,
+and supply-chain backlog. Experimental `version: 2` configurations (soaking through v0.24 ahead of
+v0.25 stabilization) gain `reference` foreign keys, unified `count`, orthogonal multi-field
+`group_by`, pairwise `compare`, offline `satisfies` SemVer range checks, `records:` array-of-objects
+extraction, parameterized transforms, optional `bound:` fields, `{{value}}` message templates,
+and bundled `version: 2` rulesets (shipping `alint://bundled/js/workspace-deps@v2`); `version: 1`
+and `version: 2` also gain `no_duplicate_keys` (canonical kind #105 across 8 formats) and opt-in
+`strict: true` RFC 8259 JSON parsing. Upgrading `ayaml` to `1.0.0` lowers YAML peak heap to 0.27x
+to 0.72x libyaml across all nine shapes alongside a bounded shared structured-tree cache, retained
+alias leases, and span-accurate YAML/LSP config diagnostics. The owned parallel walker retires
+ADR-0045's per-directory stat allowance while skipping unreadable parent ignore files with a
+warning, `alint-lsp` drops 19 async crates on `lsp-server`, `hcl-rs 0.20` raises the HCL cap to
+4 MiB without a dedicated parse thread, and supply-chain cleanups upgrade `roxmltree 0.21.2` and
+`url 2.5.9` while removing `directories` (and the sole MPL-2.0 exception), `content_inspector`,
+`java-properties`/`encoding_rs`, and `node-tar`.
+
 ### Upgrading from 0.23
 
 - Windows users with baselines containing `for_each_file`, `for_each_dir`, `every_matching_has`, or
@@ -253,6 +273,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   properties, Android strings XML, `.resx`, and version 2 `entries:` (`leaves: true`) (#596, #569).
 - Documented the finite IEEE-754 `f64` number-range limit (`1e400` fails parsing for the whole
   JSON file) across all JSON-reading rule kinds and version 2 JSON readers (#564).
+- Refined bundled `version: 1` rulesets for monorepos and false-positive accuracy (#672):
+  `oss-baseline@v1`'s `oss-no-trailing-whitespace` excludes `**/*.md` (preserving CommonMark
+  two-space hard line breaks); `python@v1`, `go@v1`, `rust@v1`, and `node@v1` match nested
+  monorepo manifests (`**/pyproject.toml`, `**/go.mod`, `**/Cargo.toml`, `**/package.json`) and
+  nested `**/src/**` / `**/lib/**` Node sources; `dotnet@v1` uses recursive descent
+  (`$.Project.PropertyGroup..Nullable` / `..ManagePackageVersionsCentrally`) for multi-group
+  `.csproj` files; `monorepo/cargo-workspace@v1`'s `cargo-workspace-members-declared` scopes to
+  virtual workspaces (`not facts.is_cargo_root_package`); and `tooling/editorconfig@v1`'s
+  `tooling-gitattributes-normalizes-line-endings` accepts bare `* text` alongside `* text=...`.
 
 ### Performance
 
@@ -310,8 +339,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nested `key_parity.ignore_keys` `*` escaping and flat-format dotted segments, doubly-nested
   dependency preparation, `limits: {}` and env-interpolated `limits:` structural redaction,
   `alint lsp` tracing env redaction and nested/v2 config error spans, C1/bidi sanitization in
-  Markdown URLs and diffs, Unix backslash preservation in `slash()`, case-insensitive `--format`
-  across all subcommands, and serialized VS Code / JetBrains LSP lifecycle restarts.
+  Markdown URLs and diffs, Unix backslash preservation in `slash()`, minimal single-region
+  `proposed_edit` spans on `final_newline` and `no_trailing_whitespace`, case-insensitive
+  `--format` across all subcommands, and serialized VS Code / JetBrains LSP lifecycle restarts.
 
 ## [0.23.0] - 2026-11-22
 
@@ -10460,7 +10490,8 @@ Initial release. MVP.
   verification.
 - Dogfood `.alint.yml` exercising the tool against its own repo.
 
-[Unreleased]: https://github.com/asamarts/alint/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/asamarts/alint/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/asamarts/alint/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/asamarts/alint/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/asamarts/alint/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/asamarts/alint/compare/v0.21.2...v0.22.0

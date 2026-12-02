@@ -2109,8 +2109,7 @@
         },
         "strict": {
           "description": "When `true` alongside `json:`, parse using strict RFC 8259 JSON (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files). Rejected with any non-`json` extractor.",
-          "type": "boolean",
-          "x-since": "0.24"
+          "type": "boolean"
         },
         "toml": {
           "type": "string"
@@ -6222,8 +6221,7 @@
         "strict": {
           "default": false,
           "description": "When true, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).",
-          "type": "boolean",
-          "x-since": "0.24"
+          "type": "boolean"
         }
       },
       "required": [
@@ -6273,8 +6271,7 @@
         "strict": {
           "default": false,
           "description": "When true, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).",
-          "type": "boolean",
-          "x-since": "0.24"
+          "type": "boolean"
         }
       },
       "required": [
@@ -6326,8 +6323,7 @@
         "strict": {
           "default": false,
           "description": "When true, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).",
-          "type": "boolean",
-          "x-since": "0.24"
+          "type": "boolean"
         }
       },
       "required": [
@@ -6403,8 +6399,7 @@
         "strict": {
           "default": false,
           "description": "When `true`, enforce strict RFC 8259 JSON parsing on JSON targets (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7). Rejected at build time when `format:` is explicitly non-JSON.",
-          "type": "boolean",
-          "x-since": "0.24"
+          "type": "boolean"
         }
       },
       "required": [
@@ -6508,8 +6503,7 @@
         "strict": {
           "default": false,
           "description": "When `true` on JSON files, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7). Rejected at build time for non-JSON formats.",
-          "type": "boolean",
-          "x-since": "0.24"
+          "type": "boolean"
         },
         "strip_root": {
           "default": false,

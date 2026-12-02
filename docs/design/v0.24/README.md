@@ -426,3 +426,14 @@ and owner ADR approval ([ADR-0050](../../adr/0050-v024-phase-3-completion-design
   bundled rulesets, and tightened the 20-repo stratum re-score to Scenario 2 (demoting
   `immich-52` and `nextcloud-b02` to `B->C`, keeping `fluentui-08` in C, and binary-verifying
   all corrected stratum shapes). Next: Phase 6 release qualification.
+- 2026-12-02: Phase 6 release qualification complete and cutting `v0.24.0`: full repository audit
+  hardening and bundled-ruleset refinements (#671, #672), `ayaml 1.0.0` upgrade (#679: SemVer caret
+  `1.0.0`, `0.27x`–`0.72x` libyaml peak heap across all 9 shapes, `EXPANSION_BYTES_PER_COST_BYTE`
+  `32 -> 16`, 5 × 300k differential long runs with 0 unexplained diffs / 0 panics / 0 vote-only,
+  2 × 500k depth-guard parity proptests), VS Code `minimatch 11.0.10` advisory bump (#680), and
+  pre-tag 130-repo Corpus Replay (`46781219244`, `5e749d8c9` vs `v0.23.0` with
+  `ALINT_YAML_PARSER=compare`: 0 crashes, 0 unavailable, 4/4 YAML compare entries allowlist-explained
+  on `istio/istio`, and all 88 diffing repos explained by intentional v0.24 bundled-ruleset
+  refinements [#546, #672], minimal `proposed_edit` spans, and 3 resolved `pinned_references` YAML
+  parse failures under `ayaml`). Unwrapped shipped `x-since = "0.24"` schema attributes and cut
+  `release/v0.24.0`.

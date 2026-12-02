@@ -195,7 +195,7 @@ struct Options {
     /// (rejecting comments, trailing commas, leading UTF-8 BOM, and empty
     /// files; ADR-0050 D7). Rejected at build time for non-JSON formats.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "bool", transform = no_default, extend("x-since" = "0.24"))]
+    #[schemars(with = "bool", transform = no_default)]
     strict: Option<bool>,
 }
 

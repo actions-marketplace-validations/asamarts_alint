@@ -10,7 +10,19 @@
 > markers. See [`v0.11/roadmap_generator.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/roadmap_generator.md)
 > for the marker syntax and the v0.9.22 migration plan.
 
-**Latest release: v0.23.0** (2026-11-22) launches general-linter phase 3 with experimental opt-in
+**Latest release: v0.24.0** (2026-12-02) completes general-linter phase 3 (`reference`, unified
+`count`, pairwise `compare`, multi-field `group_by`, `records:` array-of-objects extraction,
+offline `satisfies` SemVer range satisfaction, `no_duplicate_keys` across 8 formats, opt-in
+`strict: true` RFC 8259 JSON, and bundled `version: 2` rulesets shipping
+`alint://bundled/js/workspace-deps@v2`, with `version: 2` soaking one more release), finishes the
+pure-Rust YAML transition on `ayaml` 1.0.0 (`0.27x` to `0.72x` libyaml peak heap across all nine
+shapes, `saphyr` removed from default release builds, bounded shared structured-tree cache, and
+span-accurate YAML/LSP diagnostics), replaces `ignore`'s directory traversal with an owned parallel
+walker and `tower-lsp` with synchronous `lsp-server` (dropping 19 async crates), upgrades `hcl-rs`
+to `0.20` (4 MiB cap on normal worker stacks), and drains the v0.23 security, cross-platform
+parity, and supply-chain backlog (`roxmltree 0.21.2`, `url 2.5.9`, removing `directories`,
+`content_inspector`, `java-properties`/`encoding_rs`, and `node-tar`). The prior v0.23.0
+(2026-11-22) launches general-linter phase 3 with experimental opt-in
 `version: 2` configurations (named `selectors:`, `relations:`, aliased local `extends:` and the
 `constraint` rule kind covering `equal`, `unique` and `set`), switches YAML parsing to pure-Rust
 `ayaml` 0.2.2 (0.52x to 0.97x libyaml peak heap across all nine shapes, 22-25% lower peak RSS on
