@@ -191,7 +191,7 @@ jobs:
           # as the gh / python steps — then assert the version so
           # a silent pin miss fails the run loudly.
           hf_ver="1.20.0"
-          hf_sha256="af844f82e92e6ef206e0115b36742c8c79ad0a8ff39e10601c25e71d76048e2f"
+          hf_sha256="63ad53934062118f5b0be11785e0bb1603d4b91667d1921f2fd8df9a8712040a"
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$RUNNER_TEMP/hf.tar.gz" \
             "https://github.com/sharkdp/hyperfine/releases/download/v${hf_ver}/hyperfine-v${hf_ver}-x86_64-unknown-linux-gnu.tar.gz"

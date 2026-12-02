@@ -16,6 +16,7 @@
 //! workflows that diff alint output across runs to detect
 //! regressions.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -267,27 +268,18 @@ fn write_violation_bullet(
     result: &RuleResult,
     violation: &Violation,
 ) -> std::io::Result<()> {
-    let level = level_word(result.level);
-    let mut loc = String::new();
-    if let (Some(line), Some(col)) = (violation.report_line(), violation.report_column()) {
-        loc = format!(" (line {line}, col {col})");
-    } else if let Some(line) = violation.report_line() {
-        loc = format!(" (line {line})");
+    write!(w, "- **{}** ", level_word(result.level))?;
+    let rule_id = md_inline_code(&result.rule_id);
+    match &result.policy_url {
+        Some(url) if is_http_url(url) => write!(w, "[`{rule_id}`]({})", md_url(url))?,
+        _ => write!(w, "`{rule_id}`")?,
     }
-
-    let rule_part = match &result.policy_url {
-        Some(url) if is_http_url(url) => {
-            format!("[`{}`]({})", md_inline_code(&result.rule_id), md_url(url))
-        }
-        _ => format!("`{}`", md_inline_code(&result.rule_id)),
-    };
-
-    writeln!(
-        w,
-        "- **{level}** {rule_part}{loc} - {}",
-        md_escape(&violation.message)
-    )?;
-    Ok(())
+    match (violation.report_line(), violation.report_column()) {
+        (Some(line), Some(col)) => write!(w, " (line {line}, col {col})")?,
+        (Some(line), None) => write!(w, " (line {line})")?,
+        _ => {}
+    }
+    writeln!(w, " - {}", md_escape(&violation.message))
 }
 
 fn level_word(level: Level) -> &'static str {
@@ -372,29 +364,103 @@ fn plural_s(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+#[inline]
+const fn is_md_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b'\\'
+            | b'`'
+            | b'*'
+            | b'_'
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | b'<'
+            | b'>'
+            | b'('
+            | b')'
+            | b'#'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'!'
+            | b'|'
+            | b'~'
+    )
+}
+
+#[inline]
+const fn is_clean_md_byte(b: u8) -> bool {
+    b >= 0x20 && b < 0x7f && !is_md_punct(b)
+}
+
 /// Escape a string for safe inclusion in markdown body text.
 /// Escapes the standard GFM punctuation set so a violation
 /// message containing `*` / `_` / `` ` `` doesn't accidentally
-/// turn the rest of the comment into bold/italic/code.
-fn md_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '<' | '>' | '(' | ')' | '#' | '+'
-            | '-' | '.' | '!' | '|' | '~' => {
-                out.push('\\');
-                out.push(ch);
+/// turn the rest of the comment into bold/italic/code, and
+/// neutralizes any terminal control or display-deceptive character
+/// in a single pass.
+fn md_escape(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| !is_clean_md_byte(b)) else {
+        return Cow::Borrowed(s);
+    };
+    // Back up to the UTF-8 char boundary if `first` landed inside a multi-byte
+    // sequence (impossible here because all bytes < first are ASCII < 0x7f, so
+    // `first` is always a char boundary).
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    for (rel, ch) in s[first..].char_indices() {
+        let idx = first + rel;
+        let replacement = if ch.is_ascii() {
+            let b = ch as u8;
+            if is_md_punct(b) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push('\\');
+                buf.push(ch);
+                last = idx + 1;
+                continue;
             }
-            // Newlines inside bullet text break the list — collapse to a space.
-            '\n' | '\r' => out.push(' '),
-            _ => out.push(ch),
+            if b == b'\n' || b == b'\r' {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push(' ');
+                last = idx + 1;
+                continue;
+            }
+            if b < 0x20 || b == 0x7f {
+                Some(true)
+            } else {
+                None
+            }
+        } else if ch.is_control() {
+            Some(true)
+        } else if alint_core::invisible::is_deceptive_on_display(ch) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(is_ctrl) = replacement {
+            use std::fmt::Write as _;
+            let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+            buf.push_str(&s[last..idx]);
+            if is_ctrl {
+                let _ = write!(buf, "\\x{:02x}", ch as u32);
+            } else {
+                let _ = write!(buf, "\\u{{{:04x}}}", ch as u32);
+            }
+            last = idx + ch.len_utf8();
         }
     }
-    // Neutralize any remaining terminal control bytes (ESC/BEL/...) from an
-    // attacker-named path or message, so previewing `--format markdown` in a
-    // terminal on an untrusted repo can't fire an escape sequence (audit R2 MED-1).
-    // `\n`/`\r` are already collapsed above, so this only touches other controls.
-    crate::sanitize::sanitize_terminal(&out).into_owned()
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 /// Escape a string for inclusion inside a backtick code span.
@@ -405,14 +471,61 @@ fn md_escape(s: &str) -> String {
 /// vanishingly rare; embedded backticks in a rule id are
 /// disallowed by the schema. Net: this only matters for
 /// truly adversarial inputs.
-fn md_inline_code(s: &str) -> String {
+fn md_inline_code(s: &str) -> Cow<'_, str> {
     // Inline code is single-line by definition: a `\n`/`\r` (legal in a path on
     // Unix) would break out of the span and split the enclosing `## ` heading,
     // so collapse them to a space. A backtick would close the span early, so
     // swap in the modifier-letter look-alike. Then neutralize any remaining
     // terminal control bytes (ESC/BEL/...) so they can't fire in a terminal preview
     // (audit R2 MED-1); `\r`/`\n` are already collapsed above.
-    crate::sanitize::sanitize_terminal(&s.replace(['\r', '\n'], " ").replace('`', "ʼ")).into_owned()
+    let bytes = s.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| !(0x20..0x7f).contains(&b) || b == b'`')
+    else {
+        return Cow::Borrowed(s);
+    };
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    for (rel, ch) in s[first..].char_indices() {
+        let idx = first + rel;
+        match ch {
+            '\r' | '\n' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push(' ');
+                last = idx + 1;
+            }
+            '`' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push('ʼ');
+                last = idx + 1;
+            }
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                let _ = write!(buf, "\\x{:02x}", c as u32);
+                last = idx + c.len_utf8();
+            }
+            c if alint_core::invisible::is_deceptive_on_display(c) => {
+                use std::fmt::Write as _;
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                let _ = write!(buf, "\\u{{{:04x}}}", c as u32);
+                last = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 /// Whether `url` uses an `http://` or `https://` scheme (case-insensitive).
@@ -431,37 +544,76 @@ fn is_http_url(url: &str) -> bool {
 /// `CommonMark` allows most characters but parens need balancing
 /// inside `(...)`. We percent-encode parens conservatively;
 /// browsers handle the rest.
-fn md_url(s: &str) -> String {
+fn md_url(s: &str) -> Cow<'_, str> {
     // A CommonMark inline-link destination `[text](DEST)` (unbracketed) must not
     // contain ASCII whitespace or control chars, and its parentheses must
     // balance — any of those lets a config-controlled policy_url break out of
     // the link and inject live markdown into a PR-comment surface. Percent-encode
     // exactly those: parens, ASCII space, and every ASCII control byte
-    // (`0x00-0x1F` + `0x7F`, incl. tab/newline/CR). Other URL chars (including
+    // (`0x00-0x1F` + `0x7F`, incl. tab/newline/CR), plus C1 controls and
+    // display-deceptive Unicode characters. Other URL chars (including
     // `[ ] < >`) are left intact so valid URLs — e.g. an IPv6 literal
     // `http://[::1]/docs` — still render.
-    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| !(0x21..0x7f).contains(&b) || matches!(b, b'(' | b')' | b'\\'))
+    else {
+        return Cow::Borrowed(s);
+    };
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut utf8 = [0u8; 4];
-    for c in s.chars() {
+    for (rel, c) in s[first..].char_indices() {
+        let idx = first + rel;
         let cp = c as u32;
         match c {
-            '(' => out.push_str("%28"),
-            ')' => out.push_str("%29"),
-            ' ' => out.push_str("%20"),
-            '\\' => out.push_str("%5C"),
+            '(' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%28");
+                last = idx + 1;
+            }
+            ')' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%29");
+                last = idx + 1;
+            }
+            ' ' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%20");
+                last = idx + 1;
+            }
+            '\\' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%5C");
+                last = idx + 1;
+            }
             c if c.is_ascii_control()
                 || (0x80..=0x9f).contains(&cp)
                 || alint_core::invisible::is_deceptive_on_display(c) =>
             {
                 use std::fmt::Write as _;
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
                 for &b in c.encode_utf8(&mut utf8).as_bytes() {
-                    let _ = write!(out, "%{b:02X}");
+                    let _ = write!(buf, "%{b:02X}");
                 }
+                last = idx + c.len_utf8();
             }
-            c => out.push(c),
+            _ => {}
         }
     }
-    out
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -938,5 +1090,63 @@ mod tests {
             out.contains("fix did not converge"),
             "expected non-convergence blockquote: {out}"
         );
+    }
+
+    #[test]
+    fn single_pass_escapers_match_reference_and_borrow_clean_inputs() {
+        let ref_md_escape = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '<' | '>' | '(' | ')'
+                    | '#' | '+' | '-' | '.' | '!' | '|' | '~' => {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                    '\n' | '\r' => out.push(' '),
+                    _ => out.push(ch),
+                }
+            }
+            crate::sanitize::sanitize_terminal(&out).into_owned()
+        };
+        let ref_md_inline = |s: &str| -> String {
+            crate::sanitize::sanitize_terminal(&s.replace(['\r', '\n'], " ").replace('`', "ʼ"))
+                .into_owned()
+        };
+
+        assert!(matches!(md_escape("clean text 123"), Cow::Borrowed(_)));
+        assert!(matches!(md_escape("caf\u{e9} \u{1F600}"), Cow::Borrowed(_)));
+        assert!(matches!(md_inline_code("src/main.rs"), Cow::Borrowed(_)));
+        assert!(matches!(md_inline_code("caf\u{e9}"), Cow::Borrowed(_)));
+        assert!(matches!(
+            md_url("https://alint.org/docs/rules/"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            md_url("https://example.com/caf\u{e9}"),
+            Cow::Borrowed(_)
+        ));
+
+        let mut samples: Vec<String> = (0u8..0x80).map(|b| char::from(b).to_string()).collect();
+        samples.extend(
+            [
+                "",
+                "clean text 123",
+                "file.rs: line 12 - bad `foo` *bar* _baz_ [a](b) \\ ~ ! # + | < > { }",
+                "a\nb\rc\td\x1b[31mred\x7f",
+                "prefix \u{0085}\u{009b}31m \u{202e}evil\u{200b}\u{feff}\u{e0061} suffix",
+                "caf\u{e9} \u{1F600} \u{061c} \u{2028} \u{2029}",
+                "https://example.com/a(b) c\\d\t\n\x01\u{009b}\u{202e}\u{200b}",
+            ]
+            .map(String::from),
+        );
+        for s in &samples {
+            assert_eq!(md_escape(s).as_ref(), ref_md_escape(s), "md_escape({s:?})");
+            assert_eq!(
+                md_inline_code(s).as_ref(),
+                ref_md_inline(s),
+                "md_inline_code({s:?})"
+            );
+        }
     }
 }

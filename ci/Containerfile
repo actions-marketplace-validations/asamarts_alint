@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # inheriting Debian bookworm's older package.
 RUN DPKG_ARCH=$(dpkg --print-architecture) \
     && case "$DPKG_ARCH" in \
-         amd64) HF_ARCH=x86_64; HF_SHA256=af844f82e92e6ef206e0115b36742c8c79ad0a8ff39e10601c25e71d76048e2f ;; \
+         amd64) HF_ARCH=x86_64; HF_SHA256=63ad53934062118f5b0be11785e0bb1603d4b91667d1921f2fd8df9a8712040a ;; \
          arm64) HF_ARCH=aarch64; HF_SHA256=90875cb1db7a1d797c311174d061728361e58fc70e3b62262a00635ac3b1997c ;; \
          *) echo "unsupported architecture: $DPKG_ARCH" >&2; exit 1 ;; \
        esac \
