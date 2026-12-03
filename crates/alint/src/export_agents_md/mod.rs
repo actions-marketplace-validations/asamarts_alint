@@ -117,26 +117,32 @@ pub fn run(opts: &RunOptions, cli: &crate::cli::Cli) -> Result<ExitCode> {
 }
 
 fn constraint_fallback_directive(spec: &alint_core::RuleSpec) -> String {
+    let input_sensitive = spec.field_is_sensitive("input");
+    let assert_sensitive = spec.field_is_sensitive("assert");
     let relation = spec
         .extra
-        .get("relation")
-        .or_else(|| spec.extra.get("from"))
+        .get("input")
         .and_then(alint_core::yaml::Value::as_str);
-    let assertion = spec
-        .extra
-        .get("assert")
-        .and_then(alint_core::yaml::Value::as_mapping)
-        .and_then(|map| map.keys().next())
-        .and_then(alint_core::yaml::Value::as_str);
+    let assertion = if assert_sensitive {
+        None
+    } else {
+        spec.extra
+            .get("assert")
+            .and_then(alint_core::yaml::Value::as_mapping)
+            .and_then(|map| map.keys().next())
+            .and_then(alint_core::yaml::Value::as_str)
+    };
     match (assertion, relation) {
-        (Some(assert_kind), Some(rel)) if !spec.field_is_sensitive("extra") => {
+        (Some(assert_kind), Some(_)) if input_sensitive => {
+            format!("constraint rule ({assert_kind} on <redacted>)")
+        }
+        (Some(assert_kind), Some(rel)) => {
             format!("constraint rule ({assert_kind} on {rel})")
         }
-        (Some(assert_kind), _) => format!("constraint rule ({assert_kind})"),
-        (None, Some(rel)) if !spec.field_is_sensitive("extra") => {
-            format!("constraint rule on {rel}")
-        }
-        _ => "constraint rule".to_string(),
+        (Some(assert_kind), None) => format!("constraint rule ({assert_kind})"),
+        (None, Some(_)) if input_sensitive => "constraint rule on <redacted>".to_string(),
+        (None, Some(rel)) => format!("constraint rule on {rel}"),
+        (None, None) => "constraint rule".to_string(),
     }
 }
 
@@ -497,19 +503,46 @@ mod tests {
         let mut constraint_spec = spec("unique-names", Level::Error, None);
         constraint_spec.kind = "constraint".into();
         constraint_spec.extra.insert(
-            "relation",
+            "input",
             alint_core::yaml::from_str::<alint_core::yaml::Value>("\"packages\"").unwrap(),
         );
         constraint_spec.extra.insert(
             "assert",
-            alint_core::yaml::from_str::<alint_core::yaml::Value>("unique: true").unwrap(),
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("unique: { key: [name] }")
+                .unwrap(),
         );
+        let mut sensitive_input = spec("secret-input", Level::Error, None);
+        sensitive_input.kind = "constraint".into();
+        sensitive_input.extra.insert(
+            "input",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("\"secret-rel\"").unwrap(),
+        );
+        sensitive_input.extra.insert(
+            "assert",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("equal: { field: v }").unwrap(),
+        );
+        sensitive_input.sensitive_fields.insert("input".into());
+        let mut sensitive_assert = spec("secret-assert", Level::Error, None);
+        sensitive_assert.kind = "constraint".into();
+        sensitive_assert.extra.insert(
+            "input",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("\"packages\"").unwrap(),
+        );
+        sensitive_assert.extra.insert(
+            "assert",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("equal: { field: v }").unwrap(),
+        );
+        sensitive_assert.sensitive_fields.insert("assert".into());
         let mut cfg = alint_core::Config::default();
-        cfg.rules = vec![ws_spec, constraint_spec];
+        cfg.rules = vec![ws_spec, constraint_spec, sensitive_input, sensitive_assert];
         let dirs = collect_directives(&cfg, false);
         let blank = dirs.iter().find(|d| d.rule_id == "blank-msg").unwrap();
         assert_eq!(blank.directive, "file_exists rule on README.md");
         let constr = dirs.iter().find(|d| d.rule_id == "unique-names").unwrap();
         assert_eq!(constr.directive, "constraint rule (unique on packages)");
+        let sec_in = dirs.iter().find(|d| d.rule_id == "secret-input").unwrap();
+        assert_eq!(sec_in.directive, "constraint rule (equal on <redacted>)");
+        let sec_as = dirs.iter().find(|d| d.rule_id == "secret-assert").unwrap();
+        assert_eq!(sec_as.directive, "constraint rule on packages");
     }
 }

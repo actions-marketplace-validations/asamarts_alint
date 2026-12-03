@@ -601,7 +601,7 @@ alint/
 **Possible future extraction/extension points (see
 [ROADMAP.md](https://github.com/asamarts/alint/blob/main/docs/design/ROADMAP.md)):**
 
-- `crates/alint-plugin/`: host runtime for the three-host plugin model (native, process, WASM; planned per [ADR-0019](https://github.com/asamarts/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md) and [ADR-0048](https://github.com/asamarts/alint/blob/main/docs/adr/0048-wit-contract-and-plugin-hosts.md)). The tier-1 `command` plugin already lives in `alint-rules`, and the draft WIT contract lives in `wit/alint-plugin/v0.1/plugin.wit`.
+- `crates/alint-plugin/`: host runtime for the three-host plugin model (native, process, WASM; planned per [ADR-0019](https://github.com/asamarts/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md), [ADR-0048](https://github.com/asamarts/alint/blob/main/docs/adr/0048-v024-owner-decisions.md), and [ADR-0051](https://github.com/asamarts/alint/blob/main/docs/adr/0051-v025-owner-decisions.md)). The tier-1 `command` plugin already lives in `alint-rules`, and the draft WIT contract lives in `wit/alint-plugin/v0.1/plugin.wit`.
 - `crates/alint-facts/`: currently subsumed by `alint-core::facts`; promotion to its own crate is deferred until the language and license detectors (`detect: linguist`, `detect: askalono`) land.
 
 ### Publishing intent (crates.io)

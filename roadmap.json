@@ -146,6 +146,12 @@
       "blurb": "Completes general-linter phase 3 (reference, count, compare, multi-field group_by, array-of-objects extraction, semver range satisfaction, duplicate-key detection, strict JSON, and bundled v2 rulesets, with version: 2 soaking one more release), removes saphyr from default release builds and upgrades to ayaml 1.0.0 with a bounded shared parse cache, replaces tower-lsp with lsp-server and ignore's walker with an owned parallel walker, and drains the v0.23 backlog across security, cross-platform parity, and supply-chain diet."
     },
     {
+      "version": "0.25",
+      "title": "`version: 2` GA, DSL completion, pre-P2 API cleanup, and CI/Windows hardening",
+      "kind": "release",
+      "blurb": "Graduates version: 2 configurations to General Availability (opening remote, nested, and inline v2 sources, full constraint tracing and previews, all nine relation limits, embedded and published v2 schema, and offline schema export), closes the remaining Tier 1 and Tier 2 general-linting DSL and corpus-stratum gaps (key/array order, Markdown frontmatter, anti/left joins, v2 reader parity across all eight config formats, and satisfies broadcast/semver.subset), completes pre-P2 alint-core API cleanup, brings dogfooding to zero warnings with an enforcing Callgrind perf gate, and adds Windows support to the official GitHub Action."
+    },
+    {
       "version": "1.0",
       "title": "Stability",
       "kind": "release",

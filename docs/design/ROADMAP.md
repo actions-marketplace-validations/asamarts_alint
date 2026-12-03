@@ -318,17 +318,19 @@ on it for adoption, they can lint without it.
   fixes. See `v0.14/README.md`.
 
 - **v0.19 to v1.0, general-linter program (adopted 2026-10-14).** Phases
-  0 and 1a in v0.19 deliver the capability inventory, fail-loud analysis,
+  0 and 1a in v0.19 delivered the capability inventory, fail-loud analysis,
   complete notes, redaction, related locations, reproducible analysis time,
   and duplicate-aware spanned extraction, alongside seven gap-study kinds
-  and the versioning and toolchain consistency bundles. The accepted
-  [`v0.20` authoring-loop design](https://github.com/asamarts/alint/blob/main/docs/design/v0.20/README.md) shipped `alint test`,
-  selected-rule `explain --trace`, and per-source compatibility requirements;
-  v0.21 shipped the internal relation layer with the `key_parity` pilot and a
-  draft plugin contract, per the accepted [`v0.21` design](https://github.com/asamarts/alint/blob/main/docs/design/v0.21/README.md).
-  v0.22 must make the relation layer the only `cross_file` `equals` path
-  before `version: 2` selectors and constraints follow, with plugin hosts as
-  a parallel track. Staged in
+  and the versioning and toolchain consistency bundles. v0.20 shipped
+  `alint test`, selected-rule `explain --trace`, and per-source compatibility
+  requirements; v0.21–v0.22 shipped the internal relation layer, `key_parity`,
+  migrated `cross_file` onto the IR (deleting the legacy reader), and added
+  the draft plugin contract; v0.23–v0.24 completed Phase 3 (`version: 2`
+  selectors, relations, and `constraint` rules with all core assertion
+  families, `no_duplicate_keys`, strict JSON, and bundled `@v2` rulesets).
+  v0.25 graduates `version: 2` to General Availability and closes the
+  remaining high-ROI DSL/stratum gaps ([ADR-0051](https://github.com/asamarts/alint/blob/main/docs/adr/0051-v025-owner-decisions.md)),
+  with Plugin Hosts Slice P2 following in v0.26. Staged in
   [`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)
   section 11, decided in
   [ADR-0019](https://github.com/asamarts/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md),
@@ -1895,9 +1897,44 @@ the owner decisions are
   Windows with cross-platform baseline fingerprint parity (#579), `java-no-tracked-build`
   false-positive fix (#546), and repeat-fingerprint baseline stability (#601).
 
-Later: plugin hosts Slice P2 (native Rust plugins, `alint build`, and freezing `alint:plugin@0.1.0`)
-and `version: 2` stabilization (including remote and nested v2 sources) move to v0.25 at the
-earliest.
+Later: `version: 2` GA and remaining high-ROI general-linting DSL gaps move into v0.25, and
+Plugin Hosts Slice P2 (native Rust plugins, `alint build`, and freezing `alint:plugin@0.1.0`)
+moves to v0.26 ([ADR-0051](https://github.com/asamarts/alint/blob/main/docs/adr/0051-v025-owner-decisions.md), #688).
+
+## v0.25: `version: 2` GA, DSL completion, pre-P2 API cleanup, and CI/Windows hardening
+<!-- roadmap-public: blurb="Graduates version: 2 configurations to General Availability (opening remote, nested, and inline v2 sources, full constraint tracing and previews, all nine relation limits, embedded and published v2 schema, and offline schema export), closes the remaining Tier 1 and Tier 2 general-linting DSL and corpus-stratum gaps (key/array order, Markdown frontmatter, anti/left joins, v2 reader parity across all eight config formats, and satisfies broadcast/semver.subset), completes pre-P2 alint-core API cleanup, brings dogfooding to zero warnings with an enforcing Callgrind perf gate, and adds Windows support to the official GitHub Action." -->
+
+Graduates `version: 2` from experimental to General Availability and finishes the remaining
+high-ROI general-linting DSL gaps before Plugin Hosts Slice P2 lands in v0.26. The plan is
+[`v0.25/README.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.25/README.md) and
+the owner decisions are
+[ADR-0051](https://github.com/asamarts/alint/blob/main/docs/adr/0051-v025-owner-decisions.md).
+
+- **Tier 1 and Tier 2 DSL and stratum completion (design + ADR gate before code).** Adds
+  `where:` null/missing predicates (`is_missing`, `is_null`, `not_null`) and numeric literals,
+  singleton-broadcast `satisfies`, `semver.subset`, and Dart pubspec ranges, polymorphic and
+  parent-key-scoped `entries:`/`records:`, `join: { kind: anti | left }`, `union:` over named
+  relations, v2 reader parity for `xml`, `dotenv`, `properties`, `ini`, and `hcl`, key/array
+  `order` assertions (gap B3, 20 stratum units), and Markdown frontmatter extraction (gap E6, 10
+  stratum units). Re-scores the 20-repo corpus stratum (targeting ~70%+ pooled coverage).
+- **`version: 2` GA, source opening, tracing, and CLI ergonomics.** Opens remote (`https://`,
+  after a dedicated remote-v2 trust review), nested (`nested_configs: true` with subtree
+  confinement), and inline (`alint_dsl::parse`) v2 sources; implements full `Selection`,
+  `Extraction`, `Cardinality`, and `--preview` tracing for `constraint` and stabilizes trace JSON;
+  exposes all nine relation `LimitKind`s under `limits:`; embeds and publishes
+  `schemas/v2/config.json`; ships 3-5 `@v2` bundled rulesets, v2 `examples/`, and automated v2
+  benchmarks; adds `alint init --v2`, `suggest` `@v2` awareness, and offline `alint schema`.
+- **Pre-P2 API cleanup, code hygiene, CI enforcement, and Windows Action.** Removes dead
+  `Error::Walk(ignore::Error)` and completes the `alint-core` open-struct audit ahead of v0.26
+  plugin authors; splits the 20 files over 2,000 lines for 0 dogfood warnings with
+  `--fail-on-warning`; fixes `det-perf-gate.sh` gungraun-bump handling and flips
+  `DET_PERF_ADVISORY=0` (retiring dead `bench-smoke`); and adds Windows support plus a PowerShell
+  installer to the official GitHub Action (`MP-H2`).
+
+Later: Plugin Hosts Slice P2 (native Rust plugins, `alint-plugin-api`, `fixer` world,
+`alint build`, and freezing `alint:plugin@0.1.0`; #688) targets v0.26, followed by Phase 5
+snapshot views, Plugin Slices P3-P5, Phase 4 (if reuse warrants), generic multi-resource fixes,
+and opportunistic `ajson` (#622) integration.
 
 ## v1.0: Stability
 <!-- roadmap-public: blurb="A committed DSL and plugin ABI, a frozen alint-core public API, and a versioned documentation site." -->

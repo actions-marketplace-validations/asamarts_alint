@@ -2931,7 +2931,7 @@
       "type": "object"
     },
     "rule_executable_bit": {
-      "description": "Assert that every file in scope either has the Unix +x bit set (`require: true`) or does not (`require: false`). No-op on non-Unix platforms. No fix op (chmod auto-apply deferred).",
+      "description": "Assert that every file in scope either has the Unix +x bit set (`require: true`) or does not (`require: false`). No-op on non-Unix platforms. Supports the `chmod` fix op (safe by default on Unix).",
       "properties": {
         "expect_matches": {
           "default": false,
@@ -4750,7 +4750,7 @@
       "type": "object"
     },
     "rule_indent_style": {
-      "description": "Every non-blank line must indent with the configured style. `tabs` rejects any leading space; `spaces` rejects any leading tab and optionally requires the leading-space count to be a multiple of `width`. Check-only - tab-width-aware reindentation is deferred.",
+      "description": "Every non-blank line must indent with the configured style. `tabs` rejects any leading space; `spaces` rejects any leading tab and optionally requires the leading-space count to be a multiple of `width`. Supports the `indent_style` fix op (unsafe by default; converts pure-tab leads to spaces when `style: spaces` and `width > 0`).",
       "properties": {
         "expect_matches": {
           "default": false,
@@ -6992,7 +6992,7 @@
       "type": "object"
     },
     "rule_shebang_has_executable": {
-      "description": "Every file that starts with `#!` must have the Unix +x bit set. The inverse of `executable_has_shebang`. No-op on non-Unix. No fix op (chmod auto-apply deferred).",
+      "description": "Every file that starts with `#!` must have the Unix +x bit set. The inverse of `executable_has_shebang`. No-op on non-Unix. Supports the `chmod` fix op (safe by default on Unix).",
       "properties": {
         "expect_matches": {
           "default": false,

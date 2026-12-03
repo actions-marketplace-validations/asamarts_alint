@@ -1503,24 +1503,25 @@ expressiveness:
 This is intentionally staged. Publishing the generic YAML first would freeze the weakest
 part of the design before provenance, testing, and planning are ready. Each phase has a proposed
 target release, a size, the substrates it delivers, and an exit criterion. DEC-1 adopted these
-targets; the roadmap records Phases 0 and 1a under v0.19, the accepted Phase 1b design under
-v0.20, Phase 2 under v0.21, and the gates that close Phase 2 under v0.22. Later targets stay
-provisional until each phase's design document.
+targets; Phases 0 and 1a shipped in v0.19, Phase 1b in v0.20, Phase 2 in v0.21-v0.22, and Phase 3
+in v0.23-v0.24 (soaking one release before `version: 2` GA and DSL completion in v0.25 per
+[ADR-0051](../adr/0051-v025-owner-decisions.md)). Later targets stay provisional until each
+phase's design document.
 
 ### 11.1 Phase summary
 
-| Phase | Proposed target | Size | Exit criterion |
+| Phase | Target / Status | Size | Exit criterion |
 |---|---|---|---|
-| 0. Terminology and capability inventory | v0.19 | S | `KindMeta` declared for every kind, emitted into `facts.json`, the spawn and Git lists derived from it, and the audit gate green |
-| 1a. Fail-loud and finding foundations | v0.19 | L | every row of section 4.12 closed or explicitly recorded as accepted, each with a gate asserting its invariant |
-| 1b. Authoring loop | v0.20 | M | `alint test` public with a published schema; selected-rule `explain --trace`; bundled rulesets own tests; each composed config source validates `version` and optional `requires.alint` before merge |
-| 2. Internal relation IR (go / no-go) | v0.21 | L | the IR pilot ships as a v1 kind, one existing kind is ported with zero shadow diffs over one release, and the section 9.6 budgets hold (as measured per ADR-0024 decision 6) |
-| 3. Selectors, report-only constraints, and `version: 2` | v0.23 (design and a first slice, ADR-0032) and v0.24 (completion, ADR-0048; `version: 2` stays experimental for one soak cycle); v0.22 met Phase 2's three gates | L | the section 12.1 measures met on the Phase 3 conformance policies (locale key parity, dependency version consistency, toolchain-pin consistency; stale exceptions are measured at Phase 4); the version-boundary ADR accepted |
-| 4. Typed modules and exception data | unscheduled | M | decided after Phase 3 by measured reuse pressure |
+| 0. Terminology and capability inventory | **Done** (v0.19) | S | `KindMeta` declared for every kind, emitted into `facts.json`, the spawn and Git lists derived from it, and the audit gate green |
+| 1a. Fail-loud and finding foundations | **Done** (v0.19; JSON `related_locations` in v0.23) | L | every row of section 4.12 closed or explicitly recorded as accepted, each with a gate asserting its invariant |
+| 1b. Authoring loop | **Done** (v0.20) | M | `alint test` public with a published schema; selected-rule `explain --trace`; bundled rulesets own tests; each composed config source validates `version` and optional `requires.alint` before merge |
+| 2. Internal relation IR (go / no-go) | **Done** (v0.21-v0.22) | L | the IR pilot ships as a v1 kind, one existing kind is ported with zero shadow diffs over one release, and the section 9.6 budgets hold (as measured per ADR-0024 decision 6) |
+| 3. Selectors, report-only constraints, and `version: 2` | **Done** (v0.23 slice 1, ADR-0032/0034/0037; v0.24 completion, ADR-0048/0050); **`version: 2` GA + Tier 1/2 DSL completion in v0.25** (ADR-0051) | L | the section 12.1 measures met on the Phase 3 conformance policies (pooled stratum coverage rose 51% -> 63%, `B-config` 49 -> 5); the version-boundary ADR accepted |
+| 4. Typed modules and exception data | unscheduled | M | decided after `version: 2` GA by measured reuse pressure |
 | 5. Snapshot views | unscheduled | L | the LSP overlay part first; Git index and tree views only with demand |
-| 6. Plugin hosts (parallel track, DEC-14) | contract with Phase 2 (v0.21); native Rust and `alint build` next (v0.25 at the earliest, ADR-0048 decision 2); process host and Rust SDK after that; WASM host and other-language SDKs after | L (about 33-53 engineer-weeks in all, including the contract compiler; a first real plugin after about 12-18) | one adapter and one analyzer plugin validated end to end before any registry |
-| WIT contract compiler (separate project, DEC-14d) | starts now, in parallel | MVP about 12-18 weeks; 1.0 about 26-45 | generates `alint-plugin-api` and the `.proto` with lockfile gates; alint is the first consumer |
-| v1.0 | after Phase 3 | n/a | freezes `version: 1`, `version: 2` (DEC-9), the `alint-core` API, and plugin contract 1.0 together |
+| 6. Plugin hosts (parallel track, DEC-14) | P1 draft contract **done** (v0.21); P2 native Rust and `alint build` targeted for **v0.26** (ADR-0051, #688); P3 process host + Rust SDK, P4 WASM host, P5 multi-language SDKs after | L (about 33-53 engineer-weeks in all, including the contract compiler; a first real plugin after about 12-18) | one adapter and one analyzer plugin validated end to end before any registry |
+| WIT contract compiler (separate project, DEC-14d) | **Done** (`witforge`, `0.7.0` pinned in CI) | MVP shipped | generates `alint-plugin-api` and the `.proto` with lockfile gates; alint is the first consumer |
+| v1.0 | after `version: 2` GA & plugin track | n/a | freezes `version: 1`, `version: 2` (DEC-9), the `alint-core` API, and plugin contract 1.0 together |
 
 **Stop rule.** If the Phase 2 pilot does not make the ported kind simpler and more consistent,
 or if after Phase 3 the share of new demand that is expressible by configuration (section 12.3)
@@ -1652,25 +1653,35 @@ so Phase 3 starts.
 
 ### 11.6 Phase 3: selectors and report-only constraints
 
-v0.23 carries the design and a first slice: the corpus stratum, the design document and the
-version-boundary ADR, named selectors and relations with value-bearing entry rows, and the
-`constraint` kind with equality, unique/key and set assertions, with `version: 2` experimental.
-The rest completes in v0.24 ([`v0.24/README.md`](v0.24/README.md),
-[ADR-0048](../adr/0048-v024-owner-decisions.md), building on [`v0.23/README.md`](v0.23/README.md),
-[ADR-0032](../adr/0032-v023-owner-decisions.md), and
-[ADR-0033](../adr/0033-v023-slice-after-the-corpus-stratum.md)), with `version: 2` soaking one
-release before stabilization.
+v0.23.0 shipped the design and first slice: the corpus stratum, the design document and
+version-boundary ADR ([ADR-0034](../adr/0034-v2-version-boundary-and-phase-3-design.md),
+[ADR-0037](../adr/0037-phase-3-design-refinements.md)), named selectors and relations with
+value-bearing entry rows, and the `constraint` kind with `equal`, `unique`, and `set` assertions,
+with `version: 2` experimental. v0.24.0 completed Phase 3 ([`v0.24/README.md`](v0.24/README.md),
+[`v0.24/phase-3-completion.md`](v0.24/phase-3-completion.md),
+[ADR-0048](../adr/0048-v024-owner-decisions.md),
+[ADR-0050](../adr/0050-v024-phase-3-completion-design.md)), adding `reference`, unified `count`,
+orthogonal multi-field `group_by`, `compare`, `satisfies` (SemVer ranges), `records:`,
+parameterized `transform:`, mixed-reader `union:`, `no_duplicate_keys`, opt-in strict JSON, and
+bundled `version: 2` rulesets (`alint://bundled/js/workspace-deps@v2`), lifting pooled stratum
+coverage from 51% to 63% (and dropping `B-config` from 49 to 5).
+[ADR-0051](../adr/0051-v025-owner-decisions.md) graduates `version: 2` to General Availability in
+v0.25 alongside the remaining Tier 1 and Tier 2 DSL gaps (`order`, Markdown frontmatter,
+`anti`/`left` joins, `where:` null/missing, `satisfies` broadcast/`semver.subset`, and format
+parity across all eight built-in config formats).
 
 - Design and ADR the version boundary (decision DEC-9) and the cross-file selector amendment of
-  constitution invariant 2 (question Q2).
-- Expose named selectors and relations (question Q1).
-- Ship the report-only `constraint` kind with cardinality, unique/key, reference, equality,
-  set, group, and bounded-count assertions.
+  constitution invariant 2 (question Q2). (**Done**, ADR-0034/0037.)
+- Expose named selectors and relations (question Q1). (**Done**, v0.23.)
+- Ship the report-only `constraint` kind with `equal`, `unique`, `set`, `reference`, unified
+  `count`, `compare`, `satisfies`, and orthogonal multi-field `group_by` assertions. (**Done**,
+  v0.23-v0.24; `order` added in v0.25 per ADR-0051.)
 - Implement the first high-value policies from the gap study as conformance cases: locale
   key parity (already a kind from Phase 2, re-expressed), dependency version consistency, and
-  toolchain-pin consistency.
+  toolchain-pin consistency. (**Done**, v0.23-v0.24.)
 - Ship specialized named kinds or bundled templates for common cases so most users need not
-  author raw relations (decision DEC-8).
+  author raw relations (decision DEC-8: fulfilled via `key_parity` in v0.21 and bundled `@v2`
+  rulesets starting with `js/workspace-deps@v2` in v0.24). (**Done**, expanded in v0.25.)
 
 Stale-exception detection moved to Phase 4, because exception relations are designed there.
 
@@ -2033,11 +2044,11 @@ outcome differs from the review's recommendation, the outcome column says so.
 | DEC-1 | Adopt the phased program and its targets (section 11.1), and track it in the roadmap | **Adopted as proposed.** Phases 0 and 1a target v0.19; later targets stay provisional until each phase's design document |
 | DEC-2 | How analysis failure maps onto exit codes | **A failure caused by repository content is a finding that always counts as error**, whatever the rule's `level`, and is never baselinable. Configuration failures exit 2, internal errors stay 3, and there is no new exit code |
 | DEC-3 | Redaction default for evidence values | **Redact values from dotenv and properties by default, plus an opt-in `sensitive:` marker elsewhere.** Raw values never reach baseline files. The baseline fingerprint is already a hash of the identity, so redaction changes only the advisory message; the Phase 1a design must still address that an unsalted hash of a low-entropy value can be brute-forced |
-| DEC-4 | How the JSON report evolves | **Relax v1's `additionalProperties: false` one release before adding fields**, announced in the changelog. A v2 report is reserved for removals and renames. Consequence: related locations reach SARIF and the LSP in v0.19 (both formats already allow them) and the JSON report one release later |
+| DEC-4 | How the JSON report evolves | **Relax v1's `additionalProperties: false` one release before adding fields**, announced in the changelog. A v2 report is reserved for removals and renames. Consequence: related locations reached SARIF and the LSP in v0.19 (both formats already allow them) and the JSON report in v0.23 |
 | DEC-5 | Baseline identity under the richer finding model | **Freeze existing kinds' fingerprints behind a golden gate** recomputed over the scenario corpus. Related locations never enter a fingerprint, new kinds set `baseline_key` from sorted identity fields, and the baseline schema stays at version 1 |
 | DEC-6 | The public policy-test format | **Promote the one-scenario-per-document testkit schema**, with `given.fixture:`, its own version field and a published JSON Schema; publish the existing `alint-testkit` as the runner rather than creating a second facade |
 | DEC-7 | The IR proof strategy | **Pilot on the new `key_parity` kind, then port existing kinds only under differential shadow evaluation** with zero differences for one release |
-| DEC-8 | Named kinds versus generic constraints for the relational gaps | **Named v1 kinds implemented on the IR**; no standalone evaluators for those gaps before Phase 2; the generic `constraint` is the escape hatch |
+| DEC-8 | Named kinds versus generic constraints for the relational gaps | **Named v1 kinds (`key_parity`) and opt-in bundled `@v2` rulesets (`js/workspace-deps@v2`, ADR-0048/0050) implemented on the IR**; no standalone evaluators for those gaps before Phase 2; the generic `constraint` is the escape hatch |
 | DEC-9 | The DSL version boundary and its order relative to v1.0 | **`version: 2` ships before v1.0** (not the review's post-1.0 recommendation). v1.0 therefore follows Phase 3 and freezes both `version: 1` and `version: 2`, together with the plugin contract 1.0 |
 | DEC-10 | The syntax-analysis and format-extension line | **By default the core ships a reasonable set of data and document format adapters** (the eight config formats, CommonMark, and planned tabular and front-matter adapters) and no programming-language syntax. **Every format, built-in included, sits behind one public adapter contract**, so further adapters (including syntax adapters) can be written, distributed, and enabled by other repositories, users, and developers. The adapter contract is designed with the Phase 2 IR, not deferred to the plugin phase |
 | DEC-11 | Time-dependent rules and constitution invariant 1 | **A global `--as-of` input** (CLI flag and `ALINT_AS_OF`); without it, time-dependent kinds use the HEAD commit time; outside a Git repository they report an analysis failure unless `--as-of` is given; recorded in a superseding ADR |
@@ -2054,7 +2065,7 @@ outcome differs from the review's recommendation, the outcome column says so.
 | Q3 | Do exception relations supersede ADR-0006's rejection of config-embedded suppressions, and what is the stale default? | 4 | yes, by a superseding ADR justified by the stale check; stale exceptions warn by default and fail under the existing strict flag; the first release keeps exceptions in the top-level config file |
 | Q4 | Which value types are core? | 2 | **Decided 2026-10-24 (ADR-0023):** primitives with lexeme-preserving numbers, path, lists, and records; semantic scalars (`semver`, SPDX) only with several consumers |
 | Q5 | How are object keys and duplicate entries represented across all eight formats? | 1a | as ordered entry rows with spans, never as a JSON object |
-| Q6 | What is the smallest join vocabulary that covers the corpus without accidental quadratic plans? | 3 | **Decided 2026-11-14 (ADR-0034):** grouping, equality semi-joins and an inner equality join whose one side must be unique on the key; the reserved join limits enforced; no cross products and no finding cap |
+| Q6 | What is the smallest join vocabulary that covers the corpus without accidental quadratic plans? | 3 | **Decided 2026-11-14 (ADR-0034), amended v0.24 (ADR-0048 #7a, #596) & v0.25 (ADR-0051):** grouping, equality semi-joins, unique-side inner equality join (plus `anti`/`left` join in v0.25), reserved join limits enforced, and a configurable per-rule finding cap (`limits.findings_per_rule`, default 10,000, hard cap 1,000,000) |
 | Q7 | Are relation rows user-visible in JSON output? | 1b | **Decided 2026-10-18 (ADR-0022):** only through bounded experimental `explain --trace --preview`; this is not the Phase 2 relation IR |
 | Q8 | Which existing kinds compile to generic constraints, and which stay native? | 2 | decided per kind from the shadow-port results; graph, Unicode, and Git kernels stay native |
 | Q9 | Can snapshot views support every pure rule? | 5 | no; the `KindMeta` inventory declares snapshot compatibility and incompatible rules are rejected per view |
@@ -2062,24 +2073,24 @@ outcome differs from the review's recommendation, the outcome column says so.
 | Q16 | Name and repository of the WIT contract compiler, and its first-release scope | now | **Decided 2026-10-14:** `witforge` (`asamarts/witforge`), private first, public with 0.1 once alint's contract `0.x` consumes it; MVP emits Rust types and traits plus `.proto` with the lockfile, JSON Schema next |
 | Q17 | The plugin manifest and `alint build` manifest formats, and how plugin kinds are namespaced in `.alint.yml` | 6 | `<plugin>/<kind>` kind names; YAML for `plugins:` in config; TOML for the build manifest |
 | Q11 | How do versions mix across `extends:`, and when does `requires:` land? | 1b | **Decided 2026-10-18 (ADR-0022):** every source is checked before merge; v2 consumers may extend v1 sources, never the reverse; v1 gains literal minimum `requires.alint` stable triplets |
-| Q12 | How are named objects namespaced and protected from shadowing? | 3 | **Decided 2026-11-14 (ADR-0034):** a namespace per source, qualified references through an `extends:` alias, no re-export, each object gated by its source, capability monotonicity after resolution; v2 sources are local files in v0.23 |
+| Q12 | How are named objects namespaced and protected from shadowing? | 3 | **Decided 2026-11-14 (ADR-0034), amended v0.24 (ADR-0048 #3c, ADR-0050 D10) & v0.25 (ADR-0051):** a namespace per source, qualified references through an `extends:` alias, no re-export, each object gated by its source, capability monotonicity after resolution; local v2 in v0.23, bundled `@v2` in v0.24, remote/nested/inline v2 in v0.25 |
 | Q13 | How are paths compared in joins? | 2 | **Decided 2026-10-24 (ADR-0023):** byte-exact on normalized paths, opt-in case folding, never host-dependent |
-| Q14 | What is the stability tier of `explain --trace` and previews? | 1b | **Decided 2026-10-18 (ADR-0022):** separate experimental JSON until v2 is stable; stable static explain JSON is unchanged |
-| Q15 | Is the `when` expression syntax evolved in place or replaced for v2? | 3 | **Decided 2026-11-14 (ADR-0034):** v1 `when` unchanged in v2; rows are filtered by a structural `where:` with a fixed transform list; no expression language in v0.23 |
+| Q14 | What is the stability tier of `explain --trace` and previews? | 1b | **Decided 2026-10-18 (ADR-0022):** separate experimental JSON until v2 stabilizes in v0.25 (ADR-0051); stable static explain JSON is unchanged |
+| Q15 | Is the `when` expression syntax evolved in place or replaced for v2? | 3 | **Decided 2026-11-14 (ADR-0034), extended v0.24 (ADR-0050 D8):** v1 `when` unchanged in v2; rows are filtered by a structural `where:` with linear-time fixed and parameterized transforms |
 
 ### 13.3 Records this program would amend or supersede
 
 | Record | What changes | When |
 |---|---|---|
-| Constitution invariant 1 (determinism) | an explicit time input and a declared-host-input class (DEC-11) | Phase 1a |
+| Constitution invariant 1 (determinism) | an explicit time input and a declared-host-input class (DEC-11) | Phase 1a; recorded by ADR-0020 (v0.19) |
 | Constitution invariant 2 and ADR-0003 (dispatch) | full-index context separated from target selection (Q2) | Phase 3; recorded by ADR-0034, with the enforcing tests restated by ADR-0037 |
-| ADR-0002 (YAML, flat merge by id) | per-source version/requirement checks (Q11), then namespaced modules and a `version: 2` envelope (DEC-9, Q12) | Phase 1b, then Phases 3 and 4; Phase 1b recorded by ADR-0022; Phase 3's per-source namespaces and `extends:` aliases by ADR-0034 decision 4, and its envelope by decision 1 |
-| ADR-0004 (trust boundary) | policy-test host grants (DEC-6), then plugin and named-object grants (DEC-14f, Q12) | Phase 1b, then Phases 3 and 6; Phase 1b recorded by ADR-0022; Phase 3's named-object gates by ADR-0034 decision 4, for local v2 sources only |
+| ADR-0002 (YAML, flat merge by id) | per-source version/requirement checks (Q11), then namespaced modules and a `version: 2` envelope (DEC-9, Q12) | Phase 1b, then Phases 3 and 4; Phase 1b recorded by ADR-0022; Phase 3's per-source namespaces and `extends:` aliases by ADR-0034 decision 4, bundled v2 by ADR-0048/0050, remote/nested v2 by ADR-0051 |
+| ADR-0004 (trust boundary) | policy-test host grants (DEC-6), then plugin and named-object grants (DEC-14f, Q12) | Phase 1b, then Phases 3 and 6; Phase 1b recorded by ADR-0022; Phase 3's named-object gates by ADR-0034 decision 4 (local), ADR-0048/0050 (bundled), and ADR-0051 (remote/nested v2) |
 | `ARCHITECTURE.md` "Plugin model" (native Rust plugins out of scope) | compiled-in native plugins, process plugins, and WASM components (DEC-14) | updated 2026-10-14 |
 | ADR-0006 (baseline) | exception relations and the stale default (Q3); fingerprint freeze stated explicitly (DEC-5) | Phases 1a and 4 |
 | ADR-0008 (`git_tracked_only` is a kind option) | a selector-level `tracked` predicate implemented for every domain | not in v0.23: ADR-0034 decision 2 adds no predicate; ADR-0008 stands |
 | ADR-0009, ADR-0012, ADR-0013 (explain and output projections) | an evaluating trace and new finding fields under the completeness gates | Phases 1a and 1b; Phase 1b recorded by ADR-0022 |
-| ADR-0010 (manifest values never decide verdicts) | policy-source files (DEC-12) | before `editorconfig_conforms` |
+| ADR-0010 (manifest values never decide verdicts) | policy-source files (DEC-12) | Phase 1a; recorded by ADR-0021 (v0.19) |
 | ADR-0017 (fix model) | generic edit plans built on `sync_from` and the deferred section 5.2.4 transaction | after Phase 3 |
 | Roadmap backlog and v1.0 milestone | plugin plan of record (DEC-14) and DSL ordering (DEC-9) | on acceptance of DEC-1 |
 

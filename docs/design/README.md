@@ -65,3 +65,4 @@ in `docs/adr/` is missing from this table.
 | [0048](../adr/0048-v024-owner-decisions.md) | v0.24 owner decisions: saphyr exit, Phase 3 completion, owned walker, LSP rewrite, backlog drain, and plugins to v0.25 | accepted |
 | [0049](../adr/0049-baseline-preferred-paths-for-repeated-fingerprints.md) | Baseline entries record visible preferred paths for repeated fingerprints | accepted |
 | [0050](../adr/0050-v024-phase-3-completion-design.md) | v0.24 Phase 3 completion design decisions (`version: 2` operators, `#592` to `#598`, B1, C4, strict JSON, bundled `version: 2`) | accepted |
+| [0051](../adr/0051-v025-owner-decisions.md) | v0.25 owner decisions: `version: 2` GA, general-linting DSL completion, pre-P2 API cleanup, CI/Windows hardening, and Plugin Slice P2 to v0.26 | accepted |

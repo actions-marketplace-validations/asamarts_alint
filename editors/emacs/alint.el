@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 alint contributors
 ;; Author: alint contributors
 ;; URL: https://github.com/asamarts/alint
-;; Version: 0.23.0
+;; Version: 0.24.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; SPDX-License-Identifier: Apache-2.0 OR MIT
 

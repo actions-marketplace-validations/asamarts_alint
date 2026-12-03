@@ -2,9 +2,9 @@
 
 Status: done (2026-11-01). All seven steps of section 4 are done: witforge is on crates.io, the
 W2-7 job checks the contract against the pinned release in default CI (#417, against witforge
-0.1.1 at the tag), and W3 (#418) and the v0.21.0 tag (#420) followed. `main` pins witforge 0.6.0
-since #625, which added `# witforge order v1` to `wire.lock`, enforced per-generator ownership
-headers, and regenerated the consumer crate.
+0.1.1 at the tag), and W3 (#418) and the v0.21.0 tag (#420) followed. `main` pins witforge 0.7.0
+(bumped in #647, after #625 adopted 0.6.0's `# witforge order v1` in `wire.lock`, enforced
+per-generator ownership headers, and regenerated the consumer crate).
 The owner's decisions are in section 3; the contract's status is recorded in
 [ADR-0027](../../adr/0027-plugin-contract-0-1-stays-a-draft.md). The gate this plan clears is
 [ADR-0025](../../adr/0025-v021-pre-release-decisions.md) decision 4: v0.21.0 is not tagged until

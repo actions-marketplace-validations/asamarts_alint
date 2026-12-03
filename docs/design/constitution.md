@@ -1,6 +1,6 @@
 # alint constitution
 
-Status: living document. Last reviewed 2026-06-10.
+Status: living document. Last reviewed 2026-12-03.
 
 These are alint's load-bearing invariants: the properties that must hold on every change,
 stated once so they stop being re-derived each cycle. Each invariant names its enforcing
@@ -14,8 +14,10 @@ wins and this document is wrong.
 ## Correctness and behavior
 
 1. Determinism. Output (report, violations, fixes) is byte-identical across runs on the same
-   input. No reliance on HashMap iteration order or filesystem readdir order. Enforced by the
-   post-walk sort and per-rule output sorting; see ADR-0003.
+   input and explicit analysis time (`--as-of` / `ALINT_AS_OF`, defaulting to HEAD commit time;
+   see ADR-0020). No reliance on HashMap iteration order, wall clock, or filesystem readdir order.
+   Enforced by the post-walk sort, per-rule output sorting, and the `rules-do-not-read-wall-clock`
+   dogfood rule; see ADR-0003 and ADR-0020.
 2. Cross-file dispatch. A rule with `requires_full_index() == true` evaluates over the whole index,
    never the `--changed` subset. A path scope it declares (for `constraint`, its trigger scope)
    decides only whether it runs under `--changed`, never what it sees (ADR-0034 decision 3,

@@ -167,7 +167,7 @@ if [[ "$rc" -ne 0 ]]; then
     exit 0
   fi
   report "regression" "$bench_log"
-  echo "::error title=Deterministic perf gate::Ir regression > +2% (or branch > +50%) vs base"
+  echo "::error title=Deterministic perf gate::Ir regression > +2% (or EstimatedCycles > +5%) vs base"
   exit 1
 fi
 report "pass" "$bench_log"
