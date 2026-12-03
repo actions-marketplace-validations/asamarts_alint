@@ -139,7 +139,10 @@ enum Mode {
     Stdout { file: String },
     /// Snapshot the `outputs` scope, run the in-place generator, diff,
     /// then restore. `globs` are kept for the violation message.
-    Mutating { outputs: Scope, globs: Vec<String> },
+    Mutating {
+        outputs: Box<Scope>,
+        globs: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -677,7 +680,10 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             }
             let outputs = Scope::from_patterns(&globs)
                 .map_err(|e| Error::rule_config(&spec.id, format!("invalid `outputs`: {e}")))?;
-            Mode::Mutating { outputs, globs }
+            Mode::Mutating {
+                outputs: Box::new(outputs),
+                globs,
+            }
         }
         (Some(_), Some(_)) => {
             return Err(Error::rule_config(
@@ -745,7 +751,7 @@ mod tests {
             policy_url: None,
             message: None,
             mode: Mode::Mutating {
-                outputs: Scope::from_patterns(&globs).unwrap(),
+                outputs: Box::new(Scope::from_patterns(&globs).unwrap()),
                 globs,
             },
             command: command.iter().map(ToString::to_string).collect(),

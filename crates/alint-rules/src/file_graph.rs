@@ -293,7 +293,7 @@ enum Require {
     NoDangling,
     /// No node is unreferenced, except those matching a `roots` glob.
     NoOrphans {
-        roots: Option<Scope>,
+        roots: Option<Box<Scope>>,
     },
     ForbiddenEdges(Vec<ForbiddenPattern>),
     /// The `derive_target` output must embed the source's current
@@ -382,7 +382,7 @@ impl Rule for FileGraphRule {
             Require::ForbiddenEdges(pats) => self.check_forbidden(ctx, &nodes, pats),
             Require::Acyclic => self.check_acyclic(ctx, &nodes),
             Require::NoDangling => self.check_no_dangling(ctx, &nodes),
-            Require::NoOrphans { roots } => self.check_no_orphans(ctx, &nodes, roots.as_ref()),
+            Require::NoOrphans { roots } => self.check_no_orphans(ctx, &nodes, roots.as_deref()),
             Require::Fresh { algo, marker } => self.check_fresh(ctx, &nodes, *algo, marker),
         })
     }
@@ -1083,10 +1083,9 @@ fn resolve_map_require(map: RequireMap, cfg: &impl Fn(String) -> Error) -> Resul
         let roots = if spec.roots.is_empty() {
             None
         } else {
-            Some(
-                Scope::from_patterns(&spec.roots)
-                    .map_err(|err| cfg(format!("invalid `no_orphans.roots` glob: {err}")))?,
-            )
+            Some(Box::new(Scope::from_patterns(&spec.roots).map_err(
+                |err| cfg(format!("invalid `no_orphans.roots` glob: {err}")),
+            )?))
         };
         return Ok(Require::NoOrphans { roots });
     }

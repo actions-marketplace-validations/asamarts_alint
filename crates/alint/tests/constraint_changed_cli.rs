@@ -630,17 +630,17 @@ fn an_untracked_repository_runs_the_rules_that_read_below_it() {
     );
 }
 
-/// A class can match a separator: `a[!x]sm/*.json` matches `a/sm/y.json`, so
-/// a change to `a/sm/.gitignore` that lets the walk read `y.json` runs the
-/// rule, as a full check would find.
+/// An alternation can match a separator: `a{/,_}sm/*.json` matches
+/// `a/sm/y.json`, so a change to `a/sm/.gitignore` that lets the walk read
+/// `y.json` runs the rule, as a full check would find.
 #[test]
-fn an_ignore_file_change_runs_a_rule_whose_class_matches_a_separator() {
+fn an_ignore_file_change_runs_a_rule_whose_pattern_matches_a_separator() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     write(
         root,
         ".alint.yml",
-        "version: 2\nrelations:\n  values:\n    from: { paths: \"a[!x]sm/*.json\" }\n    \
+        "version: 2\nrelations:\n  values:\n    from: { paths: \"a{/,_}sm/*.json\" }\n    \
          read: { json: \"$.v\" }\n    fields: { v: value }\nrules:\n  - id: values-unique\n    \
          kind: constraint\n    input: values\n    assert: { unique: { key: [v] } }\n    \
          level: error\n",

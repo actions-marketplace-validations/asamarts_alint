@@ -494,10 +494,15 @@ pub fn literal_glob_path(pattern: &str) -> Option<String> {
             '\\' if !cfg!(windows) => out.push(chars.next()?),
             '[' => {
                 // Only a single-char class `[x]` is literal (`[[]`, `[]]`, `[*]`).
+                // Under `literal_separator(true)` globset 0.4.22+ refuses to match
+                // `/` inside a character class, so `[/]` is not literal `/`.
                 // On Unix `globset` treats `\` as an escape inside `[...]`, so
                 // `[\]` escapes the closing bracket and is an invalid class.
                 let x = chars.next()?;
-                if matches!(x, '!' | '^') || (!cfg!(windows) && x == '\\') || chars.next()? != ']' {
+                if matches!(x, '!' | '^' | '/')
+                    || (!cfg!(windows) && x == '\\')
+                    || chars.next()? != ']'
+                {
                     return None;
                 }
                 out.push(x);
@@ -2261,7 +2266,7 @@ mod tests {
                 '\\' if !cfg!(windows) => out.push(chars.next()?),
                 '[' => {
                     let x = chars.next()?;
-                    if matches!(x, '!' | '^')
+                    if matches!(x, '!' | '^' | '/')
                         || (!cfg!(windows) && x == '\\')
                         || chars.next()? != ']'
                     {
@@ -2795,6 +2800,8 @@ mod tests {
         );
         assert_eq!(literal_glob_path("app/*.tsx"), None);
         assert_eq!(literal_glob_path("app/[ab]"), None);
+        assert_eq!(literal_glob_path("[/]"), None);
+        assert_eq!(literal_glob_path("a[/]b"), None);
         assert_eq!(literal_glob_path("a{b,c}"), None);
         for raw in ["app/[slug]", "x/{y}", "q?/z*"] {
             assert_eq!(literal_glob_path(&glob_escape(raw)).as_deref(), Some(raw));

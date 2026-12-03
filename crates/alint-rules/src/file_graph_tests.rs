@@ -508,7 +508,7 @@ fn no_orphans_roots_exempts_entry_point() {
         r#"import\s+"([^"]+)""#,
         Resolve::RelativeToRepoRoot,
         Require::NoOrphans {
-            roots: Some(scope("proto/a.proto")),
+            roots: Some(Box::new(scope("proto/a.proto"))),
         },
     );
     assert!(

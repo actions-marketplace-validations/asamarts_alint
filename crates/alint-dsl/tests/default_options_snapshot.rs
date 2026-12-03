@@ -48,19 +48,26 @@ fn elide_verbose_blocks(input: &str) -> String {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_end();
-        let is_noisy = trimmed.ends_with("Scope {")
+        let open_delim = if trimmed.ends_with("Scope {")
             || trimmed.ends_with("GlobSet {")
-            || trimmed.ends_with("GlobMatcher {");
-        if is_noisy {
+            || trimmed.ends_with("GlobMatcher {")
+        {
+            Some(('{', '}'))
+        } else if trimmed.ends_with("GlobSet(") {
+            Some(('(', ')'))
+        } else {
+            None
+        };
+        if let Some((open, close_ch)) = open_delim {
             let indent = line.len() - line.trim_start().len();
-            let prefix = &line[..line.rfind('{').unwrap()];
+            let prefix = line[..line.rfind(open).unwrap()].trim_end();
             out.push_str(prefix);
-            out.push_str("{ ... },\n");
+            out.push_str(" { ... },\n");
             i += 1;
             while i < lines.len() {
                 let close = lines[i];
                 let close_indent = close.len() - close.trim_start().len();
-                if close_indent == indent && close.trim_start().starts_with('}') {
+                if close_indent == indent && close.trim_start().starts_with(close_ch) {
                     i += 1;
                     break;
                 }
