@@ -93,11 +93,11 @@ excludes file), so the host's Git setup never hides a nested config from a test 
 | 3 | The runner could not safely establish or operate its sandbox, or a snapshot write failed |
 
 `--format json` emits the stable
-[`policy-test-report` schema](https://github.com/asamarts/alint/blob/main/schemas/v1/policy-test-report.json).
+[`policy-test-report` schema](https://github.com/zeropier/alint/blob/main/schemas/v1/policy-test-report.json).
 The report contains normalized sources, names, tags, ordered step observations,
 structured mismatches, validation issues, and deterministic summary counts.
 
 ## See also
 
-- [Rule authoring](https://github.com/asamarts/alint/blob/main/docs/development/rule-authoring.md): policy-test structure and bundled-ruleset conventions
+- [Rule authoring](https://github.com/zeropier/alint/blob/main/docs/development/rule-authoring.md): policy-test structure and bundled-ruleset conventions
 - [alint check](/docs/cli/check/): run a policy against a real repository

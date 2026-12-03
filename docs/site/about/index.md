@@ -29,20 +29,20 @@ Scope is the filesystem shape and contents of a repository, not the semantics of
 
 ## Project links
 
-- **Source**: [github.com/asamarts/alint](https://github.com/asamarts/alint)
+- **Source**: [github.com/zeropier/alint](https://github.com/zeropier/alint)
 - **Crates**: [crates.io/crates/alint](https://crates.io/crates/alint)
 - **Rust API docs**: [docs.rs/alint](https://docs.rs/alint), [docs.rs/alint-core](https://docs.rs/alint-core)
-- **Container**: [ghcr.io/asamarts/alint](https://ghcr.io/asamarts/alint)
-- **Homebrew**: [asamarts/homebrew-alint](https://github.com/asamarts/homebrew-alint)
+- **Container**: [ghcr.io/zeropier/alint](https://ghcr.io/zeropier/alint)
+- **Homebrew**: [zeropier/homebrew-alint](https://github.com/zeropier/homebrew-alint)
 - **npm**: [@asamarts/alint](https://www.npmjs.com/package/@asamarts/alint)
 - **PyPI**: [pypi.org/project/alint](https://pypi.org/project/alint/)
-- **GitHub Action**: [asamarts/alint](/docs/integrations/github-actions/)
+- **GitHub Action**: [zeropier/alint](/docs/integrations/github-actions/)
 
 ## License
 
 alint is dual-licensed under either of:
 
-- [Apache License 2.0](https://github.com/asamarts/alint/blob/main/LICENSE-APACHE) (SPDX `Apache-2.0`)
-- [MIT License](https://github.com/asamarts/alint/blob/main/LICENSE-MIT) (SPDX `MIT`)
+- [Apache License 2.0](https://github.com/zeropier/alint/blob/main/LICENSE-APACHE) (SPDX `Apache-2.0`)
+- [MIT License](https://github.com/zeropier/alint/blob/main/LICENSE-MIT) (SPDX `MIT`)
 
 at your option. Contributions are dual-licensed the same way unless explicitly stated otherwise.

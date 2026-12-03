@@ -9,7 +9,7 @@ The shortest useful `.alint.yml` adopts a bundled ruleset and nothing else.
 
 ```yaml
 # .alint.yml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 version: 1
 extends:
   - alint://bundled/oss-baseline@v1

@@ -18,7 +18,7 @@ use zed_extension_api::{
     LanguageServerId, Result,
 };
 
-const REPO: &str = "asamarts/alint";
+const REPO: &str = "zeropier/alint";
 const EXTENSION_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SHA256_BYTES: usize = 4096;

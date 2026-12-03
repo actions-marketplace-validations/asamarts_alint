@@ -110,7 +110,7 @@ Each `<owner>-<repo>/.alint.yml` is a working config. To use one as a starting
 point for your own repo:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/asamarts/alint/main/examples/<owner>-<repo>/.alint.yml \
+curl -fsSL https://raw.githubusercontent.com/zeropier/alint/main/examples/<owner>-<repo>/.alint.yml \
   > .alint.yml
 alint check
 ```

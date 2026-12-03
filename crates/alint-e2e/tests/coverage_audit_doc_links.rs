@@ -318,7 +318,7 @@ fn github_readme_fragment_links_resolve_to_real_headings() {
             continue;
         };
         for url in links(&strip_code(&text)) {
-            if let Some(frag) = url.strip_prefix("https://github.com/asamarts/alint#")
+            if let Some(frag) = url.strip_prefix("https://github.com/zeropier/alint#")
                 && !slugs.contains(frag)
             {
                 broken.push(format!("{rel}: broken README anchor `#{frag}` in `{url}`"));

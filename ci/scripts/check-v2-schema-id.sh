@@ -88,7 +88,7 @@ ANY_V2_MODELINE_LINE_RE = re.compile(
 STRICT_MODELINE_RE = re.compile(
     r"^\s*#\s*yaml-language-server:\s*\$schema=(\S+)\s*$"
 )
-ID_PREFIX = "https://raw.githubusercontent.com/asamarts/alint/"
+ID_PREFIX = "https://raw.githubusercontent.com/zeropier/alint/"
 ID_SUFFIX = "/schemas/v2/config.json"
 
 MODELINE_DOCS = (

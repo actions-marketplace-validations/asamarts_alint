@@ -5,8 +5,8 @@ features, and submit code.
 
 ## Quick links
 
-- **Bugs / unexpected behaviour**: open an [issue](https://github.com/asamarts/alint/issues/new/choose) using the bug-report template
-- **Feature ideas / new rule kinds**: open an issue with the feature-request template, or start a [Discussion](https://github.com/asamarts/alint/discussions) under "Ideas" if it's still half-formed
+- **Bugs / unexpected behaviour**: open an [issue](https://github.com/zeropier/alint/issues/new/choose) using the bug-report template
+- **Feature ideas / new rule kinds**: open an issue with the feature-request template, or start a [Discussion](https://github.com/zeropier/alint/discussions) under "Ideas" if it's still half-formed
 - **Help with a config**: open a Discussion under "Q&A" or an issue with the config-help template
 - **Security vulnerabilities**: see [`SECURITY.md`](SECURITY.md), do **not** file a public issue
 - **General chat / show-and-tell**: Discussions
@@ -46,7 +46,7 @@ same pattern: link to ≥3 production repos that would adopt it.
 ### Setup
 
 ```sh
-git clone https://github.com/asamarts/alint
+git clone https://github.com/zeropier/alint
 cd alint
 cargo test --workspace            # ~5s
 cargo run -p alint -- check       # dogfood: alint lints itself

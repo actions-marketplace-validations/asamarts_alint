@@ -10580,7 +10580,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/v0.24.0/schemas/v2/config.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/v0.24.0/schemas/v2/config.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "DRAFT. Schema for .alint.yml configuration files that declare `version: 2`, the experimental version of alint's configuration language. Version 2 may change in any release until one declares it stable (v0.25 at the earliest), and this draft's `$id` names the release that ships it. A version 2 config accepts every version 1 key with its version 1 meaning, plus `selectors:`, `relations:` and an `extends:` entry's `as:`. Reference: docs/site/configuration/version-2.md in the alint repository.",

@@ -24,7 +24,7 @@ import java.time.Duration
  * release artifact.
  */
 object AlintBinary {
-    private const val REPO = "asamarts/alint"
+    private const val REPO = "zeropier/alint"
     internal const val MAX_ARCHIVE_BYTES: Long = 256L * 1024L * 1024L
     internal const val MAX_SHA256_BYTES: Long = 4096L
     private val SHA256_HEX = Regex("^[0-9a-fA-F]{64}$")

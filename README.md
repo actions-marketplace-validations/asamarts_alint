@@ -1,7 +1,7 @@
 # alint
 
-[![crates.io](https://img.shields.io/github/v/tag/asamarts/alint?sort=semver&label=crates.io)](https://crates.io/crates/alint)
-[![CI](https://github.com/asamarts/alint/actions/workflows/ci.yml/badge.svg)](https://github.com/asamarts/alint/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/github/v/tag/zeropier/alint?sort=semver&label=crates.io)](https://crates.io/crates/alint)
+[![CI](https://github.com/zeropier/alint/actions/workflows/ci.yml/badge.svg)](https://github.com/zeropier/alint/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue)](#license)
 
 **A fast, general linter.**
@@ -25,7 +25,7 @@ alint writes those rules down and enforces them. It takes over from [Repolinter]
      HiDPI maps this 1:1 to device pixels (sharp) and 1x displays downscale it
      exactly 2:1 (clean). Drop the attribute and the 1760px source blows out the
      column; set it to 100% and the letters go blurry again. -->
-<img src="https://raw.githubusercontent.com/asamarts/alint/main/demo/alint.gif" width="880" alt="alint finding structural violations in a repo, fixing the mechanical ones, and leaving the structural ones for a human">
+<img src="https://raw.githubusercontent.com/zeropier/alint/main/demo/alint.gif" width="880" alt="alint finding structural violations in a repo, fixing the mechanical ones, and leaving the structural ones for a human">
 
 *A tracked `target/`, an unpinned GitHub Action, a scratch planning doc at the repo root, and whitespace drift. alint finds all of it, fixes what is mechanical, and leaves what needs a decision. No per-language linter sees any of it.*
 
@@ -113,7 +113,7 @@ You do not have to fix everything the first time alint runs. `alint baseline` re
 
 ## Where it runs
 
-- **Pull requests.** The [`asamarts/alint` GitHub Action](https://alint.org/docs/integrations/github-actions/) annotates changed lines inline or uploads SARIF to Code Scanning, and `alint check --changed` lints only the files a PR touched.
+- **Pull requests.** The [`zeropier/alint` GitHub Action](https://alint.org/docs/integrations/github-actions/) annotates changed lines inline or uploads SARIF to Code Scanning, and `alint check --changed` lints only the files a PR touched.
 - **Commits.** A [pre-commit](https://alint.org/docs/integrations/pre-commit/) hook (a prebuilt wheel, no toolchain) checks every commit; a manual `alint-fix` hook repairs on request.
 - **Your editor.** `alint lsp` is a language server (diagnostics, hover-to-explain, apply-fix code actions), with marketplace extensions for VS Code and JetBrains, a source extension for Zed, and ready configs for Neovim, Sublime Text, Emacs, and Helix.
 - **Coding agents.** The `agent` output format carries a per-violation instruction and fix command, and `alint export-agents-md` keeps the directives in `AGENTS.md` or `CLAUDE.md` in step with the rules alint enforces, so the agent and CI agree on the contract.
@@ -162,7 +162,7 @@ It runs underneath those, and keeps its rules on the filesystem so they can keep
 curl -fsSL https://alint.org/install.sh | bash
 
 # Homebrew (macOS, Linuxbrew)
-brew install asamarts/alint/alint
+brew install zeropier/alint/alint
 
 # crates.io
 cargo install alint
@@ -200,7 +200,7 @@ In the repo: [CHANGELOG.md](CHANGELOG.md) for the per-version history, [docs/ben
 ## Development
 
 ```bash
-git clone https://github.com/asamarts/alint
+git clone https://github.com/zeropier/alint
 cd alint
 cargo test --workspace     # Rust tests plus 717 declarative end-to-end policy tests
 cargo run -- check         # dogfood: alint lints its own repo

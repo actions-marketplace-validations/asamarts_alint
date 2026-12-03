@@ -1104,7 +1104,7 @@ pub fn rule_trace_schema() -> serde_json::Value {
         .expect("derived trace schema is an object");
     object.insert(
         "$id".to_string(),
-        "https://raw.githubusercontent.com/asamarts/alint/main/schemas/experimental/rule-trace.json"
+        "https://raw.githubusercontent.com/zeropier/alint/main/schemas/experimental/rule-trace.json"
             .into(),
     );
     object.insert("title".to_string(), "alint experimental rule trace".into());

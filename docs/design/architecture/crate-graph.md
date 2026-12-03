@@ -11,7 +11,7 @@ against `cargo metadata`, so this can't drift from the manifests.
 
 <likec4-view view-id="crateGraph"></likec4-view>
 
-(The diagram renders interactively on alint.org. GitHub strips the web component; the same view is a static Mermaid flowchart in [DIAGRAMS.md](https://github.com/asamarts/alint/blob/main/docs/design/architecture/DIAGRAMS.md).)
+(The diagram renders interactively on alint.org. GitHub strips the web component; the same view is a static Mermaid flowchart in [DIAGRAMS.md](https://github.com/zeropier/alint/blob/main/docs/design/architecture/DIAGRAMS.md).)
 
 ## Crates by tier
 

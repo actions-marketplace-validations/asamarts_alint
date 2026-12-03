@@ -663,7 +663,7 @@ jobs:
       - name: alint check
         env:
           ALINT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
+        uses: zeropier/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
 ```
 
 ### `git_commit_signed_off`
@@ -1087,7 +1087,9 @@ Output is drained while the child runs (a child writing more than a pipe buffer 
 
 ## Fix operations
 
-Every `fix:` block uses one of these ops (each op also accepts an optional `applicability: safe | unsafe` override). See [ARCHITECTURE.md](https://github.com/asamarts/alint/blob/main/docs/design/ARCHITECTURE.md#fix-operations) for the full cross-reference of which op pairs with which rule kind.
+<!-- alint:since=0.24.0 -->
+Every `fix:` block uses one of these ops (each op also accepts an optional `applicability: safe | unsafe` override). See [ARCHITECTURE.md](https://github.com/zeropier/alint/blob/main/docs/design/ARCHITECTURE.md#fix-operations) for the full cross-reference of which op pairs with which rule kind.
+<!-- /alint:since -->
 
 **Path-only** (ignore `fix_size_limit`):
 

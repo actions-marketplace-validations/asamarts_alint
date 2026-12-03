@@ -2311,9 +2311,9 @@ fn trusted_extends_cli_gates_remote_ignore_and_honors_untrusted() {
     let cache_roots = [
         home.path().join("cache/alint/rulesets"),
         home.path()
-            .join("Library/Caches/org.asamarts.alint/rulesets"),
+            .join("Library/Caches/org.zeropier.alint/rulesets"),
         home.path()
-            .join("localappdata/asamarts/alint/cache/rulesets"),
+            .join("localappdata/zeropier/alint/cache/rulesets"),
     ];
     for root in &cache_roots {
         std::fs::create_dir_all(root).unwrap();

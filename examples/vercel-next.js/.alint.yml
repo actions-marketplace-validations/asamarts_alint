@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 # ============================================================================
 # alint config for vercel/next.js  — re-analysis @ shallow HEAD, 2026-05-25
 # Targets alint v0.10 + v0.11 (was authored for v0.9.17).

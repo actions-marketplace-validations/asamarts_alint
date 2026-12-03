@@ -2,7 +2,7 @@
 #
 # alint's release Docker image. Built by `.github/workflows/release.yml`
 # as part of the multi-arch release; pushed to
-# `ghcr.io/asamarts/alint:<tag>` + `:latest`.
+# `ghcr.io/zeropier/alint:<tag>` + `:latest`.
 #
 # The image intentionally does NOT build from source — the release
 # workflow pre-stages the musl binaries under
@@ -13,7 +13,7 @@
 #
 # Usage:
 #
-#   docker run --rm -v "$PWD:/repo" ghcr.io/asamarts/alint:latest check
+#   docker run --rm -v "$PWD:/repo" ghcr.io/zeropier/alint:latest check
 #
 # Runs as the distroless `nonroot` user (UID 65532). Files on the
 # mounted volume must be world-readable; if `alint fix` needs to

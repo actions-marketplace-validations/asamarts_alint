@@ -1231,7 +1231,7 @@ the schema-level pitfalls above at keystroke time — before you ever run
 To opt in, drop a one-line directive at the top of your `.alint.yml`:
 
 ```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 version: 1
 extends:
   - alint://bundled/oss-baseline@v1
@@ -1247,7 +1247,7 @@ that ships it, and the version 1 schema refuses a version 2 config, so a version
 draft in its own modeline:
 
 ```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/v0.24.0/schemas/v2/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/v0.24.0/schemas/v2/config.json
 version: 2
 selectors:
   docs: { paths: "docs/**/*.md" }

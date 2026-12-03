@@ -19,7 +19,7 @@ export function resolveTarget(platform: string, arch: string): string {
     const supported = Object.keys(map).join(", ");
     throw new Error(
       `unsupported platform ${platform}/${arch} (supported: ${supported}). ` +
-        `Download manually from https://github.com/asamarts/alint/releases`,
+        `Download manually from https://github.com/zeropier/alint/releases`,
     );
   }
   return target;

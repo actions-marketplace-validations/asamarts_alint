@@ -30,8 +30,8 @@ new-format Sigstore bundle) but no GitHub account.
 license bundle, and the container image are attested:
 
 ```
-gh attestation verify alint-<version>-<target>.tar.gz --repo asamarts/alint
-gh attestation verify oci://ghcr.io/asamarts/alint:<version> --repo asamarts/alint
+gh attestation verify alint-<version>-<target>.tar.gz --repo zeropier/alint
+gh attestation verify oci://ghcr.io/zeropier/alint:<version> --repo zeropier/alint
 ```
 
 **Signature over the checksum manifest**, no GitHub CLI needed. `SHA256SUMS` is
@@ -40,7 +40,7 @@ manifest, then check any downloaded asset against it:
 
 ```
 cosign verify-blob --bundle SHA256SUMS.cosign.bundle \
-  --certificate-identity "https://github.com/asamarts/alint/.github/workflows/release.yml@refs/tags/v<version>" \
+  --certificate-identity "https://github.com/zeropier/alint/.github/workflows/release.yml@refs/tags/v<version>" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
@@ -49,8 +49,8 @@ sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check -
 **Container image signature.** cosign resolves the tag to the digest it signed (pin `<version>` in `--certificate-identity` so an older signed tag cannot be replayed):
 
 ```
-cosign verify ghcr.io/asamarts/alint:<version> \
-  --certificate-identity "https://github.com/asamarts/alint/.github/workflows/release.yml@refs/tags/v<version>" \
+cosign verify ghcr.io/zeropier/alint:<version> \
+  --certificate-identity "https://github.com/zeropier/alint/.github/workflows/release.yml@refs/tags/v<version>" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -76,7 +76,7 @@ Email **security@alint.org** with:
   with your name + optional affiliation)
 
 You can also report privately via [GitHub's private vulnerability reporting](
-https://github.com/asamarts/alint/security/advisories/new) if you prefer that
+https://github.com/zeropier/alint/security/advisories/new) if you prefer that
 channel.
 
 PGP-encrypted reports are accepted. Key fingerprint published on request to
@@ -102,9 +102,9 @@ In scope:
   (`alint`, `alint-core`, `alint-rules`, `alint-dsl`, `alint-output`,
   `alint-lsp`, `alint-testkit`)
 - The bundled rulesets compiled into the binary
-- The official GitHub Action (`asamarts/alint`)
-- The Docker image (`ghcr.io/asamarts/alint`)
-- The Homebrew formula (`asamarts/homebrew-alint`)
+- The official GitHub Action (`zeropier/alint`)
+- The Docker image (`ghcr.io/zeropier/alint`, or `ghcr.io/asamarts/alint` for v0.24.0 and earlier)
+- The Homebrew formula (`zeropier/homebrew-alint`)
 - The npm package (`@asamarts/alint`)
 - The PyPI distribution (`alint`)
 - The official editor extensions maintained in this repo (`editors/vscode`,
@@ -122,10 +122,10 @@ Out of scope (report directly to upstream):
 ## Disclosure of past vulnerabilities
 
 Published advisories live at
-https://github.com/asamarts/alint/security/advisories. Each one is listed here
+https://github.com/zeropier/alint/security/advisories. Each one is listed here
 too, with the release that fixes it:
 
-- **[GHSA-78jj-xfpm-g6px](https://github.com/asamarts/alint/security/advisories/GHSA-78jj-xfpm-g6px)**
+- **[GHSA-78jj-xfpm-g6px](https://github.com/zeropier/alint/security/advisories/GHSA-78jj-xfpm-g6px)**
   (fixed and published in 0.23.0): ways around the policy-test sandbox and the
   trust given to `extends:` rulesets, nested configs and editor workspaces, in
   `alint test`, `alint fix`, `alint check` and `alint lsp`. The 0.23.0 entry of

@@ -1,6 +1,6 @@
 # alint for Sublime Text
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in Sublime Text, via the `alint lsp` language server and the
 [`LSP`](https://packagecontrol.io/packages/LSP) package. This is a
 **config** integration (Tier 2).

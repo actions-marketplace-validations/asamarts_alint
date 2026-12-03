@@ -183,8 +183,8 @@ expect:
 
 Each `when` entry has one `expect` entry. Present channels are exact; omitted channels are
 unasserted. A firing check normally uses `exit: policy_failure` and a non-empty `violations`
-list. See the [policy-test contract](https://github.com/asamarts/alint/blob/main/docs/design/v0.20/policy-tests.md) and generated
-[`schemas/v1/policy-test.json`](https://github.com/asamarts/alint/blob/main/schemas/v1/policy-test.json) for fixtures, capabilities,
+list. See the [policy-test contract](https://github.com/zeropier/alint/blob/main/docs/design/v0.20/policy-tests.md) and generated
+[`schemas/v1/policy-test.json`](https://github.com/zeropier/alint/blob/main/schemas/v1/policy-test.json) for fixtures, capabilities,
 matchers, fixes, final-tree assertions, and snapshots.
 
 For git-aware rules, add `given.git: { init: true, add: [<paths>], commit: true }`.

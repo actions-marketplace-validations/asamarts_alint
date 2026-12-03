@@ -25,20 +25,20 @@ pub(crate) const RELEASE: &str = "${rel}";
 EOF
   cat > "$dir/schemas/v2/config.json" <<EOF
 {
-  "\$id": "https://raw.githubusercontent.com/asamarts/alint/${id_rel}/schemas/v2/config.json",
+  "\$id": "https://raw.githubusercontent.com/zeropier/alint/${id_rel}/schemas/v2/config.json",
   "title": "alint v2",
   "properties": { "example": { "const": "${prop_val}" } }
 }
 EOF
   cat > "$dir/docs/site/configuration/version-2.md" <<EOF
 \`\`\`yaml
-# yaml-language-server: \$schema=https://raw.githubusercontent.com/asamarts/alint/${doc1_rel}/schemas/v2/config.json
+# yaml-language-server: \$schema=https://raw.githubusercontent.com/zeropier/alint/${doc1_rel}/schemas/v2/config.json
 version: 2
 \`\`\`
 EOF
   cat > "$dir/docs/development/CONFIG-AUTHORING.md" <<EOF
 \`\`\`yaml
-# yaml-language-server: \$schema=https://raw.githubusercontent.com/asamarts/alint/${doc2_rel}/schemas/v2/config.json
+# yaml-language-server: \$schema=https://raw.githubusercontent.com/zeropier/alint/${doc2_rel}/schemas/v2/config.json
 version: 2
 \`\`\`
 EOF
@@ -183,7 +183,7 @@ r12="$TMP_BASE/r12"
 make_repo "$r12" "v0.23.0" "x"
 cat > "$r12/schemas/v2/config.json" <<'EOF'
 {
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/v0.23.0/schemas/v2/config.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/v0.23.0/schemas/v2/config.json",
   "properties": { "flag": { "default": 1 } }
 }
 EOF
@@ -191,7 +191,7 @@ git -C "$r12" add -A && git -C "$r12" commit -q -m "int default"
 git -C "$r12" tag "v0.23.0"
 cat > "$r12/schemas/v2/config.json" <<'EOF'
 {
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/v0.23.0/schemas/v2/config.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/v0.23.0/schemas/v2/config.json",
   "properties": { "flag": { "default": true } }
 }
 EOF
@@ -202,14 +202,14 @@ expect_fail "release mode detects JSON 1 vs true type change" "$r12" "changed si
 r13="$TMP_BASE/r13"
 make_repo "$r13" "v0.23.0" "x"
 cat >> "$r13/docs/site/configuration/version-2.md" <<'EOF'
-  # yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v2/config.json
+  # yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v2/config.json
 EOF
 expect_fail "dev mode catches indented main-pointing second modeline" "$r13" "main/schemas/v2/config.json"
 
 r13b="$TMP_BASE/r13b"
 make_repo "$r13b" "v0.23.0" "x"
 cat > "$r13b/docs/development/CONFIG-AUTHORING.md" <<'EOF'
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/v0.23.0/schemas/v2/config.json # trailing
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/v0.23.0/schemas/v2/config.json # trailing
 EOF
 expect_fail "dev mode rejects malformed trailing-comment modeline" "$r13b" "malformed v2 schema modeline"
 

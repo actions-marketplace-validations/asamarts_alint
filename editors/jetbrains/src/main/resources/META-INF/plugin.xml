@@ -5,7 +5,7 @@
 
     <description><![CDATA[
         In-editor diagnostics, hover-to-explain, and quick-fixes for
-        <a href="https://github.com/asamarts/alint">alint</a> — the
+        <a href="https://github.com/zeropier/alint">alint</a> — the
         language-agnostic linter for repository structure, file
         existence, filename conventions, and content rules.
         <br/><br/>

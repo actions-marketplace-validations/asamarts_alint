@@ -10490,7 +10490,7 @@ Initial release. MVP.
   verification.
 - Dogfood `.alint.yml` exercising the tool against its own repo.
 
-[Unreleased]: https://github.com/asamarts/alint/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/zeropier/alint/compare/v0.24.0...HEAD
 [0.24.0]: https://github.com/asamarts/alint/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/asamarts/alint/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/asamarts/alint/compare/v0.22.0...v0.22.1

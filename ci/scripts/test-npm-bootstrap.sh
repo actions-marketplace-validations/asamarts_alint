@@ -84,7 +84,7 @@ case "$1 ${2:-}" in
     fi
     visible "$3" || not_found
     if listed NPM_TRUSTED "$3" || [[ -e "$(key "$3").trusted" ]]; then
-      printf 'type: github\nid: 1\nfile: release.yml\nrepository: asamarts/alint\npermissions: publish\n'
+      printf 'type: github\nid: 1\nfile: release.yml\nrepository: zeropier/alint\npermissions: publish\n'
     else
       echo "No trust configurations found for package ($3)"
     fi ;;
@@ -143,8 +143,8 @@ check "fresh: publishes a 0.0.0 placeholder of each package with its os/cpu" \
 check "fresh: the win32-arm64 placeholder carries win32/arm64" \
   grep -qE '^published @asamarts/alint-win32-arm64@0\.0\.0 win32/arm64$' <<<"$log"
 check "fresh: deprecates each placeholder" test "$(count '^npm deprecate @asamarts/alint-[a-z0-9-]+@0\.0\.0 ')" -eq "$N"
-check "fresh: trusts release.yml of asamarts/alint for each package" \
-  test "$(count '^npm trust github @asamarts/alint-[a-z0-9-]+ --file release\.yml --repo asamarts/alint --allow-publish --yes$')" -eq "$N"
+check "fresh: trusts release.yml of zeropier/alint for each package" \
+  test "$(count '^npm trust github @asamarts/alint-[a-z0-9-]+ --file release\.yml --repo zeropier/alint --allow-publish --yes$')" -eq "$N"
 check "fresh: never touches the shim package" bash -c '! grep -qE "(publish|deprecate|trust github) @asamarts/alint( |@|$)" <<<"$0"' "$log"
 check "fresh: every command that needs 2FA runs on a terminal, where npm shows its 2FA URL" \
   bash -c '! grep -qE "^(EOTP|2FA URL hidden)" <<<"$0"' "$log"

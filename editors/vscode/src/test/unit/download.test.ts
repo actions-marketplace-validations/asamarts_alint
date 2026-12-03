@@ -188,7 +188,7 @@ describe("downloadAlint + USTAR extractor", () => {
       ]);
 
       const archiveName = `${baseDir}.tar.gz`;
-      const expectedTarUrl = `https://github.com/asamarts/alint/releases/download/v${version}/${archiveName}`;
+      const expectedTarUrl = `https://github.com/zeropier/alint/releases/download/v${version}/${archiveName}`;
       const expectedShaUrl = `${expectedTarUrl}.sha256`;
       const shaBuf = sha256File(archiveName, archive);
 

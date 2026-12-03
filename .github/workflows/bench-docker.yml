@@ -1,6 +1,6 @@
 name: bench-docker
 
-# Builds and pushes the `ghcr.io/asamarts/alint-bench` image —
+# Builds and pushes the `ghcr.io/zeropier/alint-bench` image —
 # the reproducible-benchmark environment used by `xtask
 # bench-scale --docker`. Tags published per release (`0.5.7`
 # etc.) and on the floating `:edge` for the current main; tags

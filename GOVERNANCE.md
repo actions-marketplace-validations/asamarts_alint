@@ -8,7 +8,7 @@ will too.
 
 - **Version:** pre-1.0. The current version is `[workspace.package].version`
   in [`Cargo.toml`](Cargo.toml) and the latest tag on
-  [GitHub Releases](https://github.com/asamarts/alint/releases) (not
+  [GitHub Releases](https://github.com/zeropier/alint/releases) (not
   repeated here, so this page cannot go stale). The DSL, plugin ABI, and
   `alint-core` public API are not yet committed to semver-major stability. Versioning
   is plain semver `x.y.z`: pre-1.0, a minor bump (`0.y` → `0.(y+1)`) may
@@ -35,7 +35,7 @@ will too.
   (the saturation bar is documented in
   [`docs/development/launch-evidence.md`](docs/development/launch-evidence.md));
   performance regressions outside the published bench tolerances.
-- **Roadmap changes:** discussed in [Discussions](https://github.com/asamarts/alint/discussions)
+- **Roadmap changes:** discussed in [Discussions](https://github.com/zeropier/alint/discussions)
   under "Ideas." Roadmap edits land via PR against
   `docs/design/ROADMAP.md` once the discussion has converged.
 

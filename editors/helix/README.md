@@ -1,6 +1,6 @@
 # alint for Helix
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in [Helix](https://helix-editor.com), via the `alint lsp` language
 server. Helix speaks LSP natively, so this is a **config-only**
 integration (an honorable mention, not a first-party package).

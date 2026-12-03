@@ -13,7 +13,7 @@
 #      `npm deprecate` and `npm trust` answer 404;
 #   3. deprecates each placeholder that is not deprecated yet (nothing depends
 #      on it: the shim pins each platform package at its own exact version);
-#   4. configures each package's Trusted Publisher (repository asamarts/alint,
+#   4. configures each package's Trusted Publisher (repository zeropier/alint,
 #      workflow release.yml) unless one is already there.
 # Doing each step for every package before the next keeps the commands that
 # need 2FA together, so one approval with npm's "skip 2FA for the next 5
@@ -29,7 +29,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-GITHUB_REPO=asamarts/alint
+GITHUB_REPO=zeropier/alint
 WORKFLOW=release.yml
 SHIM=@asamarts/alint
 DRY_RUN=0

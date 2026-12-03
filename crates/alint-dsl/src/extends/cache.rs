@@ -66,7 +66,7 @@ fn resolve_macos_cache_root(
     Some(
         home.join("Library")
             .join("Caches")
-            .join("org.asamarts.alint")
+            .join("org.zeropier.alint")
             .join("rulesets"),
     )
 }
@@ -82,7 +82,7 @@ fn resolve_windows_cache_root(
     })?;
     Some(
         local_app_data
-            .join("asamarts")
+            .join("zeropier")
             .join("alint")
             .join("cache")
             .join("rulesets"),
@@ -127,10 +127,10 @@ impl Cache {
     /// Linux:   `$XDG_CACHE_HOME/alint/rulesets/` or
     ///          `$HOME/.cache/alint/rulesets/` (falling back to OS home lookup
     ///          when `HOME` is unset or empty).
-    /// macOS:   `$HOME/Library/Caches/org.asamarts.alint/rulesets/` (falling
+    /// macOS:   `$HOME/Library/Caches/org.zeropier.alint/rulesets/` (falling
     ///          back to OS home lookup when `HOME` is unset or empty).
-    /// Windows: `%LOCALAPPDATA%\asamarts\alint\cache\rulesets\` or
-    ///          `%USERPROFILE%\AppData\Local\asamarts\alint\cache\rulesets\`
+    /// Windows: `%LOCALAPPDATA%\zeropier\alint\cache\rulesets\` or
+    ///          `%USERPROFILE%\AppData\Local\zeropier\alint\cache\rulesets\`
     ///          (falling back to OS home lookup when both are unset or empty).
     pub fn user_default() -> Result<Self, CacheError> {
         let root = user_cache_root().ok_or(CacheError::NoCacheDir)?;
@@ -437,7 +437,7 @@ mod tests {
                 PathBuf::from("/Users/alice")
                     .join("Library")
                     .join("Caches")
-                    .join("org.asamarts.alint")
+                    .join("org.zeropier.alint")
                     .join("rulesets")
             )
         );
@@ -452,7 +452,7 @@ mod tests {
                 PathBuf::from("/Users/passwd-user")
                     .join("Library")
                     .join("Caches")
-                    .join("org.asamarts.alint")
+                    .join("org.zeropier.alint")
                     .join("rulesets")
             )
         );
@@ -481,7 +481,7 @@ mod tests {
             ),
             Some(
                 PathBuf::from(local)
-                    .join("asamarts")
+                    .join("zeropier")
                     .join("alint")
                     .join("cache")
                     .join("rulesets")
@@ -497,7 +497,7 @@ mod tests {
                 ),
                 Some(
                     PathBuf::from(valid_local)
-                        .join("asamarts")
+                        .join("zeropier")
                         .join("alint")
                         .join("cache")
                         .join("rulesets")
@@ -525,7 +525,7 @@ mod tests {
                     PathBuf::from(profile)
                         .join("AppData")
                         .join("Local")
-                        .join("asamarts")
+                        .join("zeropier")
                         .join("alint")
                         .join("cache")
                         .join("rulesets")
@@ -544,7 +544,7 @@ mod tests {
                 PathBuf::from(profile)
                     .join("AppData")
                     .join("Local")
-                    .join("asamarts")
+                    .join("zeropier")
                     .join("alint")
                     .join("cache")
                     .join("rulesets")
@@ -598,7 +598,7 @@ mod tests {
             PathBuf::from(&raw_home)
                 .join("Library")
                 .join("Caches")
-                .join("org.asamarts.alint")
+                .join("org.zeropier.alint")
                 .join("rulesets")
         );
     }

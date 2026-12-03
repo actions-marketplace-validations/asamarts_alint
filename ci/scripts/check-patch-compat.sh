@@ -93,7 +93,7 @@ failed=0
 for PREVIOUS in "$@"; do
   for crate in "${CHECKED[@]}"; do
     url="https://static.crates.io/crates/$crate/$crate-$PREVIOUS.crate"
-    if ! curl -fsSL --retry 3 -A "alint-patch-compat (https://github.com/asamarts/alint)" "$url" \
+    if ! curl -fsSL --retry 3 -A "alint-patch-compat (https://github.com/zeropier/alint)" "$url" \
       | tar -xz -C "$WORK"; then
       echo "patch-compat: could not download $crate $PREVIOUS" >&2
       exit 2

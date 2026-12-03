@@ -18,7 +18,7 @@ name: Action self-test
 # change is exercised by *its own* action.yml, not whatever
 # happens to be on main when the job runs. Closes the
 # supply-chain gap where the self-test couldn't actually fail
-# safely on a bad action.yml. (`uses: asamarts/alint@<expr>`
+# safely on a bad action.yml. (`uses: zeropier/alint@<expr>`
 # does NOT work — GitHub Actions does not support expressions
 # in `uses:` for action references, only for reusable workflow
 # calls; the workflow rejects at parse time with no per-job

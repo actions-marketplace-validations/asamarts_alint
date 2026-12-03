@@ -18,7 +18,7 @@ use super::rule_pages::{
 /// GitHub repo-relative base for source-of-truth links rendered
 /// into the bundled-ruleset pages. Pinned to `main` so readers
 /// always land on the latest version of each ruleset.
-const ALINT_REPO_BLOB_URL: &str = "https://github.com/asamarts/alint/blob/main";
+const ALINT_REPO_BLOB_URL: &str = "https://github.com/zeropier/alint/blob/main";
 
 /// One rule of a bundled ruleset as written in its YAML file: the
 /// author's comments about it, rendered as markdown, and its

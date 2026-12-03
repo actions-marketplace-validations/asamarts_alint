@@ -191,7 +191,7 @@ PY
       fi
       for doc in docs/site/configuration/version-2.md docs/development/CONFIG-AUTHORING.md; do
         if [[ -f "$doc" ]]; then
-          sed_inplace -E "s|(https://raw\\.githubusercontent\\.com/asamarts/alint/)${OLD_V2_ESC}(/schemas/v2/config\\.json)|\\1${NEW_TAG}\\2|g" "$doc"
+          sed_inplace -E "s|(https://raw\\.githubusercontent\\.com/zeropier/alint/)${OLD_V2_ESC}(/schemas/v2/config\\.json)|\\1${NEW_TAG}\\2|g" "$doc"
         fi
       done
       cargo run -q -p xtask -- gen-schema
@@ -299,12 +299,12 @@ if [[ -f CHANGELOG.md ]]; then
   #     the footer untouched (sed match misses; awk insert guards
   #     against an existing $NEW row).
   if grep -q "^\[Unreleased\]:" CHANGELOG.md; then
-    sed_inplace -E "s#^(\[Unreleased\]:[[:space:]]+https://github\.com/asamarts/alint/compare/v)${CUR_ESCAPED}(\.\.\.HEAD)\$#\1${NEW}\2#" CHANGELOG.md
+    sed_inplace -E "s#^(\[Unreleased\]:[[:space:]]+https://github\.com/zeropier/alint/compare/v)${CUR_ESCAPED}(\.\.\.HEAD)\$#\1${NEW}\2#" CHANGELOG.md
     if ! grep -q "^\[${NEW}\]:" CHANGELOG.md; then
       awk -v new="$NEW" -v cur="$CUR" '
         /^\[Unreleased\]:/ {
           print
-          printf("[%s]: https://github.com/asamarts/alint/compare/v%s...v%s\n", new, cur, new)
+          printf("[%s]: https://github.com/zeropier/alint/compare/v%s...v%s\n", new, cur, new)
           next
         }
         { print }

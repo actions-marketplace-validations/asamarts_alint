@@ -10,7 +10,7 @@
 # tool requires re-publishing the image and re-running the
 # competitive numbers.
 #
-# Built + pushed to `ghcr.io/asamarts/alint-bench:<tag>` by
+# Built + pushed to `ghcr.io/zeropier/alint-bench:<tag>` by
 # `.github/workflows/bench-docker.yml` on tag pushes and on
 # manual dispatch.
 #
@@ -22,7 +22,7 @@
 # The xtask `--docker` flag is a thin wrapper that runs:
 #
 #   docker run --rm -v "$PWD:/work" \
-#     ghcr.io/asamarts/alint-bench:<tag> --tools all ...
+#     ghcr.io/zeropier/alint-bench:<tag> --tools all ...
 #
 # Direct invocation works too — the entrypoint forwards all
 # args to `xtask bench-scale`.

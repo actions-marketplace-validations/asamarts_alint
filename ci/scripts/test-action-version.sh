@@ -133,7 +133,7 @@ run_install_step() {
   env PATH="$sandbox/bin:$PATH" CURL_LOG="$sandbox/curl.log" \
     ALINT_VERSION="" ALINT_BAKED_VERSION="$baked_version" \
     INSTALL_DIR="$sandbox/install" ACTION_REF="$action_ref" \
-    ACTION_PATH="$sandbox/action-path" SOURCE_REPO=asamarts/alint \
+    ACTION_PATH="$sandbox/action-path" SOURCE_REPO=zeropier/alint \
     RUNNER_TEMP="$sandbox/tmp" GITHUB_PATH="$sandbox/github-path" \
     bash "$sandbox/install-step.sh" 2>&1
 }

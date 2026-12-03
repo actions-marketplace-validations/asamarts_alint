@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 # =====================================================================
 # alint config for NixOS/nixpkgs — RE-ANALYSIS against v0.10 + v0.11
 # capabilities (supersedes the v0.9.17-era examples/.alint.yml).

@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     # Three-part version tags only. A bare major tag (v0, v1) is a moving
-    # pointer the `release` job maintains for `asamarts/alint@v0` consumers;
+    # pointer the `release` job maintains for `zeropier/alint@v0` consumers;
     # it must NOT re-run this release pipeline.
     tags: ["v*.*.*"]
 
@@ -351,7 +351,7 @@ jobs:
           # lists (tarballs, installer, SBOM, license bundle). The bundle carries
           # the signature + Fulcio cert + Rekor entry, so consumers verify offline:
           #   cosign verify-blob --bundle SHA256SUMS.cosign.bundle \
-          #     --certificate-identity-regexp '^https://github\.com/asamarts/alint/\.github/workflows/release\.yml@refs/tags/v' \
+          #     --certificate-identity-regexp '^https://github\.com/zeropier/alint/\.github/workflows/release\.yml@refs/tags/v' \
           #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
           #     SHA256SUMS
           cosign sign-blob --yes --bundle SHA256SUMS.cosign.bundle SHA256SUMS
@@ -430,7 +430,7 @@ jobs:
         id: attest_provenance
         continue-on-error: true   # best-effort: never block a published Release
         # subject-checksums reads SHA256SUMS and attests each listed file's digest,
-        # so `gh attestation verify <tarball> --repo asamarts/alint` works for the
+        # so `gh attestation verify <tarball> --repo zeropier/alint` works for the
         # tarballs, installer, SBOM, and license bundle in one attestation. (Not
         # SHA256SUMS itself, the .cosign.bundle, or the .sha256 sidecars.)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -483,7 +483,7 @@ jobs:
           HIGHEST_OVERALL: ${{ steps.pointers.outputs.highest_overall }}
         run: |
           set -euo pipefail
-          # Consumers pin `asamarts/alint@v<major>` (e.g. @v0) to always track the
+          # Consumers pin `zeropier/alint@v<major>` (e.g. @v0) to always track the
           # latest release: the action resolves a non-vX.Y.Z ref to `latest`
           # (see action.yml), and alint.org's CI pins @v0. Keep the major tag on
           # the newest release so its action.yml + install.sh stay current. Pushed
@@ -628,7 +628,7 @@ jobs:
       - name: attest build provenance for the image
         # subject-digest is the multi-arch manifest-list digest; push-to-registry
         # stores the attestation alongside the image in ghcr, so a consumer can
-        # `gh attestation verify oci://ghcr.io/asamarts/alint:<tag> --repo asamarts/alint`.
+        # `gh attestation verify oci://ghcr.io/zeropier/alint:<tag> --repo zeropier/alint`.
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.tags.outputs.image }}
@@ -650,8 +650,8 @@ jobs:
         run: |
           set -euo pipefail
           # Sign by immutable digest (not tag). Verify with:
-          #   cosign verify ghcr.io/asamarts/alint@<digest> \
-          #     --certificate-identity-regexp '^https://github\.com/asamarts/alint/\.github/workflows/release\.yml@refs/tags/v' \
+          #   cosign verify ghcr.io/zeropier/alint@<digest> \
+          #     --certificate-identity-regexp '^https://github\.com/zeropier/alint/\.github/workflows/release\.yml@refs/tags/v' \
           #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
           cosign sign --yes "${IMAGE}@${DIGEST}"
 
@@ -670,7 +670,7 @@ jobs:
     permissions:
       # OIDC Trusted Publishing — no CARGO_REGISTRY_TOKEN. Configure the
       # trusted publisher once at crates.io (each crate → Settings →
-      # Trusted Publishing: repo asamarts/alint, workflow release.yml).
+      # Trusted Publishing: repo zeropier/alint, workflow release.yml).
       id-token: write
       contents: read
     steps:
@@ -700,7 +700,7 @@ jobs:
     # the exact tarballs that are live on the GitHub Release: the same
     # byte-identical, attested bytes as the PyPI wheels, and npm provenance now
     # covers them. Tokenless via npm Trusted Publishing (OIDC), configured per
-    # package on npmjs.com (repo=asamarts/alint, workflow=release.yml). A package
+    # package on npmjs.com (repo=zeropier/alint, workflow=release.yml). A package
     # without a Trusted Publisher fails THIS job; configure it, then
     # `gh run rerun --failed`. Never re-tag.
     needs: release
@@ -900,7 +900,7 @@ jobs:
           skip-existing: true
 
   homebrew:
-    name: bump Homebrew tap (asamarts/homebrew-alint)
+    name: bump Homebrew tap (zeropier/homebrew-alint)
     needs: release
     runs-on: ubuntu-latest
     permissions:
@@ -929,7 +929,7 @@ jobs:
 
       - name: load tap deploy key into ssh-agent
         # Dedicated ed25519 deploy key registered on
-        # asamarts/homebrew-alint with write access; private half
+        # zeropier/homebrew-alint with write access; private half
         # stored as the HOMEBREW_TAP_DEPLOY_KEY secret.
         uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
         with:
@@ -950,7 +950,7 @@ jobs:
           KNOWN_HOSTS
 
       - name: clone tap
-        run: git clone git@github.com:asamarts/homebrew-alint.git tap
+        run: git clone git@github.com:zeropier/homebrew-alint.git tap
 
       - name: regenerate Formula/alint.rb
         env:

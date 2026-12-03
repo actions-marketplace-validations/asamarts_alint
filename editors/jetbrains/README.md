@@ -1,7 +1,7 @@
 # alint for JetBrains IDEs
 
 In-editor diagnostics, hover-to-explain, and quick-fixes for
-[alint](https://github.com/asamarts/alint) across the JetBrains suite
+[alint](https://github.com/zeropier/alint) across the JetBrains suite
 (IntelliJ IDEA, PyCharm, GoLand, WebStorm, RustRover, CLion, Rider,
 Android Studio).
 

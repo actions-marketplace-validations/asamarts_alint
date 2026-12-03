@@ -667,7 +667,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/main/schemas/experimental/rule-trace.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/main/schemas/experimental/rule-trace.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Versioned, explicitly experimental JSON document for `explain --trace`.",

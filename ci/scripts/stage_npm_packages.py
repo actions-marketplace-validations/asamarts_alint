@@ -51,7 +51,7 @@ def package_dir_name(name: str) -> str:
 def platform_readme(pkg: dict) -> str:
     return (
         f"# {pkg['name']}\n\n"
-        f"The [alint](https://github.com/asamarts/alint) binary for {pkg['label']}.\n\n"
+        f"The [alint](https://github.com/zeropier/alint) binary for {pkg['label']}.\n\n"
         f"Install [`{SHIM_PACKAGE}`](https://www.npmjs.com/package/{SHIM_PACKAGE}) instead: it\n"
         "depends on this package and runs its binary. The binary is byte-identical to\n"
         f"the `{pkg['target']}` archive on the GitHub Release of the same version.\n"

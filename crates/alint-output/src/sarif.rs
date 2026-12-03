@@ -229,7 +229,7 @@ fn build_sarif(
             tool: SarifTool {
                 driver: SarifDriver {
                     name: "alint",
-                    information_uri: "https://github.com/asamarts/alint",
+                    information_uri: "https://github.com/zeropier/alint",
                     version: env!("CARGO_PKG_VERSION"),
                     rules,
                 },
@@ -1482,7 +1482,7 @@ mod tests {
       "tool": {
         "driver": {
           "name": "alint",
-          "informationUri": "https://github.com/asamarts/alint",
+          "informationUri": "https://github.com/zeropier/alint",
           "version": "{version}",
           "rules": [
             {

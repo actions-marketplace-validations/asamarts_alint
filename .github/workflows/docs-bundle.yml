@@ -221,13 +221,13 @@ jobs:
           # shellcheck disable=SC1090
           source "$pin_file"
           doc=target/docs-bundle/integrations/github-actions.md
-          expected="asamarts/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}"
-          uses_count="$(grep -cE 'uses:[[:space:]]*asamarts/alint@' "$doc" || true)"
+          expected="zeropier/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}"
+          uses_count="$(grep -cE 'uses:[[:space:]]*zeropier/alint@' "$doc" || true)"
           if [[ "$uses_count" -eq 0 ]]; then
             echo "::error file=$doc::No alint Action examples found in the generated guide."
             exit 1
           fi
-          mismatched="$(grep -nE 'uses:[[:space:]]*asamarts/alint@' "$doc" |
+          mismatched="$(grep -nE 'uses:[[:space:]]*zeropier/alint@' "$doc" |
             grep -vF "$expected" || true)"
           if [[ -n "$mismatched" ]]; then
             echo "::error file=$doc::Generated Action examples do not match $expected"
@@ -404,7 +404,7 @@ jobs:
       - name: Trigger alint.org rebuild
         # Cloudflare Pages exposes a deploy-hook URL per project
         # (Settings → Builds & deployments → Deploy Hooks). Stored
-        # as a repo secret on asamarts/alint so the docs-bundle
+        # as a repo secret on zeropier/alint so the docs-bundle
         # update propagates to alint.org within seconds. If the
         # secret isn't set yet, the step is a no-op.
         #

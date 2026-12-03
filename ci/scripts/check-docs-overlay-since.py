@@ -25,7 +25,7 @@ What it checks, all read from the working tree against the tag:
 It also refuses a since marker whose version does not parse, since the
 stripper reads an unparsable version as 0.0.0 and keeps the block.
 
-Exempt: blank lines; the release's Action pin (`uses: asamarts/alint@<sha> #
+Exempt: blank lines; the release's Action pin (`uses: zeropier/alint@<sha> #
 vX.Y.Z`), which docs-bundle.yml verifies against ci/action-doc-pin.env; and the
 counts on the page pin-docs-counts.py renders from the tag's facts.json (the
 check renders the page the same way before comparing).
@@ -54,7 +54,7 @@ TRACKS_MAIN = {"docs/design/ROADMAP.md", "docs/design/ARCHITECTURE.md"}
 SINCE_OPEN = "<!-- alint:since="
 SINCE_CLOSE = "<!-- /alint:since -->"
 VERSION = re.compile(r"^v?\d+(\.\d+){0,2}$")
-ACTION_PIN = re.compile(r"^\s*(-\s+)?uses:\s*asamarts/alint@[0-9a-f]{40} # v\d+\.\d+\.\d+\s*$")
+ACTION_PIN = re.compile(r"^\s*(-\s+)?uses:\s*zeropier/alint@[0-9a-f]{40} # v\d+\.\d+\.\d+\s*$")
 
 
 class SetupError(Exception):

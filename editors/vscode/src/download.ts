@@ -15,7 +15,7 @@ import {
 } from "./tar";
 import { binaryName, resolveTarget } from "./target";
 
-const REPO = "asamarts/alint";
+const REPO = "zeropier/alint";
 const MAX_SHA256_BYTES = 4096;
 
 export interface DownloadOptions {

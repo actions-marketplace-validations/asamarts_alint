@@ -20,7 +20,7 @@ extends:
   - alint://bundled/oss-baseline@v1
 ```
 
-The schema is also published in the alint repo at [`schemas/v1/config.json`](https://github.com/asamarts/alint/blob/main/schemas/v1/config.json).
+The schema is also published in the alint repo at [`schemas/v1/config.json`](https://github.com/zeropier/alint/blob/main/schemas/v1/config.json).
 
 ## Top-level fields
 

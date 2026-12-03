@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        For config-help questions, also consider [Discussions](https://github.com/asamarts/alint/discussions/categories/q-a) under "Q&A" — discoverable for others searching later.
+        For config-help questions, also consider [Discussions](https://github.com/zeropier/alint/discussions/categories/q-a) under "Q&A" — discoverable for others searching later.
 
         For bugs (alint behaved incorrectly), use the bug-report template instead.
 
@@ -50,7 +50,7 @@ body:
     attributes:
       label: Pre-flight checks
       options:
-        - label: I read [docs/rules.md](https://github.com/asamarts/alint/blob/main/docs/rules.md) and the relevant rule docs on alint.org
+        - label: I read [docs/rules.md](https://github.com/zeropier/alint/blob/main/docs/rules.md) and the relevant rule docs on alint.org
           required: true
-        - label: I searched [Discussions](https://github.com/asamarts/alint/discussions) and didn't find a similar question
+        - label: I searched [Discussions](https://github.com/zeropier/alint/discussions) and didn't find a similar question
           required: true

@@ -10,7 +10,7 @@
 #
 # The one-liner fetches this script from the `main` branch (a moving ref). To pin
 # and/or read the installer itself before running, use a tag-pinned raw URL:
-#   curl -fsSL https://raw.githubusercontent.com/asamarts/alint/<tag>/install.sh -o install.sh
+#   curl -fsSL https://raw.githubusercontent.com/zeropier/alint/<tag>/install.sh -o install.sh
 #   less install.sh && bash install.sh
 # When `cosign` is present, this script also verifies the release's cosign-signed
 # SHA256SUMS before installing (see SECURITY.md, "Verifying release artifacts").
@@ -18,7 +18,7 @@
 # Environment variables:
 #   ALINT_VERSION      Tag to install (e.g. v0.1.0). Defaults to the latest release.
 #   INSTALL_DIR        Destination directory. Defaults to $HOME/.local/bin.
-#   ALINT_REPO         Override repository (for testing forks). Defaults to asamarts/alint.
+#   ALINT_REPO         Override repository (for testing forks). Defaults to zeropier/alint.
 #   ALINT_SKIP_VERIFY  Set to 1 to skip cosign signature verification (which is
 #                      best-effort: skipped anyway when cosign is absent/too old or
 #                      the release is unsigned).
@@ -54,6 +54,25 @@ _verify_skip_or_fail() {
   echo "note: $1; skipping signature verification."
 }
 
+# Return the GitHub repo that signed VERSION's Sigstore certificate. Releases
+# through v0.24.0 were cut before the repository transferred from asamarts/alint
+# to zeropier/alint, so their Fulcio OIDC identity names asamarts/alint; every
+# tag after v0.24.0 must be signed by zeropier/alint (and forks always match
+# their own ALINT_REPO).
+_cosign_signer_repo() {
+  local repo=$1 version=$2
+  if [[ "${repo}" == "zeropier/alint" ]] && [[ "${version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    local major=$((10#${BASH_REMATCH[1]}))
+    local minor=$((10#${BASH_REMATCH[2]}))
+    local patch=$((10#${BASH_REMATCH[3]}))
+    if (( major == 0 && (minor < 24 || (minor == 24 && patch == 0)) )); then
+      printf '%s\n' "asamarts/alint"
+      return 0
+    fi
+  fi
+  printf '%s\n' "${repo}"
+}
+
 verify_signature() {
   if [[ "${ALINT_SKIP_VERIFY:-}" == "1" ]]; then
     echo "==> Skipping signature verification (ALINT_SKIP_VERIFY=1)"
@@ -76,10 +95,12 @@ verify_signature() {
     _verify_skip_or_fail "no cosign signature found for ${VERSION} (unsigned release, or it could not be downloaded)"
     return 0
   fi
+  local signer_repo
+  signer_repo="$(_cosign_signer_repo "${REPO}" "${VERSION}")"
   echo "==> Verifying release signature (cosign)"
   if ! cosign verify-blob \
       --bundle SHA256SUMS.cosign.bundle \
-      --certificate-identity "https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${VERSION}" \
+      --certificate-identity "https://github.com/${signer_repo}/.github/workflows/release.yml@refs/tags/${VERSION}" \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       SHA256SUMS >/dev/null 2>&1; then
     echo "error: cosign could not verify SHA256SUMS for ${VERSION}. A genuinely bad" >&2
@@ -100,7 +121,7 @@ verify_signature() {
     echo "error: ${ARCHIVE} is not the file signed in SHA256SUMS. Aborting (tampering?)." >&2
     exit 1
   fi
-  echo "==> Signature OK (SHA256SUMS signed by ${REPO}'s release workflow)"
+  echo "==> Signature OK (SHA256SUMS signed by ${signer_repo}'s release workflow)"
 }
 
 # A release tag: vMAJOR.MINOR.PATCH with optional pre-release and build
@@ -160,7 +181,7 @@ _download() {
 
 main() {
 
-  REPO="${ALINT_REPO:-asamarts/alint}"
+  REPO="${ALINT_REPO:-zeropier/alint}"
   if [[ ! "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     echo "error: invalid ALINT_REPO '${REPO}' (expected owner/repo)." >&2
     exit 1

@@ -1,7 +1,7 @@
 # alint for VS Code
 
 In-editor diagnostics, hover-to-explain, and quick-fixes for
-[alint](https://github.com/asamarts/alint) — the language-agnostic
+[alint](https://github.com/zeropier/alint) — the language-agnostic
 linter for repository structure, file existence, filename conventions,
 and file content rules.
 
@@ -31,7 +31,7 @@ extension needs the `alint` binary. It looks for it in this order:
 
 You can also install alint yourself via Homebrew, `cargo install alint`,
 `npm i -g @asamarts/alint`, Docker, or the install script — see the
-[project README](https://github.com/asamarts/alint#install).
+[project README](https://github.com/zeropier/alint#install).
 
 ## Settings
 

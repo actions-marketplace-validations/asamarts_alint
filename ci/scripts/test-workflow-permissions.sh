@@ -230,7 +230,7 @@ EXTERNAL_WRITE_EXEMPTIONS = {
     # dedicated deploy key; the current repository token stays contents: read.
     ('release.yml', 'homebrew', 'git push'): (
         'ssh-private-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}',
-        'git clone git@github.com:asamarts/homebrew-alint.git tap',
+        'git clone git@github.com:zeropier/homebrew-alint.git tap',
     ),
 }
 

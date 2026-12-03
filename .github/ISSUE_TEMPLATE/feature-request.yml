@@ -7,12 +7,12 @@ body:
     attributes:
       value: |
         Thanks for proposing a feature. Half-formed ideas are also welcome —
-        consider opening a [Discussion](https://github.com/asamarts/alint/discussions/categories/ideas)
+        consider opening a [Discussion](https://github.com/zeropier/alint/discussions/categories/ideas)
         under "Ideas" first if you'd like to talk it through.
 
         The bar for new rule kinds: a rule kind ships when it covers a use
         case at least 3 real production repos need. The
-        [launch-evidence audit](https://github.com/asamarts/alint/blob/main/docs/development/launch-evidence.md)
+        [launch-evidence audit](https://github.com/zeropier/alint/blob/main/docs/development/launch-evidence.md)
         catalogues real-repo use cases that don't have alint coverage today.
 
   - type: dropdown
@@ -76,7 +76,7 @@ body:
     attributes:
       label: Pre-flight checks
       options:
-        - label: I searched [open + closed issues](https://github.com/asamarts/alint/issues?q=is%3Aissue) and didn't find this proposal
+        - label: I searched [open + closed issues](https://github.com/zeropier/alint/issues?q=is%3Aissue) and didn't find this proposal
           required: true
-        - label: I checked [docs/rules.md](https://github.com/asamarts/alint/blob/main/docs/rules.md) and the [non-goals list](https://github.com/asamarts/alint/blob/main/README.md#non-goals)
+        - label: I checked [docs/rules.md](https://github.com/zeropier/alint/blob/main/docs/rules.md) and the [non-goals list](https://github.com/zeropier/alint/blob/main/README.md#non-goals)
           required: true

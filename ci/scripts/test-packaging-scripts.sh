@@ -35,20 +35,20 @@ chmod +x "$sandbox/m1-bin/stub-guard"
 run_bench_tags() {
   local out="$sandbox/m1-out"
   : > "$out"
-  env -i PATH="/usr/bin:/bin" GITHUB_OUTPUT="$out" OWNER=asamarts "$@" \
+  env -i PATH="/usr/bin:/bin" GITHUB_OUTPUT="$out" OWNER=zeropier "$@" \
     bash -eo pipefail "$sandbox/bench-tags.sh" >/dev/null
   grep '^tags=' "$out" | cut -d= -f2-
 }
 
 t1=$(run_bench_tags EVENT_NAME=workflow_dispatch REF=refs/heads/main REF_NAME=main OVERRIDE=0.24.0-rc1)
-if [[ "$t1" == "ghcr.io/asamarts/alint-bench:0.24.0-rc1" ]]; then
+if [[ "$t1" == "ghcr.io/zeropier/alint-bench:0.24.0-rc1" ]]; then
   ok "M1: bench-docker workflow_dispatch on main honors inputs.tag"
 else
   bad "M1: workflow_dispatch with override got '$t1'"
 fi
 
 t2=$(run_bench_tags EVENT_NAME=workflow_dispatch REF=refs/heads/main REF_NAME=main OVERRIDE="")
-if [[ "$t2" == "ghcr.io/asamarts/alint-bench:edge" ]]; then
+if [[ "$t2" == "ghcr.io/zeropier/alint-bench:edge" ]]; then
   ok "M1: bench-docker workflow_dispatch with empty tag defaults to edge"
 else
   bad "M1: workflow_dispatch empty tag got '$t2'"

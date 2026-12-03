@@ -41,7 +41,7 @@ pub struct ForwardedArgs {
 
 /// Run `bench-scale` inside the published `alint-bench` image.
 ///
-/// Image tag defaults to `ghcr.io/asamarts/alint-bench:<workspace
+/// Image tag defaults to `ghcr.io/zeropier/alint-bench:<workspace
 /// version>` (e.g. `:0.5.7`). Override via the
 /// `ALINT_BENCH_IMAGE` environment variable for ad-hoc tags
 /// (`:edge`, locally-built, etc).
@@ -50,7 +50,7 @@ pub fn run_in_docker(args: &ForwardedArgs) -> Result<()> {
 
     let workspace = crate::workspace_root()?;
     let image = std::env::var("ALINT_BENCH_IMAGE")
-        .unwrap_or_else(|_| format!("ghcr.io/asamarts/alint-bench:{}", env!("CARGO_PKG_VERSION")));
+        .unwrap_or_else(|_| format!("ghcr.io/zeropier/alint-bench:{}", env!("CARGO_PKG_VERSION")));
 
     eprintln!("[xtask] bench-scale --docker → image={image}");
 

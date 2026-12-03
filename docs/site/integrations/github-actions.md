@@ -14,7 +14,7 @@ The official Action wraps the `install.sh` flow plus alint invocation into one s
 ## Inline PR annotations (default)
 
 ```yaml
-- uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
+- uses: zeropier/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
 ```
 
 This runs `alint check --format github` against `.` and emits findings as `::error::` / `::warning::` workflow commands, which GitHub renders inline on the PR.
@@ -22,7 +22,7 @@ This runs `alint check --format github` against `.` and emits findings as `::err
 ## Inputs (all optional)
 
 ```yaml
-- uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
+- uses: zeropier/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
   with:
     version: ""            # binary release to install (default: the one this Action release carries)
     path: .                # directory to lint (default: .)
@@ -38,7 +38,7 @@ This runs `alint check --format github` against `.` and emits findings as `::err
 Use `format: sarif` and pipe to the standard upload action:
 
 ```yaml
-- uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
+- uses: zeropier/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
   id: alint
   with:
     format: sarif
@@ -58,14 +58,16 @@ alint's SARIF carries a stable [`partialFingerprints`](/docs/reference/output-fo
 For supply-chain hygiene (and to satisfy alint's own [`ci/github-actions@v1`](/docs/bundled-rulesets/) bundled ruleset), pin the action to a commit SHA:
 
 ```yaml
-- uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
+- uses: zeropier/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
 ```
 
-Look up the SHA on the [tag page](https://github.com/asamarts/alint/tags). From
+<!-- alint:since=0.24.0 -->
+Look up the SHA on the [tag page](https://github.com/zeropier/alint/tags). From
 v0.18.0 the Action carries its matching binary version in `action.yml`, so the
 SHA alone pins both the Action code and the alint binary it installs. Set
 `version:` only to choose a different binary release intentionally. (A v0.17.0
 or older SHA predates this and needs an explicit `version:` to pin the binary.)
+<!-- /alint:since -->
 
 ## Validate PR commits with `git_commit_message`
 
@@ -91,7 +93,7 @@ jobs:
       - name: alint check
         env:
           ALINT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        uses: asamarts/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
+        uses: zeropier/alint@3bb0e43d751c1933153d32fd2ed907a0c3a49ca1 # v0.24.0
 ```
 
 The rule in `.alint.yml`:

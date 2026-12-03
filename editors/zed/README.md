@@ -1,6 +1,6 @@
 # alint for Zed
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 inside [Zed](https://zed.dev), via the `alint lsp` language server.
 
 Zed has no config-only way to launch a custom LSP binary, so this is a

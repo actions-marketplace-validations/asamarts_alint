@@ -52,7 +52,7 @@ function resolveBinary({
     throw new ShimError(
       `@asamarts/alint: no alint binary is published for ${platform}-${arch}.\n` +
         `  Install with \`cargo install alint\`, or download a release from\n` +
-        `  https://github.com/asamarts/alint/releases\n`,
+        `  https://github.com/zeropier/alint/releases\n`,
     );
   }
   let manifest;

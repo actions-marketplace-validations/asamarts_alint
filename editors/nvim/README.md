@@ -1,6 +1,6 @@
 # alint for Neovim
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in Neovim, via the `alint lsp` language server and Neovim's built-in LSP
 client. This is a **config** integration (Tier 2) — no plugin to
 install, just a server definition.

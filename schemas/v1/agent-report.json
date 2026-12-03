@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/agent-report.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/agent-report.json",
   "title": "alint agent report (v1)",
   "description": "Output schema emitted by `alint check --format agent`. Optimised for AI coding agents that consume alint inside their own self-correction loops. Differs from `--format json` by (1) flattening rule-results into a single `violations` array, (2) adding a templated `agent_instruction` per violation, (3) reporting `severity` as a lowercase string rather than the SARIF mapping, and (4) flattening non-remediation `analysis_failures` separately. The format is stable behind `schema_version: 1`; field additions are non-breaking, removals or semantic changes bump the version.",
   "type": "object",

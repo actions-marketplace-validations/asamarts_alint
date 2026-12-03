@@ -96,7 +96,7 @@ LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD-PARTY-LICENSE
 NAME = "alint"
 SUMMARY = "Lint repository structure, filenames, and file content with a fast, config-driven engine."
 HOMEPAGE = "https://alint.org"
-SOURCE = "https://github.com/asamarts/alint"
+SOURCE = "https://github.com/zeropier/alint"
 # Low floor on purpose: the payload is a native binary, interpreter-independent,
 # so requires-python only gates install-time host selection, never runtime. A
 # high floor would needlessly exclude older-Python hosts the binary runs on fine

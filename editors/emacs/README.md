@@ -1,6 +1,6 @@
 # alint for Emacs
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in Emacs, via the `alint lsp` language server. This is a **config**
 integration (Tier 2).
 

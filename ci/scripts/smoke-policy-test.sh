@@ -8,7 +8,7 @@ set -euo pipefail
 # Usage:
 #   ci/scripts/smoke-policy-test.sh alint
 #   ci/scripts/smoke-policy-test.sh uvx alint@0.20.0
-#   ci/scripts/smoke-policy-test.sh --docker docker ghcr.io/asamarts/alint:0.20.0
+#   ci/scripts/smoke-policy-test.sh --docker docker ghcr.io/zeropier/alint:0.20.0
 
 if [[ "$#" -eq 0 ]]; then
   echo "usage: $0 <alint-command...> | --docker <runtime> <image>" >&2

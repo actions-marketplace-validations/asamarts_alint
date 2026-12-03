@@ -1,6 +1,6 @@
 # alint for Eclipse
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in Eclipse, via the `alint lsp` language server and
 [LSP4E](https://projects.eclipse.org/projects/technology.lsp4e). This is
 an **honorable mention** — config via LSP4E, not a first-party packaged

@@ -47,7 +47,7 @@ fn the_draft_names_its_release_and_says_it_is_a_draft() {
     let schema = draft();
     assert_eq!(
         schema["$id"],
-        "https://raw.githubusercontent.com/asamarts/alint/v0.24.0/schemas/v2/config.json"
+        "https://raw.githubusercontent.com/zeropier/alint/v0.24.0/schemas/v2/config.json"
     );
     assert_eq!(
         schema["title"],
@@ -62,7 +62,7 @@ fn the_draft_names_its_release_and_says_it_is_a_draft() {
     // The version 1 schema keeps its `$id` on `main`.
     assert_eq!(
         v1()["$id"],
-        "https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json"
+        "https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json"
     );
 }
 

@@ -7,12 +7,12 @@
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/asamarts/alint.git",
+    "url": "https://github.com/zeropier/alint.git",
     "directory": "editors/vscode"
   },
   "homepage": "https://alint.org",
   "bugs": {
-    "url": "https://github.com/asamarts/alint/issues"
+    "url": "https://github.com/zeropier/alint/issues"
   },
   "engines": {
     "vscode": "^1.91.0"

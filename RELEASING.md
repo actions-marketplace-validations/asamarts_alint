@@ -221,7 +221,7 @@ checklist so the release-gated pieces land and nothing drifts:
 4. **Refresh the published Action pin after the release exists.** A release
    commit cannot contain its own SHA, so this is deliberately a follow-up
    commit on `main`: update `ci/action-doc-pin.env` and every
-   `asamarts/alint@<sha> # vX.Y.Z` example to the new tag's commit. From v0.18.0
+   `zeropier/alint@<sha> # vX.Y.Z` example to the new tag's commit. From v0.18.0
    onward the tagged `action.yml` contains its baked binary version, so set
    `ACTION_DOC_REQUIRES_EXPLICIT_VERSION=false` and remove the now-redundant
    `with: version:` line from each example. Verify both the user-facing copies
@@ -242,7 +242,7 @@ checklist so the release-gated pieces land and nothing drifts:
    released ones, in the advisory's page or its API. Then publish it:
 
    ```sh
-   gh api -X PATCH repos/asamarts/alint/security-advisories/<GHSA-id> \
+   gh api -X PATCH repos/zeropier/alint/security-advisories/<GHSA-id> \
      -f state=published
    ```
 
@@ -265,7 +265,7 @@ checklist so the release-gated pieces land and nothing drifts:
 | `ci.yml` | tag + main pushes | fmt + clippy + test + doc + dogfood, plus audit + deny (both blocking on RustSec vulnerabilities), build, bench-smoke, examples, shell-tests, editors, the plugin-contract check against the pinned witforge, and the advisory perf-gate. GitHub-hosted `ubuntu-latest`. | ~5 min |
 | `release.yml` | tag push only | preflight gate → supply-chain (SBOM + license bundle) → cross-platform build matrix → GitHub Release (cosign-signed `SHA256SUMS` + build-provenance + SBOM attestations) → ghcr.io Docker (attested + cosign-signed by digest) → npm → PyPI (`build-wheels` → `publish-pypi`) → Homebrew tap → crates.io → VS Code Marketplace + Open VSX → JetBrains Marketplace. | ~15-25 min |
 | `docs-bundle.yml` | tag + main pushes | `xtask docs-export` → push refreshed bundle to `docs-bundle` branch → Cloudflare deploy hook → alint.org rebuilds. The sibling `check-pins.yml` workflow in the alint.org repo (PR + push + daily cron) asserts that alint.org's five version-pin sites agree and are not older than the latest release; fires automatically. | ~3-5 min |
-| `bench-docker.yml` | tag pushes | Build + push `ghcr.io/asamarts/alint-bench:<tag>` (the reproducible competitive-bench environment). | ~5 min |
+| `bench-docker.yml` | tag pushes | Build + push `ghcr.io/zeropier/alint-bench:<tag>` (the reproducible competitive-bench environment). | ~5 min |
 | **`bench-record.yml`** | tag push only | **Self-hosted full publish-grade `xtask bench-scale` matrix (S1-S4 check × {1k, 10k, 100k, 1m} × {full, changed} + the SFIX auto-fix scenario × {fix}) at `--warmup 3 --runs 10`. Opens a PR adding the new per-version macro/results dir + criterion micro snapshot.** | **~3.5 hr** |
 | `post-publish-smoke.yml` | dispatched by `release.yml` after the CLI channels publish (+ weekly cron) | Install alint from each CLI channel (install.sh, cargo, cargo-binstall, npm, Docker, Homebrew, PyPI), assert `alint --version` matches the tag, and execute a fresh downstream policy-test package through every installed command. Advisory (`MP-M5`): a red run flags a broken, stale, or behaviorally incomplete publish; it blocks nothing. | ~5-10 min |
 
@@ -290,7 +290,7 @@ therefore requires this one-time bootstrap:
    `cargo +<RELEASE_RUST> publish -p <crate> --locked` using a maintainer's
    scoped crates.io token.
 3. Add the crate's Trusted Publisher in crates.io: crate → Settings → Trusted
-   Publishing → repo `asamarts/alint`, workflow `release.yml`, no environment.
+   Publishing → repo `zeropier/alint`, workflow `release.yml`, no environment.
    Do this in the same release, before step 4. Nothing fails if it is skipped
    until the next release tries to publish the crate through OIDC.
 4. Run `gh run rerun <id> --failed`. Never re-tag. The publish script skips
@@ -319,7 +319,7 @@ it accepts the publish, so the job waits until it serves every platform package
 before publishing the shim (an install that resolves the shim first gets no
 binary), and waits for the shim before the post-publish smoke starts.
 
-**Every package needs its own Trusted Publisher**: repo `asamarts/alint`,
+**Every package needs its own Trusted Publisher**: repo `zeropier/alint`,
 workflow `release.yml`, no environment. npm can only configure one for a package
 that already exists, so a new platform package needs a one-time owner bootstrap
 **before the tag** that first ships it:
@@ -331,7 +331,7 @@ that already exists, so a new platform package needs a one-time owner bootstrap
    `0.0.0` placeholder of each package that does not exist, waits until the
    registry serves them (npm processes a new package for a few minutes after
    accepting it, and answers 404 until then), deprecates each placeholder, and
-   runs `npm trust github <package> --file release.yml --repo asamarts/alint
+   runs `npm trust github <package> --file release.yml --repo zeropier/alint
    --allow-publish` unless that entry exists. Publish, deprecate, `npm trust
    list` and `npm trust github` each ask for 2FA; ticking npm's "skip 2FA for
    the next 5 minutes" at a prompt covers the following publishes and trust

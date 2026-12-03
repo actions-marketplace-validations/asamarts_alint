@@ -1,6 +1,6 @@
 # @asamarts/alint
 
-npm install path for [alint](https://github.com/asamarts/alint), a
+npm install path for [alint](https://github.com/zeropier/alint), a
 language-agnostic linter for repository structure, file existence,
 filename conventions, and file content rules.
 
@@ -35,8 +35,8 @@ runs alint v0.24.0.
 | `@asamarts/alint-win32-arm64`  | Windows | arm64 |
 
 For other platforms, install via `cargo install alint`,
-[Homebrew](https://github.com/asamarts/alint#install), or a
-tarball from [GitHub Releases](https://github.com/asamarts/alint/releases), or
+[Homebrew](https://github.com/zeropier/alint#install), or a
+tarball from [GitHub Releases](https://github.com/zeropier/alint/releases), or
 point `ALINT_BINARY` at a binary (below).
 
 ## How it works
@@ -73,7 +73,7 @@ Apache-2.0 OR MIT, matching the upstream alint project.
 
 ## Links
 
-- Project: https://github.com/asamarts/alint
-- Releases: https://github.com/asamarts/alint/releases
-- Issues: https://github.com/asamarts/alint/issues
+- Project: https://github.com/zeropier/alint
+- Releases: https://github.com/zeropier/alint/releases
+- Issues: https://github.com/zeropier/alint/issues
 - Documentation: https://alint.org

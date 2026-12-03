@@ -18,7 +18,7 @@ target-baseline*/
 # The public-facing design docs live in docs/design/.
 /PROPOSAL.md
 /PROPOSAL-AGENTS.md
-# Marketing tracking + drafts moved to private asamarts/alint.org repo
+# Marketing tracking + drafts moved to private zeropier/alint.org repo
 # at marketing/. Do not re-track here — strategy isn't appropriate to
 # publicly expose.
 /docs/marketing/

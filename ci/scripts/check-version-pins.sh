@@ -176,7 +176,7 @@ else
       case "$f" in
         docs/site/integrations/github-actions.md|docs/rules.md) continue ;;
       esac
-      if grep -qE 'uses:[[:space:]]*asamarts/alint@' "$f"; then
+      if grep -qE 'uses:[[:space:]]*zeropier/alint@' "$f"; then
         action_doc_files+=("$f")
       fi
     done < <(find README.md docs/site -type f \( -name '*.md' -o -name '*.mdx' \) -print0)
@@ -188,10 +188,10 @@ else
         failed=1
         continue
       fi
-      file_uses=$(grep -cE 'uses:[[:space:]]*asamarts/alint@[0-9a-f]{40}[[:space:]]+# v[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
+      file_uses=$(grep -cE 'uses:[[:space:]]*zeropier/alint@[0-9a-f]{40}[[:space:]]+# v[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
       uses_count=$((uses_count + file_uses))
-      mismatched=$(grep -nE 'uses:[[:space:]]*asamarts/alint@' "$f" |
-        grep -vF "asamarts/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}" || true)
+      mismatched=$(grep -nE 'uses:[[:space:]]*zeropier/alint@' "$f" |
+        grep -vF "zeropier/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}" || true)
       if [[ -n "$mismatched" ]]; then
         echo "[version-pin] $f: Action pin differs from $ACTION_PIN_FILE" >&2
         printf '    %s\n' "${mismatched//$'\n'/$'\n    '}" >&2
@@ -201,7 +201,7 @@ else
       explicit_count=$((explicit_count + file_explicit))
     done
     if [[ "$uses_count" -eq 0 ]]; then
-      echo "[version-pin] no documented asamarts/alint Action pins found" >&2
+      echo "[version-pin] no documented zeropier/alint Action pins found" >&2
       failed=1
     elif [[ "$ACTION_DOC_REQUIRES_EXPLICIT_VERSION" == true && "$explicit_count" -ne "$uses_count" ]]; then
       echo "[version-pin] v${ACTION_DOC_VERSION} requires one explicit version input per Action snippet ($explicit_count for $uses_count)" >&2

@@ -236,7 +236,7 @@ fn format_panic_issue_url(location: &str, payload: &str) -> String {
         os = std::env::consts::OS,
     );
     format!(
-        "https://github.com/asamarts/alint/issues/new?title={}&body={}",
+        "https://github.com/zeropier/alint/issues/new?title={}&body={}",
         url_encode(&title),
         url_encode(&body),
     )

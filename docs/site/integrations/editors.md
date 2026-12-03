@@ -29,7 +29,7 @@ editor's normal marketplace UI, no extra configuration needed.
 ## Zed — source extension
 
 The repository includes a tested Zed wasm extension under
-[`editors/zed`](https://github.com/asamarts/alint/tree/main/editors/zed). It is
+[`editors/zed`](https://github.com/zeropier/alint/tree/main/editors/zed). It is
 not yet listed in Zed's public extension registry, so install it as a dev
 extension from a local checkout: open the command palette, choose **zed:
 install dev extension**, and select the `editors/zed` directory. The extension
@@ -40,11 +40,11 @@ on `PATH`, and finally a managed download of the latest GitHub release.
 
 | Editor | What ships in the alint repo |
 |---|---|
-| **Neovim** (0.11+) | [`editors/nvim/lsp/alint.lua`](https://github.com/asamarts/alint/tree/main/editors/nvim) — drop into `~/.config/nvim/lsp/` and `vim.lsp.enable("alint")`. |
-| **Sublime Text** | [`editors/sublime/LSP.sublime-settings`](https://github.com/asamarts/alint/tree/main/editors/sublime) — add to the LSP package's settings. |
-| **Emacs** | [`editors/emacs/alint.el`](https://github.com/asamarts/alint/tree/main/editors/emacs) — uses `lsp-mode` or `eglot`. |
-| **Helix** | [`editors/helix/languages.toml`](https://github.com/asamarts/alint/tree/main/editors/helix) — merge into your `~/.config/helix/languages.toml`. |
-| **Eclipse** | [`editors/eclipse/`](https://github.com/asamarts/alint/tree/main/editors/eclipse) — install LSP4E first, then configure. |
+| **Neovim** (0.11+) | [`editors/nvim/lsp/alint.lua`](https://github.com/zeropier/alint/tree/main/editors/nvim) — drop into `~/.config/nvim/lsp/` and `vim.lsp.enable("alint")`. |
+| **Sublime Text** | [`editors/sublime/LSP.sublime-settings`](https://github.com/zeropier/alint/tree/main/editors/sublime) — add to the LSP package's settings. |
+| **Emacs** | [`editors/emacs/alint.el`](https://github.com/zeropier/alint/tree/main/editors/emacs) — uses `lsp-mode` or `eglot`. |
+| **Helix** | [`editors/helix/languages.toml`](https://github.com/zeropier/alint/tree/main/editors/helix) — merge into your `~/.config/helix/languages.toml`. |
+| **Eclipse** | [`editors/eclipse/`](https://github.com/zeropier/alint/tree/main/editors/eclipse) — install LSP4E first, then configure. |
 
 These rely on a generic LSP client the editor already has; the alint
 repo ships a tested config snippet you copy in.

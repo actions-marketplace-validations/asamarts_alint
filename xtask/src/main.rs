@@ -16,7 +16,7 @@
 //! - `publish-benches`   — snapshot a criterion run into
 //!   `docs/benchmarks/micro/results/<os>-<arch>/<version>/` for `git add`.
 //! - `docs-export`       — emit a `docs-bundle/` directory consumed by the
-//!   `asamarts/alint.org` site at build time. The bundle is the canonical
+//!   `zeropier/alint.org` site at build time. The bundle is the canonical
 //!   handoff format between the alint repo (source of truth for technical
 //!   docs) and the site repo (presentation).
 //! - `gen-public-roadmap` — render the public roadmap from the canonical
@@ -250,7 +250,7 @@ enum Commands {
         trim: bool,
     },
     /// Emit `docs-bundle/` — the handoff bundle consumed by
-    /// `asamarts/alint.org` at site-build time.
+    /// `zeropier/alint.org` at site-build time.
     DocsExport {
         /// Output directory. Defaults to `target/docs-bundle/`.
         #[arg(long)]

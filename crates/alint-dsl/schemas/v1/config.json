@@ -7628,7 +7628,7 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Schema for .alint.yml configuration files. Authoritative reference: docs/design/ARCHITECTURE.md in the alint repository.",

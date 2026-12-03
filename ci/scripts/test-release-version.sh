@@ -180,10 +180,10 @@ fi
 # gen_schema_v2_tests.rs (including example.invalid), and both docs modelines
 # when schemas/v2/config.json changed since the prior tag (#570).
 if grep -Fq "const RELEASE: &str = \"v$NEXT\";" xtask/src/gen_schema_v2.rs \
-  && grep -Fq "https://raw.githubusercontent.com/asamarts/alint/v$NEXT/schemas/v2/config.json" xtask/src/gen_schema_v2_tests.rs \
+  && grep -Fq "https://raw.githubusercontent.com/zeropier/alint/v$NEXT/schemas/v2/config.json" xtask/src/gen_schema_v2_tests.rs \
   && grep -Fq "https://example.invalid/alint/v$NEXT/schemas/v2/config.json" xtask/src/gen_schema_v2_tests.rs \
-  && grep -Fq "https://raw.githubusercontent.com/asamarts/alint/v$NEXT/schemas/v2/config.json" docs/site/configuration/version-2.md \
-  && grep -Fq "https://raw.githubusercontent.com/asamarts/alint/v$NEXT/schemas/v2/config.json" docs/development/CONFIG-AUTHORING.md; then
+  && grep -Fq "https://raw.githubusercontent.com/zeropier/alint/v$NEXT/schemas/v2/config.json" docs/site/configuration/version-2.md \
+  && grep -Fq "https://raw.githubusercontent.com/zeropier/alint/v$NEXT/schemas/v2/config.json" docs/development/CONFIG-AUTHORING.md; then
   echo "  ok: bump-version advances RELEASE, both gen_schema_v2_tests assertions, and docs modelines"
   pass=$((pass + 1))
 else

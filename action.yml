@@ -1,6 +1,6 @@
 name: alint - A Repo Linter
 description: Lint repository structure, filenames, and file content with alint.
-author: asamarts
+author: zeropier
 branding:
   icon: check-square
   color: blue
@@ -72,7 +72,7 @@ runs:
         ALINT_BAKED_VERSION: v0.24.0
         INSTALL_DIR: ${{ runner.temp }}/alint-bin
         # Pin install.sh to whichever ref the consumer pinned the
-        # action to (e.g. `asamarts/alint@v0.24.0`). Without this,
+        # action to (e.g. `zeropier/alint@v0.24.0`). Without this,
         # `main`'s install.sh would be fetched on every run — a
         # change to that script affects every action consumer
         # regardless of the version they pinned.
@@ -87,7 +87,7 @@ runs:
         # For every external consumer this branch is unreachable.
         #
         # `GITHUB_REPOSITORY` lets us defensively assert this: if
-        # someone outside the asamarts/alint repo somehow hits an
+        # someone outside the zeropier/alint repo somehow hits an
         # empty action_ref, we fail loudly rather than run an
         # unexpected installer.
         ACTION_REF: ${{ github.action_ref }}
@@ -96,8 +96,8 @@ runs:
       run: |
         set -euo pipefail
         if [[ -z "${ACTION_REF:-}" ]]; then
-          if [[ "${SOURCE_REPO}" != "asamarts/alint" ]]; then
-            echo "::error::action_ref is empty but the action is running outside asamarts/alint (${SOURCE_REPO}). Pin the action to a tag, e.g. uses: asamarts/alint@v0.24.0" >&2
+          if [[ "${SOURCE_REPO}" != "zeropier/alint" ]]; then
+            echo "::error::action_ref is empty but the action is running outside zeropier/alint (${SOURCE_REPO}). Pin the action to a tag, e.g. uses: zeropier/alint@v0.24.0" >&2
             exit 1
           fi
           ref=""

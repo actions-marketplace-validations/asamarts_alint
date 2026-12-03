@@ -188,9 +188,11 @@ The remediation language comes from the rule's own `message` (and optional `poli
 
 The format is stable behind `schema_version: 1`. Field additions are non-breaking; field removals or semantic changes bump the version. The machine-readable JSON Schema is published at:
 
+<!-- alint:since=0.24.0 -->
 ```text
-https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/agent-report.json
+https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/agent-report.json
 ```
+<!-- /alint:since -->
 
 ## See also
 

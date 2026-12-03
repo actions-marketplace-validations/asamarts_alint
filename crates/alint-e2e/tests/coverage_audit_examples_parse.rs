@@ -180,7 +180,7 @@ fn every_example_carries_the_yaml_language_server_directive() {
         missing.is_empty(),
         "{} examples are missing the YAML LSP schema directive:\n\n  - {}\n\n\
          Prepend this exact line (with the canonical schema URL):\n\n  \
-         # yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json\n\n\
+         # yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json\n\n\
          Documented in `docs/development/CONFIG-AUTHORING.md` § \"Editor LSP via the JSON Schema\".",
         missing.len(),
         missing.join("\n  - "),

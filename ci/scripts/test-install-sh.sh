@@ -203,7 +203,7 @@ latest_case() { # latest_case <label> <want tag | FAIL> <want API called: 1|0> [
     fail=1
   fi
 }
-gh=https://github.com/asamarts/alint/releases
+gh=https://github.com/zeropier/alint/releases
 latest_case "redirect resolves, API untouched" v9.8.7 0 REDIRECT_URL="$gh/tag/v9.8.7"
 latest_case "pre-release suffix accepted" v1.2.3-rc.1 0 REDIRECT_URL="$gh/tag/v1.2.3-rc.1"
 latest_case "redirect fails, API fallback" v9.8.6 1 API_JSON='{"url":"x","tag_name":"v9.8.6"}'
@@ -386,7 +386,7 @@ if ! env -i PATH="$sandbox/m5-cosign:/usr/bin:/bin" HOME="$sandbox" \
 else
   kill "$busy_pid" 2>/dev/null || true
   wait "$busy_pid" 2>/dev/null || true
-  if ! grep -Fq -- '--certificate-identity https://github.com/asamarts/alint/.github/workflows/release.yml@refs/tags/v9.8.7' "$sandbox/cosign.args" ||
+  if ! grep -Fq -- '--certificate-identity https://github.com/zeropier/alint/.github/workflows/release.yml@refs/tags/v9.8.7' "$sandbox/cosign.args" ||
      grep -Fq -- '--certificate-identity-regexp' "$sandbox/cosign.args" ||
      ! grep -q '==> Signature OK' "$sandbox/m5-cosign-out"; then
     echo "[test-install-sh] M5 cosign did not pass exact --certificate-identity:" >&2
@@ -394,6 +394,60 @@ else
     fail=1
   fi
 fi
+
+# 4. Pre-transfer releases (<= v0.24.0) verify against historical asamarts/alint
+#    identity; post-transfer tags (> v0.24.0) require zeropier/alint; forks
+#    always require their own ALINT_REPO.
+mkdir -p "$sandbox/cosign-compat"
+cp "$sandbox/retrybin/uname" "$sandbox/retrybin/sleep" "$sandbox/m5-cosign/cosign" "$sandbox/cosign-compat/"
+cat > "$sandbox/cosign-compat/curl" <<'STUB'
+#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in -o) out=$2; shift 2 ;; *) url=$1; shift ;; esac
+done
+case "$url" in
+  *.tar.gz) printf 'archive-payload\n' > "$out" ;;
+  *.tar.gz.sha256)
+    h=$(sha256sum "${out%.sha256}" | awk '{print $1}')
+    printf '%s  %s\n' "$h" "$(basename "${url%.sha256}")" > "$out"
+    ;;
+  */SHA256SUMS)
+    f=$(ls alint-*.tar.gz | head -n 1)
+    h=$(sha256sum "$f" | awk '{print $1}')
+    printf '%s  %s\n' "$h" "$f" > "$out"
+    ;;
+  */SHA256SUMS.cosign.bundle) printf '{"bundle":true}\n' > "$out" ;;
+  *) exit 22 ;;
+esac
+STUB
+cat > "$sandbox/cosign-compat/tar" <<'STUB'
+#!/bin/sh
+f=$(ls alint-*.tar.gz | head -n 1)
+d="${f%.tar.gz}"
+mkdir -p "$d"
+printf '#!/bin/sh\nexit 0\n' > "$d/alint"
+STUB
+chmod +x "$sandbox/cosign-compat/curl" "$sandbox/cosign-compat/tar"
+cosign_identity_case() { # <label> <version> <expected_repo> [extra env...]
+  local label=$1 ver=$2 want_repo=$3
+  shift 3
+  : > "$sandbox/compat-cosign.args"
+  if ! env -i PATH="$sandbox/cosign-compat:/usr/bin:/bin" HOME="$sandbox" \
+    COSIGN_ARGS_FILE="$sandbox/compat-cosign.args" \
+    INSTALL_DIR="$sandbox/compat-install" ALINT_VERSION="$ver" ALINT_REQUIRE_VERIFY=1 "$@" \
+    bash install.sh > "$sandbox/compat-out" 2>&1 ||
+    ! grep -Fq -- "--certificate-identity https://github.com/${want_repo}/.github/workflows/release.yml@refs/tags/${ver}" "$sandbox/compat-cosign.args"; then
+    echo "[test-install-sh] cosign signer identity ($label): expected ${want_repo} for ${ver}:" >&2
+    cat "$sandbox/compat-cosign.args" "$sandbox/compat-out" >&2
+    fail=1
+  fi
+}
+cosign_identity_case "pre-transfer v0.24.0" v0.24.0 asamarts/alint
+cosign_identity_case "pre-transfer v0.18.0" v0.18.0 asamarts/alint
+cosign_identity_case "post-transfer v0.24.1" v0.24.1 zeropier/alint
+cosign_identity_case "post-transfer v0.25.0" v0.25.0 zeropier/alint
+cosign_identity_case "custom fork stays scoped" v0.24.0 fork/alint ALINT_REPO=fork/alint
 
 [[ "$fail" -eq 0 ]] && echo "[test-install-sh] OK - every truncated prefix of install.sh executes nothing"
 exit "$fail"

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/check-report.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/check-report.json",
   "title": "alint check report (v1)",
   "description": "Output schema emitted by `alint check --format json`. Locks the public contract for downstream tooling.",
   "type": "object",

@@ -18,7 +18,7 @@ and semantic version range satisfaction (`satisfies`). It exists only in version
 relation no `constraint` rule reads is loaded and checked when the config loads, and never read.
 
 > **Experimental.** Version 2 may change in any release until one declares it stable, v0.25 at
-> the earliest, and the [CHANGELOG](https://github.com/asamarts/alint/blob/main/CHANGELOG.md)
+> the earliest, and the [CHANGELOG](https://github.com/zeropier/alint/blob/main/CHANGELOG.md)
 > lists each change. Keep production policies on `version: 1` until then. Loading a version 2
 > config prints a warning once per run, naming the file:
 >
@@ -772,12 +772,12 @@ rules:
 ## Editor support: the draft schema
 
 A draft JSON Schema for version 2 ships at
-[`schemas/v2/config.json`](https://github.com/asamarts/alint/blob/main/schemas/v2/config.json).
+[`schemas/v2/config.json`](https://github.com/zeropier/alint/blob/main/schemas/v2/config.json).
 Its `$id` names the release, and it may change with version 2. Point an editor at it with a
 modeline on the first line of a version 2 file:
 
 ```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/v0.24.0/schemas/v2/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/v0.24.0/schemas/v2/config.json
 version: 2
 selectors:
   docs: { paths: "docs/**/*.md" }

@@ -21,7 +21,7 @@ if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 VER="${TAG#v}"                        # 0.16.0
-IMAGE="ghcr.io/asamarts/alint"
+IMAGE="ghcr.io/zeropier/alint"
 DOCKER="${DOCKER:-docker}"
 RETRY_MAX="${RETRY_MAX:-6}"
 RETRY_SLEEP="${RETRY_SLEEP:-30}"
@@ -235,16 +235,16 @@ case "$CHANNEL" in
       exit 0
     fi
     # Homebrew 6.x refuses formulae from an "untrusted" third-party tap in
-    # non-interactive CI ("Refusing to load formula asamarts/alint/alint from
-    # untrusted tap asamarts/alint"; the `brew install` never lands alint, so the
+    # non-interactive CI ("Refusing to load formula zeropier/alint/alint from
+    # untrusted tap zeropier/alint"; the `brew install` never lands alint, so the
     # later `alint --version` is command-not-found -> exit 127). The gate is TAP
     # TRUST -- v0.15.2's env-var attempt (NO_INSTALL_FROM_API + an allowlist) did
     # NOT clear it, because trust is a separate mechanism with no env override.
     # `brew trust --tap` records the tap in ~/.homebrew/trust.json so the install
     # is allowed; NO_INSTALL_FROM_API keeps brew reading from the tapped clone.
     export HOMEBREW_NO_INSTALL_FROM_API=1
-    brew tap asamarts/alint 2>/dev/null || true
-    brew trust --tap asamarts/alint || echo "  [smoke] note: 'brew trust --tap' failed/absent on $(brew --version 2>/dev/null | head -1)"
+    brew tap zeropier/alint 2>/dev/null || true
+    brew trust --tap zeropier/alint || echo "  [smoke] note: 'brew trust --tap' failed/absent on $(brew --version 2>/dev/null | head -1)"
     echo "  [smoke] brew=$(brew --version 2>/dev/null | head -1)"
     hb_n=1
     while true; do

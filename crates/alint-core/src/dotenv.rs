@@ -3,7 +3,7 @@
 //! A linter needs the value exactly as written, but `dotenvy` expands
 //! `${VAR}` / `$VAR`, which is environment-dependent and wrong for static
 //! analysis. The parser is the `adotenv` crate (extracted from alint into
-//! asamarts/adotenv): literal values, diagnostics, exact spans, and verified
+//! zeropier/adotenv): literal values, diagnostics, exact spans, and verified
 //! native edits, which `structured_fix` also uses. This module maps its entries
 //! into the flat object consumed by structured-query rules.
 //!

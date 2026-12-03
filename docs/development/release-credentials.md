@@ -8,7 +8,7 @@ to rotate.
 
 ## Where secrets live (convention)
 
-- **GitHub Actions *repository* secrets** (`asamarts/alint` → Settings →
+- **GitHub Actions *repository* secrets** (`zeropier/alint` → Settings →
   Secrets and variables → Actions). Not environment secrets: an
   Environment with required reviewers would re-introduce a manual
   approval on every release, which is the opposite of the goal. (A
@@ -19,10 +19,10 @@ to rotate.
 
   ```sh
   # single-line token (prompts, or pipe from a password manager):
-  gh secret set VSCE_PAT --repo asamarts/alint
+  gh secret set VSCE_PAT --repo zeropier/alint
 
   # multi-line value (SSH key, cert chain) from a file:
-  gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo asamarts/alint < deploy_key
+  gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo zeropier/alint < deploy_key
   ```
 
   Never commit a secret value, never echo it, never put it in this repo.
@@ -34,7 +34,7 @@ to rotate.
 | `GITHUB_TOKEN` | ghcr.io Docker | built-in | per-run | already keyless |
 | `CARGO_REGISTRY_TOKEN` | crates.io | crates.io account | manual | **yes → migrate to Trusted Publishing** |
 | `NPM_TOKEN` *(deleted 2026-08-22)* | npm (`@asamarts/alint`) | n/a | n/a | **replaced by keyless OIDC Trusted Publishing** |
-| `HOMEBREW_TAP_DEPLOY_KEY` | `asamarts/homebrew-alint` | ssh-keygen + repo deploy key | no (SSH key) | n/a (use a GitHub App for org scale) |
+| `HOMEBREW_TAP_DEPLOY_KEY` | `zeropier/homebrew-alint` | ssh-keygen + repo deploy key | no (SSH key) | n/a (use a GitHub App for org scale) |
 | `VSCE_PAT` | VS Code Marketplace | Azure DevOps PAT | **yes (max 1 yr)** | no (Azure DevOps has no GH OIDC) |
 | `OVSX_PAT` | Open VSX | open-vsx.org token | no | no |
 | `JETBRAINS_MARKETPLACE_TOKEN` | JetBrains Marketplace | plugins.jetbrains.com | no (permanent token) | no |
@@ -54,20 +54,20 @@ eliminated the one token with a recurring expiry-failure history (it
 bit us again at v0.15.1, the trigger for the migration).
 
 - **crates.io:** configure a Trusted Publisher (crate Settings →
-  Trusted Publishing: repo `asamarts/alint`, the release workflow file,
+  Trusted Publishing: repo `zeropier/alint`, the release workflow file,
   optional environment). The `publish-crates` job then needs
   `permissions: id-token: write` and exchanges the OIDC token for an
   ephemeral registry token (via `rust-lang/crates-io-auth-action`)
   instead of `CARGO_REGISTRY_TOKEN`.
 - **npm:** configure a Trusted Publisher on the package
   (npmjs.com → package → Settings → Trusted Publisher → GitHub Actions:
-  `asamarts/alint` + workflow + optional environment). The
+  `zeropier/alint` + workflow + optional environment). The
   `publish-npm` job needs `permissions: id-token: write`, npm CLI
   `>= 11.5.1`, and Node `>= 22.14`; `npm publish` then authenticates via
   OIDC (no `NODE_AUTH_TOKEN`) and gets build provenance for free.
 - **PyPI:** configure a Trusted Publisher on the project (pypi.org →
   project `alint` → Publishing → add a **pending** GitHub Actions
-  publisher: owner `asamarts`, repo `alint`, workflow `release.yml`, no
+  publisher: owner `zeropier`, repo `alint`, workflow `release.yml`, no
   environment). A *pending* publisher both creates the project and
   OIDC-secures it on the first publish. The `publish-pypi` job needs only
   `permissions: id-token: write` (that one scope also covers PEP 740
@@ -91,22 +91,22 @@ two that go keyless if you take the OIDC path).
 3. **npm** — keyless via Trusted Publishing (OIDC), no secret. One-time,
    for `@asamarts/alint` **and each platform package** in `npm/platforms.json`
    (`@asamarts/alint-<os>-<cpu>`, since v0.22.1): npmjs.com → package →
-   Settings → Trusted Publisher → GitHub Actions: repo `asamarts/alint`,
+   Settings → Trusted Publisher → GitHub Actions: repo `zeropier/alint`,
    workflow `release.yml`, no environment (see the keyless section above). A
    platform package must exist first; `ci/scripts/npm-bootstrap-platform-packages.sh`
    publishes a placeholder and adds the entry (RELEASING.md, "npm Trusted
    Publishing").
 4. **PyPI** — keyless via Trusted Publishing (OIDC), no secret. One-time:
    pypi.org → project `alint` → Publishing → add a **pending** GitHub
-   Actions publisher (owner `asamarts`, repo `alint`, workflow
+   Actions publisher (owner `zeropier`, repo `alint`, workflow
    `release.yml`, no environment). It must exist before the first release
    that runs `publish-pypi`; a missing publisher fails only that job, so
    add it then `gh run rerun --failed` (never re-tag). A pending publisher
    does not reserve the name, so land the first publish promptly after
    adding it.
 5. **Homebrew tap** — `ssh-keygen -t ed25519 -f tap_key -N ""`; add
-   `tap_key.pub` as a **write** deploy key on `asamarts/homebrew-alint`;
-   `gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo asamarts/alint < tap_key`;
+   `tap_key.pub` as a **write** deploy key on `zeropier/homebrew-alint`;
+   `gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo zeropier/alint < tap_key`;
    delete the local key files.
 6. **VS Code Marketplace** — create the **`asamarts` publisher** at
    marketplace.visualstudio.com/manage; create an **Azure DevOps** org,

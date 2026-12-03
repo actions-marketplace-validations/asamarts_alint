@@ -65,7 +65,7 @@ put docs/site/reference/formats.md '# Formats
 
 Released line.
 
-- uses: asamarts/alint@8d7a60f6642cb1b59537202ae81df7d951a078ad # v0.1.0
+- uses: zeropier/alint@8d7a60f6642cb1b59537202ae81df7d951a078ad # v0.1.0
 '
 put docs/site/concepts/page.md '# Page
 
