@@ -23,7 +23,7 @@
     "postinstall": "node install.js"
   },
   "dependencies": {
-    "tar": "^7.4.0"
+    "tar": "^8.1.2"
   },
   "engines": {
     "node": ">=18"
