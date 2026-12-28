@@ -113,9 +113,9 @@
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "glob": "^14.0.6",
-    "mocha": "^11.8.0",
-    "ovsx": "^1.4.0",
-    "typescript": "^7.0.2"
+    "mocha": "^11.8.2",
+    "ovsx": "^1.5.0",
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "@azure/msal-node": "7.1.1",
