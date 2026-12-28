@@ -1,7 +1,7 @@
 # alint
 
-[![crates.io](https://img.shields.io/github/v/tag/asamarts/alint?sort=semver&label=crates.io)](https://crates.io/crates/alint)
-[![CI](https://github.com/asamarts/alint/actions/workflows/ci.yml/badge.svg)](https://github.com/asamarts/alint/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/github/v/tag/zeropier/alint?sort=semver&label=crates.io)](https://crates.io/crates/alint)
+[![CI](https://github.com/zeropier/alint/actions/workflows/ci.yml/badge.svg)](https://github.com/zeropier/alint/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue)](#license)
 
 **A fast, general linter.**
@@ -25,7 +25,7 @@ alint writes those rules down and enforces them. It takes over from [Repolinter]
      HiDPI maps this 1:1 to device pixels (sharp) and 1x displays downscale it
      exactly 2:1 (clean). Drop the attribute and the 1760px source blows out the
      column; set it to 100% and the letters go blurry again. -->
-<img src="https://raw.githubusercontent.com/asamarts/alint/main/demo/alint.gif" width="880" alt="alint finding structural violations in a repo, fixing the mechanical ones, and leaving the structural ones for a human">
+<img src="https://raw.githubusercontent.com/zeropier/alint/main/demo/alint.gif" width="880" alt="alint finding structural violations in a repo, fixing the mechanical ones, and leaving the structural ones for a human">
 
 *A tracked `target/`, an unpinned GitHub Action, a scratch planning doc at the repo root, and whitespace drift. alint finds all of it, fixes what is mechanical, and leaves what needs a decision. No per-language linter sees any of it.*
 
@@ -58,9 +58,9 @@ steps, inline expectations, and an optional JSON snapshot. The public
 
 ## How it works
 
-A config is a list of rules, but you rarely write them all by hand. `extends:` composes **rulesets**, and alint ships 24 of them compiled into the binary, so there is no download and no network round trip. Most are gated on what the repo actually contains, so listing the Rust ruleset in a repo with no Rust does nothing. You layer your own rules on top, and override or switch off anything you inherit.
+A config is a list of rules, but you rarely write them all by hand. `extends:` composes **rulesets**, and alint ships 25 of them compiled into the binary, so there is no download and no network round trip. Most are gated on what the repo actually contains, so listing the Rust ruleset in a repo with no Rust does nothing. You layer your own rules on top, and override or switch off anything you inherit.
 
-A rule is three things: a **kind** (the check to run, such as `file_exists`, `filename_case`, or `pair`), the **paths** it applies to, and a **severity**. There are 103 rule kinds across 13 families, plus 11 aliases. A rule can also carry a `when:` condition (run only on the default branch, or only when some file exists) and a `fix:`.
+A rule is three things: a **kind** (the check to run, such as `file_exists`, `filename_case`, or `pair`), the **paths** it applies to, and a **severity**. There are 105 rule kinds across 13 families, plus 11 aliases. A rule can also carry a `when:` condition (run only on the default branch, or only when some file exists) and a `fix:`.
 
 ```yaml
 # .alint.yml
@@ -80,13 +80,13 @@ Under the hood, alint walks the repository once, in parallel, honoring `.gitigno
 
 ## What it can check
 
-The 103 rule kinds group into a handful of themes. The [rule reference](https://alint.org/docs/rules/) has every one with an example; a tour of the highlights:
+The 105 rule kinds group into a handful of themes. The [rule reference](https://alint.org/docs/rules/) has every one with an example; a tour of the highlights:
 
 - **Files and structure.** Require or forbid specific files and directories; cap file size, line count, directory depth, and files per directory; reject committed build output and OS junk.
 - **Naming.** Filename case and regex conventions, with case-collision and reserved-name safety for cross-platform checkouts.
 - **Content.** Required headers and footers, forbidden patterns such as merge markers or debug residue, and the everyday hygiene: trailing whitespace, final newlines, line endings, line width.
 - **Config values.** Read into JSON, YAML, TOML, XML, dotenv, INI, `.properties`, and HCL with RFC 9535 JSONPath, then assert a value, match a pattern, forbid a key, or validate the whole file against a JSON Schema. Require `package.json` to declare a `license`, or every workflow to set `permissions: contents: read`.
-- **Cross-file relationships.** The primitives most tools lack: `pair` (every `.proto` has its generated binding), `every_matching_has` (every `packages/*` has a README and a manifest), `unique_by` (no two crates share a name), `file_graph` (no import cycles or orphaned modules), and `generated_file_fresh` (a checked-in generated file still matches its source).
+- **Cross-file relationships.** The primitives most tools lack: `pair` (every `.proto` has its generated binding), `every_matching_has` (every `packages/*` has a README and a manifest), `unique_by` (no two crates share a name), `file_graph` (no import cycles or orphaned modules), `key_parity` (every locale file, or a local `.env`, declares the reference file's keys), and `generated_file_fresh` (a checked-in generated file still matches its source).
 - **Security and encoding.** Immutable CI/container references across GitHub Actions, pre-commit, CircleCI, GitLab, Cloud Build, and Dockerfiles; Trojan-Source bidirectional controls, zero-width characters, byte-order marks, and text-encoding sanity.
 - **Git hygiene.** Commit-message shape, sign-off and GPG signing, denied paths, and blame age.
 - **Metadata.** Executable bits and shebangs, symlink and submodule policy, portable-filename checks.
@@ -113,7 +113,7 @@ You do not have to fix everything the first time alint runs. `alint baseline` re
 
 ## Where it runs
 
-- **Pull requests.** The [`asamarts/alint` GitHub Action](https://alint.org/docs/integrations/github-actions/) annotates changed lines inline or uploads SARIF to Code Scanning, and `alint check --changed` lints only the files a PR touched.
+- **Pull requests.** The [`zeropier/alint` GitHub Action](https://alint.org/docs/integrations/github-actions/) annotates changed lines inline or uploads SARIF to Code Scanning, and `alint check --changed` lints only the files a PR touched.
 - **Commits.** A [pre-commit](https://alint.org/docs/integrations/pre-commit/) hook (a prebuilt wheel, no toolchain) checks every commit; a manual `alint-fix` hook repairs on request.
 - **Your editor.** `alint lsp` is a language server (diagnostics, hover-to-explain, apply-fix code actions), with marketplace extensions for VS Code and JetBrains, a source extension for Zed, and ready configs for Neovim, Sublime Text, Emacs, and Helix.
 - **Coding agents.** The `agent` output format carries a per-violation instruction and fix command, and `alint export-agents-md` keeps the directives in `AGENTS.md` or `CLAUDE.md` in step with the rules alint enforces, so the agent and CI agree on the contract.
@@ -121,10 +121,10 @@ You do not have to fix everything the first time alint runs. `alint baseline` re
 
 ## Bundled rulesets
 
-alint ships 24 bundled ecosystem rulesets inside the binary, pinned to the version you run and reachable as `alint://bundled/<name>@v1`. They group into:
+alint ships 25 bundled ecosystem rulesets inside the binary, pinned to the version you run and reachable as `alint://bundled/<name>@v1` (plus opt-in `@v2` rulesets for `version: 2` configs). They group into:
 
 - **Ecosystem baselines**, each gated so it is a no-op off-ecosystem: `rust`, `node`, `python`, `go`, `java`, `dotnet`, `php`, plus the always-on `oss-baseline` (the README / LICENSE / hygiene starting point, and a clean migration target for Repolinter).
-- **Cross-file consistency**: `versioning` keeps release versions aligned across manifests, charts, API descriptions, and changelogs; `toolchain-pins` aligns exact Node, Rust, Python, Ruby, JVM, and .NET pins across local, Docker, and CI declarations.
+- **Cross-file consistency**: `versioning` keeps release versions aligned across manifests, charts, API descriptions, and changelogs; `toolchain-pins` aligns exact Node, Rust, Python, Ruby, JVM, and .NET pins across local, Docker, and CI declarations; `js/workspace-deps@v2` (experimental `version: 2`) enforces consistent external dependency version ranges across JavaScript/TypeScript workspace `package.json` manifests.
 - **Monorepo overlays**: a `monorepo` base plus `cargo-workspace`, `pnpm-workspace`, and `yarn-workspace` overlays that scope per-member checks to real package directories.
 - **CI and tooling**: `ci/github-actions` (OpenSSF-guided workflow hardening), `tooling/editorconfig`, `docs/adr`, and the `hygiene/*` artifact and lockfile sets.
 - **Compliance and governance**: `compliance/reuse`, `compliance/apache-2`, and `apache/governance` (the Apache TLP release discipline that arrow, spark, and airflow each re-implement by hand).
@@ -162,7 +162,7 @@ It runs underneath those, and keeps its rules on the filesystem so they can keep
 curl -fsSL https://alint.org/install.sh | bash
 
 # Homebrew (macOS, Linuxbrew)
-brew install asamarts/alint/alint
+brew install zeropier/alint/alint
 
 # crates.io
 cargo install alint
@@ -175,10 +175,10 @@ uvx alint check
 uv tool install alint
 ```
 
-`install.sh` detects your platform, downloads the matching tarball, verifies its SHA-256, and installs to `~/.local/bin`. The npm and PyPI packages ship the same prebuilt binary; the PyPI wheel even installs cleanly where the npm shim cannot, including under `--ignore-scripts`, on offline mirrors, and on Windows. A distroless multi-arch Docker image is published to ghcr.io on every release:
+`install.sh` detects your platform, downloads the matching tarball, verifies its SHA-256, and installs to `~/.local/bin`. The npm and PyPI packages ship the same prebuilt binary inside per-platform packages, with no install script, so both work under `--ignore-scripts`, from offline mirrors, and on Windows (x64 and arm64). A distroless multi-arch Docker image is published to ghcr.io on every release:
 
 ```bash
-docker run --rm -v "$PWD:/repo" ghcr.io/asamarts/alint:v0.20.1 check
+docker run --rm -v "$PWD:/repo" ghcr.io/asamarts/alint:v0.24.0 check
 ```
 
 Build from source with `cargo build --release -p alint`. Every channel and platform is covered in the [installation guide](https://alint.org/docs/getting-started/installation/).
@@ -200,18 +200,18 @@ In the repo: [CHANGELOG.md](CHANGELOG.md) for the per-version history, [docs/ben
 ## Development
 
 ```bash
-git clone https://github.com/asamarts/alint
+git clone https://github.com/zeropier/alint
 cd alint
-cargo test --workspace     # Rust tests plus 578 declarative end-to-end policy tests
+cargo test --workspace     # Rust tests plus 717 declarative end-to-end policy tests
 cargo run -- check         # dogfood: alint lints its own repo
 cargo bench -p alint-bench # criterion micro-benches
 ```
 
-alint is a ten-crate Cargo workspace. Seven crates publish to crates.io: `alint` (the binary),
+alint is an eleven-crate Cargo workspace. Seven crates publish to crates.io: `alint` (the binary),
 `alint-core` (the engine API), `alint-testkit` (the versioned policy-test model and hermetic
 runner), plus the internal implementation crates `alint-dsl`, `alint-rules`, `alint-output`, and
 `alint-lsp`. General policy tests live under `crates/alint-e2e/scenarios/`; bundled ruleset tests
-live beside their owners under `crates/alint-dsl/ruleset-tests/v1/`. CLI snapshots run through
+live beside their owners under `crates/alint-dsl/ruleset-tests/<rev>/`. CLI snapshots run through
 `trycmd`, and CI jobs use scripts under `ci/scripts/`.
 
 ## License

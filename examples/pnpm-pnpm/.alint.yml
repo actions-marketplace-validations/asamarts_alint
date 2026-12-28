@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 #
 # Proposed alint config for pnpm/pnpm — re-analysis on the v0.10/v0.11
 # capability set (the prior example targeted v0.9.17).

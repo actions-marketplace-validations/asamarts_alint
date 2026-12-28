@@ -1,16 +1,16 @@
 //! Android string-resource and .NET `.resx` key rows (v0.21 R9).
 //!
-//! Both dialects parse through the same guarded XML path as every other XML
-//! surface (`Format::Xml.parse` runs the depth, attribute-width and namespace
-//! guards before `roxmltree` follows).
+//! Both dialects run the same depth, attribute-width and namespace guards as
+//! every other XML surface before `roxmltree` parses the document, and report
+//! a parse failure by position only, since a key file's text may hold values.
 
 use crate::ByteSpan;
 use crate::relation::adapter::{Adapter, AdapterError, AdapterOutput, check_row_count};
-use crate::relation::limits::Limits;
+use crate::relation::key_paths::PathBudget;
+use crate::relation::limits::{Limits, RunBudget};
 use crate::relation::pointer::{Pointer, Segment};
 use crate::relation::resource::Resource;
 use crate::relation::row::{Row, RowState};
-use crate::structured_format::Format;
 
 /// Android `<resources>` string bundles.
 ///
@@ -39,32 +39,52 @@ impl Adapter for AndroidStringsAdapter {
         bytes: &[u8],
         limits: &Limits,
     ) -> Result<AdapterOutput, AdapterError> {
+        self.extract_within(resource, bytes, limits, &RunBudget::bytes(limits))
+    }
+
+    fn extract_within(
+        &self,
+        resource: &Resource,
+        bytes: &[u8],
+        limits: &Limits,
+        budget: &RunBudget,
+    ) -> Result<AdapterOutput, AdapterError> {
         let text = xml_text(bytes)?;
         guarded_xml(text)?;
-        let document = roxmltree::Document::parse(text)
-            .map_err(|error| AdapterError::Parse(error.to_string()))?;
+        let stripped = text.trim_start_matches('\u{feff}');
+        let bom_offset = text.len() - stripped.len();
+        let document =
+            roxmltree::Document::parse(stripped).map_err(|error| xml_parse_error(&error))?;
         let root = document.root_element();
         if root.tag_name().name() != "resources" {
             return Err(AdapterError::Parse(
                 "Android string resources must have a <resources> root".to_string(),
             ));
         }
+        let path_budget = PathBudget::for_key_rows(budget, limits);
         let mut rows = Vec::new();
         for node in root.children().filter(roxmltree::Node::is_element) {
             let element = node.tag_name().name();
             if !matches!(element, "string" | "string-array" | "plurals") {
                 continue;
             }
-            let Some(name) = node.attribute_node("name") else {
+            let Some(name) = unprefixed_attribute(node, "name") else {
                 return Err(AdapterError::Parse(format!(
                     "Android <{element}> has no name attribute"
                 )));
             };
-            if node.attribute("translatable") == Some("false") {
+            if unprefixed_attribute(node, "translatable").map(|attr| attr.value()) == Some("false")
+            {
                 continue;
             }
-            let span = name.range_value();
+            let span = crate::structured_format::xml_attr_value_span(stripped, name)
+                .unwrap_or_else(|| name.range_value());
             check_row_count(limits, rows.len() + 1)?;
+            let pointer_bytes = 2usize
+                .saturating_mul(std::mem::size_of::<Segment>())
+                .saturating_add(element.len())
+                .saturating_add(name.value().len());
+            path_budget.take(pointer_bytes)?;
             rows.push(
                 Row::new(
                     resource.clone(),
@@ -75,7 +95,10 @@ impl Adapter for AndroidStringsAdapter {
                     u32::try_from(rows.len()).expect("the row limit is far below u32::MAX"),
                     RowState::Key,
                 )
-                .with_span(ByteSpan::new(span.start, span.end)),
+                .with_span(ByteSpan::new(
+                    span.start + bom_offset,
+                    span.end + bom_offset,
+                )),
             );
         }
         Ok(AdapterOutput::new(rows))
@@ -109,24 +132,39 @@ impl Adapter for ResxAdapter {
         bytes: &[u8],
         limits: &Limits,
     ) -> Result<AdapterOutput, AdapterError> {
+        self.extract_within(resource, bytes, limits, &RunBudget::bytes(limits))
+    }
+
+    fn extract_within(
+        &self,
+        resource: &Resource,
+        bytes: &[u8],
+        limits: &Limits,
+        budget: &RunBudget,
+    ) -> Result<AdapterOutput, AdapterError> {
         let text = xml_text(bytes)?;
         guarded_xml(text)?;
-        let document = roxmltree::Document::parse(text)
-            .map_err(|error| AdapterError::Parse(error.to_string()))?;
+        let stripped = text.trim_start_matches('\u{feff}');
+        let bom_offset = text.len() - stripped.len();
+        let document =
+            roxmltree::Document::parse(stripped).map_err(|error| xml_parse_error(&error))?;
         if document.root_element().tag_name().name() != "root" {
             return Err(AdapterError::Parse(
                 ".resx resources must have a <root> element".to_string(),
             ));
         }
+        let path_budget = PathBudget::for_key_rows(budget, limits);
         let mut rows = Vec::new();
         for node in document
             .descendants()
             .filter(|node| node.is_element() && node.tag_name().name() == "data")
         {
-            if node.attribute("type").is_some() || node.attribute("mimetype").is_some() {
+            if unprefixed_attribute(node, "type").is_some()
+                || unprefixed_attribute(node, "mimetype").is_some()
+            {
                 continue;
             }
-            let Some(name) = node.attribute_node("name") else {
+            let Some(name) = unprefixed_attribute(node, "name") else {
                 return Err(AdapterError::Parse(
                     ".resx <data> has no name attribute".to_string(),
                 ));
@@ -134,8 +172,11 @@ impl Adapter for ResxAdapter {
             if name.value().starts_with(">>") || name.value().starts_with("$this") {
                 continue;
             }
-            let span = name.range_value();
+            let span = crate::structured_format::xml_attr_value_span(stripped, name)
+                .unwrap_or_else(|| name.range_value());
             check_row_count(limits, rows.len() + 1)?;
+            let pointer_bytes = std::mem::size_of::<Segment>().saturating_add(name.value().len());
+            path_budget.take(pointer_bytes)?;
             rows.push(
                 Row::new(
                     resource.clone(),
@@ -145,11 +186,43 @@ impl Adapter for ResxAdapter {
                     u32::try_from(rows.len()).expect("the row limit is far below u32::MAX"),
                     RowState::Key,
                 )
-                .with_span(ByteSpan::new(span.start, span.end)),
+                .with_span(ByteSpan::new(
+                    span.start + bom_offset,
+                    span.end + bom_offset,
+                )),
             );
         }
         Ok(AdapterOutput::new(rows))
     }
+}
+
+/// Match an un-namespaced attribute by exact local name.
+///
+/// `roxmltree` 0.21 broadened `Node::attribute("foo")` to match any namespace
+/// with local name `"foo"`; Android and `.resx` attribute selectors (`name`,
+/// `translatable`, `type`, `mimetype`) are strictly unprefixed.
+fn unprefixed_attribute<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    local: &str,
+) -> Option<roxmltree::Attribute<'a, 'input>> {
+    node.attributes()
+        .find(|attr| attr.namespace().is_none() && attr.name() == local)
+}
+
+/// A parse error by position only: roxmltree's messages can quote document
+/// text, such as an entity name, and findings never quote values.
+fn xml_parse_error(error: &roxmltree::Error) -> AdapterError {
+    if matches!(error, roxmltree::Error::DtdDetected) {
+        return AdapterError::Parse(
+            "the XML document has a DTD, and alint parses XML with DTDs disabled for safety"
+                .to_string(),
+        );
+    }
+    let pos = error.pos();
+    AdapterError::Parse(format!(
+        "the XML document is not well-formed at line {}, column {}",
+        pos.row, pos.col
+    ))
 }
 
 fn xml_text(bytes: &[u8]) -> Result<&str, AdapterError> {
@@ -157,11 +230,10 @@ fn xml_text(bytes: &[u8]) -> Result<&str, AdapterError> {
         .map_err(|_| AdapterError::Parse("the XML document is not valid UTF-8".to_string()))
 }
 
+/// The depth, width, and namespace limits `roxmltree` needs to stay bounded;
+/// their messages quote no document text.
 fn guarded_xml(text: &str) -> Result<(), AdapterError> {
-    Format::Xml
-        .parse(text)
-        .map(|_| ())
-        .map_err(AdapterError::Parse)
+    crate::structured_format::xml_within_parse_limits(text).map_err(AdapterError::Parse)
 }
 
 #[cfg(test)]
@@ -260,6 +332,27 @@ mod tests {
     }
 
     #[test]
+    fn namespaced_attributes_do_not_shadow_unprefixed_selectors() {
+        let android = rows(
+            &AndroidStringsAdapter::new(),
+            r#"<resources xmlns:tools="http://schemas.android.com/tools">
+                 <string tools:name="wrong" tools:translatable="false" name="real">Hello</string>
+               </resources>"#,
+        );
+        assert_eq!(rendered(&android), ["string.real"]);
+
+        let resx = rows(
+            &ResxAdapter::new(),
+            r#"<root xmlns:custom="http://example.invalid/custom">
+                 <data custom:type="ignore" custom:mimetype="ignore" custom:name="wrong" name="RealKey">
+                   <value>Hello</value>
+                 </data>
+               </root>"#,
+        );
+        assert_eq!(rendered(&resx), ["RealKey"]);
+    }
+
+    #[test]
     fn the_row_limit_is_enforced() {
         let limits = Limits::default()
             .with(crate::relation::LimitKind::RowsPerExtractor, 1)
@@ -272,5 +365,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, AdapterError::Limit(_)), "{error}");
+    }
+
+    #[test]
+    fn multi_bom_xml_adapters_adjust_attribute_spans() {
+        let android_text =
+            "\u{feff}\u{feff}<resources><string name=\"app\">App</string></resources>";
+        let android = rows(&AndroidStringsAdapter::new(), android_text);
+        assert_eq!(
+            &android_text[android.rows[0].span.unwrap().as_range()],
+            "app"
+        );
+
+        let resx_text =
+            "\u{feff}\u{feff}<root><data name=\"Greeting\"><value>Hi</value></data></root>";
+        let resx = rows(&ResxAdapter::new(), resx_text);
+        assert_eq!(
+            &resx_text[resx.rows[0].span.unwrap().as_range()],
+            "Greeting"
+        );
     }
 }

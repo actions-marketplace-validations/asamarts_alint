@@ -90,6 +90,10 @@ pub struct GitCommitMessageRule {
     /// evaluate-time so env vars exported by CI steps after rule
     /// load are picked up correctly.
     since_raw: Option<String>,
+    /// Whether legacy `${VAR}` expansion runs on `since_raw`: disabled on
+    /// rendered nested specs so a repository path literally named `${SECRET}`
+    /// cannot become an environment-variable oracle.
+    expand_legacy_env: bool,
     include_merges: bool,
 }
 
@@ -100,10 +104,12 @@ impl Rule for GitCommitMessageRule {
         let mut violations = Vec::new();
 
         // Resolve `since:` once at evaluate-time so `${VAR}` env
-        // expansions reflect the current process environment.
+        // expansions reflect the current process environment (unless this spec
+        // was rendered from a nested-rule iteration).
         let since = match &self.since_raw {
             None => None,
-            Some(raw) => match expand_env(raw, env_lookup) {
+            Some(raw) if !self.expand_legacy_env => Some(raw.clone()),
+            Some(raw) => match expand_env(raw, |name| env_lookup(ctx, name)) {
                 Ok(resolved) => Some(resolved),
                 Err(missing) => {
                     return Err(Error::rule_config(
@@ -139,11 +145,23 @@ impl Rule for GitCommitMessageRule {
                     // routing reports repository unavailability before dispatch.
                     Ok(None) => return Ok(violations),
                     Ok(Some(records)) => records,
-                    Err(CommitRangeError::BadRange { stderr }) => {
+                    Err(CommitRangeError::BadRange { mut stderr }) => {
+                        // A `${VAR}` reference is shown as written: its value
+                        // came from the environment and may be secret. Git
+                        // quotes the ref, or only part of it (`a:b` is
+                        // "invalid object name 'a'"), so its message is left
+                        // out whole.
+                        let mut shown = since.as_str();
+                        if let Some(raw) = self.since_raw.as_deref()
+                            && raw != since
+                        {
+                            alint_core::git::BAD_RANGE_MESSAGE_LEFT_OUT.clone_into(&mut stderr);
+                            shown = raw;
+                        }
                         return Err(Error::rule_config(
                             &self.id,
                             format!(
-                                "could not resolve commit range `{since}..HEAD`: {stderr}. \
+                                "could not resolve commit range `{shown}..HEAD`: {stderr}. \
                                  Common cause: shallow clone. In a GitHub Actions PR \
                                  workflow, use `actions/checkout@v4` with \
                                  `fetch-depth: 0` so the base ref is reachable."
@@ -307,9 +325,14 @@ where
     Ok(out)
 }
 
-/// Production lookup: read from the process environment.
-fn env_lookup(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+/// Production lookup: the run's condition environment when it has one (as
+/// `alint test` sets it), so a test reads its own `given.env` and nothing of
+/// the host's; otherwise this process's environment.
+fn env_lookup(ctx: &Context<'_>, name: &str) -> Option<String> {
+    match ctx.environment_for_conditions() {
+        Some(environment) => environment.get(name).cloned(),
+        None => std::env::var(name).ok(),
+    }
 }
 
 /// Rewrite POSIX `${VAR}` / `${VAR:-default}` occurrences into the
@@ -420,17 +443,11 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
     // at evaluate time by `expand_env`) but warns; v1.0 removes it.
     // Scoped to `since:` because `${VAR}` was never interpolated in
     // any other field — a literal `${` elsewhere is just a literal.
-    if let Some(raw) = &opts.since
+    if !spec.rendered
+        && let Some(raw) = &opts.since
         && raw.contains("${")
     {
-        eprintln!(
-            "alint: warning: rule {:?}: `since: {raw}` uses the deprecated v0.9.21 \
-             `${{VAR}}` interpolation syntax. The canonical v0.11+ form is `{}`; \
-             the `${{VAR}}` form will be removed in v1.0. \
-             See https://alint.org/docs/configuration/variable-interpolation/.",
-            spec.id,
-            posix_to_env_template(raw),
-        );
+        eprintln!("alint: warning: {}", legacy_since_warning(spec, raw));
     }
 
     let pattern = opts
@@ -452,13 +469,54 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         subject_max_length: opts.subject_max_length,
         requires_body: opts.requires_body,
         since_raw: opts.since,
+        expand_legacy_env: !spec.rendered,
         include_merges: opts.include_merges,
     }))
+}
+
+/// The deprecation warning for a `since:` written with `${VAR}`. A `since:`
+/// read from the environment, or set in a `sensitive: true` rule, may be
+/// secret: the warning names the field without its value.
+fn legacy_since_warning(spec: &RuleSpec, raw: &str) -> String {
+    let (written, canonical) = if spec.field_is_sensitive("since") {
+        ("`since:`".to_string(), "`{{env.VAR}}`".to_string())
+    } else {
+        (
+            format!("`since: {raw}`"),
+            format!("`{}`", posix_to_env_template(raw)),
+        )
+    };
+    format!(
+        "rule {:?}: {written} uses the deprecated v0.9.21 `${{VAR}}` interpolation \
+         syntax. The canonical v0.11+ form is {canonical}; the `${{VAR}}` form will be \
+         removed in v1.0. See https://alint.org/docs/configuration/variable-interpolation/.",
+        spec.id,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `${VAR}` reads the run's process environment when it has one, and
+    /// nothing of this process's; without one, this process's.
+    #[test]
+    fn env_lookup_reads_the_runs_environment() {
+        let root = std::path::Path::new(".");
+        let index = alint_core::FileIndex::default();
+        let environment =
+            std::collections::BTreeMap::from([("FROM_RUN".to_string(), "1".to_string())]);
+        let ctx = Context::new(root, &index).with_process_environment(Some(&environment));
+        assert_eq!(env_lookup(&ctx, "FROM_RUN").as_deref(), Some("1"));
+        // Set for every test process by cargo.
+        assert_eq!(env_lookup(&ctx, "CARGO_PKG_NAME"), None);
+        let host = Context::new(root, &index);
+        assert_eq!(
+            env_lookup(&host, "CARGO_PKG_NAME").as_deref(),
+            Some("alint-rules")
+        );
+        assert_eq!(env_lookup(&host, "FROM_RUN"), None);
+    }
 
     #[test]
     fn split_one_line_message() {
@@ -635,6 +693,26 @@ mod tests {
     }
 
     #[test]
+    fn the_legacy_since_warning_quotes_only_a_value_that_is_not_secret() {
+        let raw = "canary-${REF}";
+        let mut s = spec("since = \"canary-${REF}\"\n");
+        let shown = legacy_since_warning(&s, raw);
+        assert!(
+            shown.contains("`since: canary-${REF}`") && shown.contains("`canary-{{env.REF}}`"),
+            "{shown}"
+        );
+        s.sensitive_fields.insert("since".to_string());
+        let hidden = legacy_since_warning(&s, raw);
+        assert!(
+            hidden.contains("`since:` uses") && !hidden.contains("canary"),
+            "{hidden}"
+        );
+        s.sensitive_fields.clear();
+        s.sensitive = true;
+        assert!(!legacy_since_warning(&s, raw).contains("canary"));
+    }
+
+    #[test]
     fn build_requires_at_least_one_assertion() {
         // No pattern, no subject_max_length, no requires_body. The
         // rule has nothing to check; build() rejects.
@@ -700,5 +778,26 @@ mod tests {
     fn build_accepts_since_with_include_merges() {
         let s = spec("subject_max_length = 50\nsince = \"origin/main\"\ninclude_merges = true\n");
         assert!(build(&s).is_ok());
+    }
+
+    #[test]
+    fn rendered_nested_spec_does_not_expand_legacy_env_in_since() {
+        // A nested `git_commit_message` instantiated from a directory named
+        // `${SECRET}` sets `spec.rendered = true`; `evaluate` must NOT expand
+        // `${SECRET}` against the environment or complain about undefined env.
+        let mut s = spec("requires_body = true\nsince = \"${NESTED_DIR_SECRET}\"\n");
+        s.rendered = true;
+        let rule = build(&s).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let index = alint_core::FileIndex::default();
+        let env = std::collections::BTreeMap::from([(
+            "NESTED_DIR_SECRET".to_string(),
+            "HEAD".to_string(),
+        )]);
+        let ctx = Context::new(tmp.path(), &index).with_process_environment(Some(&env));
+        // Non-git dir -> `commit_messages_in_range` returns `Ok(None)` without
+        // ever returning an "undefined env var" error or reading `env`.
+        let violations = rule.evaluate(&ctx).unwrap();
+        assert!(violations.is_empty(), "{violations:?}");
     }
 }

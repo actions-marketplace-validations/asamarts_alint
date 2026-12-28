@@ -22,7 +22,7 @@ path = "tests/main.rs"
 alint-core.workspace = true
 alint-dsl.workspace = true
 alint-output.workspace = true
-alint-rules = { workspace = true, features = ["shadow-ir"] }
+alint-rules.workspace = true
 alint-testkit = { workspace = true, features = ["strategies"] }
 dir-test.workspace = true
 jsonschema.workspace = true
@@ -30,7 +30,7 @@ proptest.workspace = true
 roxmltree.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-yaml_serde.workspace = true
+ayaml.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 

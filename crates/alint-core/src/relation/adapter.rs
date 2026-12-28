@@ -1,6 +1,6 @@
 //! The adapter trait: a resource's bytes in, rows and diagnostics out.
 
-use super::limits::{LimitExceeded, LimitKind, Limits};
+use super::limits::{LimitExceeded, LimitKind, Limits, RunBudget};
 use super::resource::Resource;
 use super::row::Row;
 use crate::extract::NonStringValueKind;
@@ -82,6 +82,40 @@ pub trait Adapter: Send + Sync + std::fmt::Debug {
         bytes: &[u8],
         limits: &Limits,
     ) -> Result<AdapterOutput, AdapterError>;
+
+    /// [`extract`](Self::extract), the bytes of the key paths it builds
+    /// taken from `budget`, the run's [`LimitKind::BytesPerRun`], rather than
+    /// from a budget of the decode's own. The run's
+    /// [`DecodeCache`](super::DecodeCache) decodes through this, so the key
+    /// paths of every decode it holds count against one budget. The default
+    /// leaves `budget` alone: an adapter that builds no key path from a
+    /// document's structure charges none.
+    fn extract_within(
+        &self,
+        resource: &Resource,
+        bytes: &[u8],
+        limits: &Limits,
+        budget: &RunBudget,
+    ) -> Result<AdapterOutput, AdapterError> {
+        let _ = budget;
+        self.extract(resource, bytes, limits)
+    }
+
+    /// [`extract_within`](Self::extract_within) with an optional run [`crate::Context`]
+    /// so built-in structured adapters can reuse the run's structured-tree
+    /// cache (#548).
+    #[doc(hidden)]
+    fn extract_in_context(
+        &self,
+        ctx: Option<&crate::Context<'_>>,
+        resource: &Resource,
+        bytes: &[u8],
+        limits: &Limits,
+        budget: &RunBudget,
+    ) -> Result<AdapterOutput, AdapterError> {
+        let _ = ctx;
+        self.extract_within(resource, bytes, limits, budget)
+    }
 }
 
 /// The per-extractor row limit, for adapters to call as they grow their output.
@@ -149,7 +183,8 @@ mod tests {
             Err(AdapterError::Limit(LimitExceeded {
                 kind: LimitKind::RowsPerExtractor,
                 limit: 2,
-                reached: 3
+                reached: 3,
+                redacted: false,
             }))
         );
     }

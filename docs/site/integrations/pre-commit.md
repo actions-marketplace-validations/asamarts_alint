@@ -5,12 +5,12 @@ sidebar:
   order: 2
 ---
 
-alint ships a [pre-commit](https://pre-commit.com/) hook. The recommended path is the [`alint-pre-commit`](https://github.com/asamarts/alint-pre-commit) mirror, which installs the prebuilt `alint` wheel from PyPI, so the hook is fast and needs no toolchain. Add it to your `.pre-commit-config.yaml`:
+alint ships a [pre-commit](https://pre-commit.com/) hook. The recommended path is the [`alint-pre-commit`](https://github.com/zeropier/alint-pre-commit) mirror, which installs the prebuilt `alint` wheel from PyPI, so the hook is fast and needs no toolchain. Add it to your `.pre-commit-config.yaml`:
 
 ```yaml
 repos:
-  - repo: https://github.com/asamarts/alint-pre-commit
-    rev: v0.20.1
+  - repo: https://github.com/zeropier/alint-pre-commit
+    rev: v0.24.0
     hooks:
       - id: alint
 ```
@@ -35,8 +35,8 @@ Pin to a tagged release. Updating the `rev:` is how you upgrade alint:
 
 ```yaml
 repos:
-  - repo: https://github.com/asamarts/alint-pre-commit
-    rev: v0.20.1
+  - repo: https://github.com/zeropier/alint-pre-commit
+    rev: v0.24.0
     hooks:
       - id: alint
         # Pass extra args here if you need to:
@@ -47,12 +47,12 @@ The mirror's `language: python` hook installs the prebuilt wheel (the same nativ
 
 ## Without a PyPI dependency
 
-If you would rather not pull from PyPI, point `repo:` at the alint repository itself. Its `language: rust` hook compiles alint from source on each machine (slower, and it needs a Rust toolchain), but adds no package-registry dependency:
+If you would rather not pull from PyPI, install `alint` via `install.sh`, Homebrew, or `cargo install alint` and point `repo:` at the alint repository itself. Its `language: system` hook runs your installed `alint` binary directly with no package-registry dependency:
 
 ```yaml
 repos:
-  - repo: https://github.com/asamarts/alint
-    rev: v0.20.1
+  - repo: https://github.com/zeropier/alint
+    rev: v0.24.0
     hooks:
       - id: alint
 ```

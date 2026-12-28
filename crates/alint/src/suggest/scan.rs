@@ -46,25 +46,26 @@ impl Scan {
     /// Build the cached scan. Walks the repo (per a basic
     /// `WalkOptions`), detects ecosystem, parses the user's
     /// existing config (best-effort), and probes git.
-    pub fn collect(root: &Path, progress: &Progress) -> Result<Self> {
+    pub fn collect(
+        root: &Path,
+        no_gitignore: bool,
+        config_path: Option<&Path>,
+        progress: &Progress,
+    ) -> Result<Self> {
         let phase = progress.phase("Walking repository", None);
-        let index = walk(
-            root,
-            &WalkOptions {
-                respect_gitignore: true,
-                extra_ignores: Vec::new(),
-            },
-        )
-        .with_context(|| format!("walking {}", root.display()))?;
+        let walk_opts = WalkOptions::default().with_respect_gitignore(!no_gitignore);
+        let index =
+            walk(root, &walk_opts).with_context(|| format!("walking {}", root.display()))?;
         let n = index.entries.len();
         phase.finish(&format!("Walked {n} entries"));
+        crate::config_cmd::report_walk_warnings(&index);
 
         // Workspace detection is on by default — we want to
         // surface monorepo overlays when applicable, and the
         // detector is cheap.
         let detection = crate::init::detect(root, true);
 
-        let extends_uris = read_existing_extends(root);
+        let extends_uris = read_existing_extends(root, config_path);
         let has_git = alint_core::git::collect_tracked_paths(root).is_some();
 
         Ok(Self {
@@ -122,14 +123,26 @@ impl Scan {
 /// recognises). Returns an empty vec when no config exists or
 /// the file isn't parseable — degraded gracefully so `suggest`
 /// always has something to say.
-fn read_existing_extends(root: &Path) -> Vec<String> {
-    for name in [".alint.yml", ".alint.yaml", "alint.yml", "alint.yaml"] {
-        let path = root.join(name);
-        let Ok(body) = std::fs::read_to_string(&path) else {
+fn read_existing_extends(root: &Path, explicit_config: Option<&Path>) -> Vec<String> {
+    let candidates: Vec<PathBuf> = match explicit_config {
+        Some(path) => vec![path.to_path_buf()],
+        None => [".alint.yml", ".alint.yaml", "alint.yml", "alint.yaml"]
+            .into_iter()
+            .map(|name| root.join(name))
+            .collect(),
+    };
+    for path in candidates {
+        // The loader's reader: a FIFO or a device (`/dev/zero`) planted under
+        // the config's name is refused, not read forever, and so is a file
+        // past the size a config may have.
+        let Ok(body) = alint_dsl::ConfigSourceProvider::read_to_string(
+            &alint_dsl::FilesystemConfigSource,
+            &path,
+        ) else {
             continue;
         };
-        // Guard a deep-flow YAML bomb before yaml_serde/libyaml-rs processes it
-        // super-linearly -- the same guard the config loader applies. `suggest`
+        // Guard a deep-flow YAML bomb before the parser sees it -- the same
+        // guard the config loader applies. `suggest`
         // reads the repo's `.alint.yml` directly, so an untrusted checkout could
         // otherwise hang it. Degrade gracefully to "no existing extends", as this
         // function already does for an unparseable config.
@@ -137,7 +150,7 @@ fn read_existing_extends(root: &Path) -> Vec<String> {
         if !yaml_guards.flow_within_limit() || !yaml_guards.expansion_within_limit(&body) {
             return Vec::new();
         }
-        let Ok(doc) = yaml_serde::from_str::<yaml_serde::Value>(&body) else {
+        let Ok(doc) = alint_core::yaml::from_str::<ayaml::Value>(&body) else {
             return Vec::new();
         };
         return collect_extends(&doc);
@@ -151,11 +164,11 @@ fn read_existing_extends(root: &Path) -> Vec<String> {
 /// silently — the loader will surface its own error if the
 /// user's config is malformed; we just need our best-effort
 /// already-covered set.
-fn collect_extends(doc: &yaml_serde::Value) -> Vec<String> {
+fn collect_extends(doc: &ayaml::Value) -> Vec<String> {
     let Some(map) = doc.as_mapping() else {
         return Vec::new();
     };
-    let Some(extends) = map.get(yaml_serde::Value::String("extends".into())) else {
+    let Some(extends) = map.get(ayaml::Value::String("extends".into())) else {
         return Vec::new();
     };
     let Some(seq) = extends.as_sequence() else {
@@ -163,9 +176,9 @@ fn collect_extends(doc: &yaml_serde::Value) -> Vec<String> {
     };
     seq.iter()
         .filter_map(|entry| match entry {
-            yaml_serde::Value::String(s) => Some(s.clone()),
-            yaml_serde::Value::Mapping(m) => m
-                .get(yaml_serde::Value::String("url".into()))
+            ayaml::Value::String(s) => Some(s.clone()),
+            ayaml::Value::Mapping(m) => m
+                .get(ayaml::Value::String("url".into()))
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
             _ => None,
@@ -239,7 +252,7 @@ mod tests {
     #[test]
     fn empty_repo_scan_walks_zero_entries() {
         let tmp = td();
-        let scan = Scan::collect(tmp.path(), &Progress::null()).unwrap();
+        let scan = Scan::collect(tmp.path(), false, None, &Progress::null()).unwrap();
         assert_eq!(scan.index.entries.len(), 0);
         assert!(!scan.has_git);
         assert_eq!(scan.detection.languages, [] as [crate::init::Language; 0]);
@@ -253,7 +266,7 @@ mod tests {
             ".alint.yml",
             "version: 1\nextends:\n  - alint://bundled/oss-baseline@v1\n  - alint://bundled/rust@v1\nrules: []\n",
         );
-        let scan = Scan::collect(tmp.path(), &Progress::null()).unwrap();
+        let scan = Scan::collect(tmp.path(), false, None, &Progress::null()).unwrap();
         assert!(scan.has_extends("alint://bundled/oss-baseline@v1"));
         assert!(scan.has_extends("alint://bundled/rust@v1"));
         assert!(!scan.has_extends("alint://bundled/node@v1"));
@@ -268,7 +281,41 @@ mod tests {
         let tmp = td();
         let bomb = format!("extends: {}1{}", "[".repeat(200_000), "]".repeat(200_000));
         touch(tmp.path(), ".alint.yml", &bomb);
-        assert_eq!(read_existing_extends(tmp.path()), Vec::<String>::new());
+        assert_eq!(
+            read_existing_extends(tmp.path(), None),
+            Vec::<String>::new()
+        );
+    }
+
+    /// ROB-11: the reader read `.alint.yml` with `read_to_string`, so a FIFO
+    /// under a config's name blocked it forever, and a symlink to `/dev/zero`
+    /// grew without bound. Both are refused unread now, and the next candidate
+    /// name is read.
+    #[cfg(unix)]
+    #[test]
+    fn extends_reader_refuses_a_fifo_or_a_device_under_a_config_name() {
+        let tmp = td();
+        let fifo = tmp.path().join(".alint.yml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            eprintln!("mkfifo unavailable; reading the device only");
+        }
+        std::os::unix::fs::symlink("/dev/zero", tmp.path().join(".alint.yaml")).unwrap();
+        touch(
+            tmp.path(),
+            "alint.yml",
+            "version: 1\nextends: [alint://bundled/rust@v1]\n",
+        );
+        let root = tmp.path().to_path_buf();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(sender.send(read_existing_extends(&root, None))));
+        let extends = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reading a FIFO or /dev/zero must not run on");
+        assert_eq!(extends, ["alint://bundled/rust@v1"]);
     }
 
     #[test]
@@ -279,7 +326,7 @@ mod tests {
             ".alint.yml",
             "version: 1\nextends:\n  - url: alint://bundled/python@v1\n    only: [python-pyproject-toml]\nrules: []\n",
         );
-        let scan = Scan::collect(tmp.path(), &Progress::null()).unwrap();
+        let scan = Scan::collect(tmp.path(), false, None, &Progress::null()).unwrap();
         assert!(scan.has_extends("alint://bundled/python@v1"));
     }
 
@@ -289,7 +336,7 @@ mod tests {
         touch(tmp.path(), ".alint.yml", "{this is not: valid: yaml::");
         // Scan must still build — we silently degrade to an
         // empty extends list rather than fail the command.
-        let scan = Scan::collect(tmp.path(), &Progress::null()).unwrap();
+        let scan = Scan::collect(tmp.path(), false, None, &Progress::null()).unwrap();
         assert_eq!(scan.extends_uris, [] as [String; 0]);
     }
 

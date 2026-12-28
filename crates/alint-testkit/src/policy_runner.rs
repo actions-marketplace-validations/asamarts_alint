@@ -17,7 +17,9 @@ use tempfile::TempDir;
 
 use matching::match_step;
 
-use crate::confinement::{ConfinementError, PackageEntryKind, PackageRoot};
+use crate::confinement::{
+    ConfinementError, PackageEntryKind, PackageRoot, validate_repository_symlinks,
+};
 use crate::error::{Error, Result};
 use crate::policy_test::{
     ExpectedExit, PolicyCommit, PolicyGit, PolicyTest, StepExpectation, TestStep,
@@ -41,6 +43,10 @@ pub struct RunnerOptions {
 pub struct Runner {
     options: RunnerOptions,
     registry: alint_core::RuleRegistry,
+    /// The first experimental config version a test's config loaded as, for
+    /// the host to warn about once ([`Runner::experimental_config_version`]);
+    /// shared with the runner's clones.
+    experimental: Arc<std::sync::OnceLock<u32>>,
 }
 
 struct ExecutionContext<'a> {
@@ -50,6 +56,7 @@ struct ExecutionContext<'a> {
     source_provider: Arc<dyn alint_dsl::ConfigSourceProvider>,
     environment: Arc<dyn alint_dsl::EnvironmentProvider>,
     process_environment: &'a BTreeMap<String, String>,
+    condition_environment: &'a BTreeMap<String, String>,
     test: &'a PolicyTest,
     package: &'a PackageRoot,
 }
@@ -62,6 +69,7 @@ struct PreparedPolicyTest {
     source_provider: Arc<dyn alint_dsl::ConfigSourceProvider>,
     environment: Arc<dyn alint_dsl::EnvironmentProvider>,
     process_environment: BTreeMap<String, String>,
+    condition_environment: BTreeMap<String, String>,
     _git_environment: alint_core::git::ScopedProcessEnvironment,
 }
 
@@ -88,7 +96,16 @@ impl Runner {
         Self {
             options,
             registry: alint_rules::builtin_registry(),
+            experimental: Arc::default(),
         }
+    }
+
+    /// The first experimental config version (`version: 2` in v0.23) any
+    /// test's config loaded as on this runner or its clones, so far: a host
+    /// warns that its syntax may change, as `alint check` does.
+    #[must_use]
+    pub fn experimental_config_version(&self) -> Option<u32> {
+        self.experimental.get().copied()
     }
 
     /// Replace the built-in rule registry, e.g. for a host that adds plugin
@@ -146,6 +163,7 @@ impl Runner {
             source_provider: prepared.source_provider.clone(),
             environment: prepared.environment.clone(),
             process_environment: &prepared.process_environment,
+            condition_environment: &prepared.condition_environment,
             test,
             package: &prepared.package,
         };
@@ -174,16 +192,15 @@ impl Runner {
             source: source_error,
         })?;
         materialize_repository(test, &package, &repository)?;
-        let process_environment = deterministic_process_environment(
-            test,
-            sandbox.path(),
-            self.options.allow_host_keyring && test.capabilities.host_keyring,
-        )?;
-        let git_environment =
-            alint_core::git::scoped_process_environment(&repository, process_environment.clone());
+        let host_keyring = self.options.allow_host_keyring && test.capabilities.host_keyring;
+        let runner_environment = runner_git_environment(sandbox.path(), host_keyring)?;
+        let process_environment = granted_process_environment(test, &runner_environment);
+        let condition_environment = condition_environment(test);
         if let Some(git_spec) = &test.given.git {
-            setup_git(&repository, git_spec, &process_environment)?;
+            setup_git(&repository, git_spec, &runner_environment)?;
         }
+        let git_environment =
+            alint_core::git::scoped_process_environment(&repository, runner_environment);
         let (config_path, source_provider) = config_source(test, &package, source)?;
         let environment: Arc<dyn alint_dsl::EnvironmentProvider> =
             Arc::new(FixedEnvironment(test.given.env.clone()));
@@ -195,6 +212,7 @@ impl Runner {
             source_provider,
             environment,
             process_environment,
+            condition_environment,
             _git_environment: git_environment,
         })
     }
@@ -223,6 +241,7 @@ impl Runner {
                 source_provider: prepared.source_provider.clone(),
                 environment: prepared.environment.clone(),
                 process_environment: &prepared.process_environment,
+                condition_environment: &prepared.condition_environment,
                 test,
                 package,
             };
@@ -230,6 +249,9 @@ impl Runner {
             let mut mismatches = Vec::new();
             for (index, (step, expectation)) in test.when.iter().zip(&test.expect).enumerate() {
                 let mut observation = self.execute_step(*step, expectation, &context)?;
+                if matches!(step, TestStep::Fix | TestStep::FixUnsafe) {
+                    validate_repository_symlinks(repository).map_err(Error::from)?;
+                }
                 sanitize_observation(&mut observation, &context);
                 mismatches.extend(match_step(index, expectation, &observation));
                 observations.push(observation);
@@ -341,29 +363,37 @@ impl Runner {
         }
     }
 
+    /// Load the config under test, noting an experimental version
+    /// ([`Runner::experimental_config_version`]).
+    fn load_config(
+        &self,
+        path: &Path,
+        options: &alint_dsl::LoadOptions<'_>,
+    ) -> alint_core::Result<alint_core::Config> {
+        let config = alint_dsl::load_with(path, options)?;
+        if alint_dsl::EXPERIMENTAL_CONFIG_VERSIONS.contains(&config.version) {
+            let _ = self.experimental.set(config.version);
+        }
+        Ok(config)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn prepare_step(&self, step: TestStep, context: &ExecutionContext<'_>) -> Result<PreparedStep> {
         let registry = self.registry.clone();
-        let options = alint_dsl::LoadOptions {
-            kind_catalog: Some(registry.catalog()),
-            cache: Some(alint_dsl::extends::Cache::at(context.sandbox.join("cache"))),
-            fetcher: None,
-            environment: context.environment.clone(),
-            config_source: context.source_provider.clone(),
-            remote_policy: alint_dsl::RemotePolicy::Deny,
-            repository_root: Some(context.repository.to_path_buf()),
-        };
-        let config = match alint_dsl::load_with(context.config_path, &options) {
+        let options = alint_dsl::LoadOptions::with_catalog(registry.catalog())
+            .cache(alint_dsl::extends::Cache::at(context.sandbox.join("cache")))
+            .with_environment(context.environment.clone())
+            .with_config_source(context.source_provider.clone())
+            .with_remote_policy(alint_dsl::RemotePolicy::Deny)
+            .with_out_of_root_policy(alint_dsl::OutOfRootPolicy::Deny)
+            .with_repository_root(Some(context.repository.to_path_buf()))
+            .with_global_git_excludes(false);
+        let config = match self.load_config(context.config_path, &options) {
             Ok(config) => config,
             Err(error) => {
                 return Ok(prepared_configuration_error(&error.to_string(), context));
             }
         };
-        if !config.allow_out_of_root.is_confined() {
-            return Ok(prepared_configuration_error(
-                "allow_out_of_root is disabled in public policy tests",
-                context,
-            ));
-        }
         if let Err(error) = enforce_capabilities(
             context.test,
             &self.options,
@@ -393,8 +423,7 @@ impl Runner {
                     return Ok(prepared_configuration_error(&error.to_string(), context));
                 }
             };
-            if let Err(error) = rule.validate_nested(&registry) {
-                let error = spec.redact_configuration_error(error);
+            if let Err(error) = registry.validate_nested(spec, rule.as_ref()) {
                 return Ok(prepared_configuration_error(&error.to_string(), context));
             }
             let mut entry = RuleEntry::new(rule).with_spec(Arc::new(spec.clone()));
@@ -402,7 +431,7 @@ impl Runner {
                 let expression = match alint_core::when::parse(source) {
                     Ok(expression) => expression,
                     Err(error) => {
-                        let message = spec.redact_configuration_message(error);
+                        let message = spec.redact_when_error(error);
                         return Ok(prepared_configuration_error(&message, context));
                     }
                 };
@@ -414,7 +443,12 @@ impl Runner {
             .with_facts(config.facts.clone())
             .with_vars(config.vars.clone())
             .with_fix_size_limit(config.fix_size_limit)
-            .with_process_environment(context.process_environment.clone());
+            .with_limits(&config.limits)
+            .map_err(|error| Error::runtime(error.to_string()))?
+            .with_config_files(config.config_files.clone())
+            .with_environment_config_files(config.environment_config_files.clone())
+            .with_process_environment(context.process_environment.clone())
+            .with_condition_environment(context.condition_environment.clone());
         if let Some(as_of) = &context.test.given.as_of {
             let analysis_time = as_of.parse().map_err(|error| {
                 Error::runtime(format!(
@@ -423,10 +457,12 @@ impl Runner {
             })?;
             engine = engine.with_analysis_time(analysis_time);
         }
-        let walk_options = WalkOptions {
-            respect_gitignore: config.respect_gitignore,
-            extra_ignores: config.ignore.clone(),
-        };
+        // The host's global excludes file must not decide what a test sees,
+        // here or in nested-config discovery (`global_git_excludes` above).
+        let walk_options = WalkOptions::default()
+            .with_respect_gitignore(config.respect_gitignore)
+            .with_extra_ignores(config.ignore.clone())
+            .with_global_git_excludes(false);
         let index = walk(context.repository, &walk_options)?;
         if step == TestStep::CheckChanged {
             let changed = alint_core::git::collect_changed_paths(context.repository, None)
@@ -516,6 +552,7 @@ pub enum TestStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StepObservation {
     pub exit: ExpectedExit,
     pub violations: Vec<ObservedViolation>,
@@ -551,13 +588,18 @@ impl StepObservation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedViolation {
     pub rule: String,
     pub level: String,
     pub path: Option<String>,
+    #[schemars(range(min = 1))]
     pub line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub column: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_column: Option<usize>,
     pub message: String,
     pub is_fixable: bool,
@@ -567,39 +609,55 @@ pub struct ObservedViolation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedAnalysisFailure {
     pub rule: String,
     pub kind: String,
     pub path: Option<String>,
+    #[schemars(range(min = 1))]
     pub line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub column: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_column: Option<usize>,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedNote {
     pub kind: String,
     pub path: Option<String>,
+    #[schemars(range(min = 1))]
     pub line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub column: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_column: Option<usize>,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedRelatedLocation {
     pub label: String,
     pub path: String,
+    #[schemars(range(min = 1))]
     pub line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub column: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_line: Option<usize>,
+    #[schemars(range(min = 1))]
     pub end_column: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Mismatch {
     pub step: Option<usize>,
     pub channel: MismatchChannel,
@@ -940,66 +998,85 @@ fn inspect_rule_capabilities(
     spawn_use: &mut Option<String>,
     keyring_use: &mut Option<String>,
 ) {
-    if let Some(meta) = catalog.meta(&rule.kind) {
-        for capability in meta.effective_capabilities() {
-            match capability.capability {
-                Capability::SpawnUserCommand if spawn_use.is_none() => {
-                    *spawn_use = Some(format!("rule {:?} ({})", rule.id, rule.kind));
-                }
-                Capability::HostKeyring if keyring_use.is_none() => {
-                    *keyring_use = Some(format!("rule {:?} ({})", rule.id, rule.kind));
-                }
-                _ => {}
-            }
-        }
+    let usage = format!("rule {:?}", rule.id);
+    inspect_kind_capabilities(&usage, &rule.kind, catalog, spawn_use, keyring_use);
+    if let Some(fix) = &rule.fix {
+        inspect_fix_op(&usage, fix.op_name(), catalog, spawn_use);
     }
-    if let Some(fix) = &rule.fix
-        && catalog
-            .fix_op(fix.op_name())
-            .is_some_and(|meta| meta.trust == alint_core::FixTrustClass::Spawning)
-        && spawn_use.is_none()
-    {
-        *spawn_use = Some(format!("rule {:?} fix.{}", rule.id, fix.op_name()));
-    }
-    inspect_nested_values(&rule.extra, catalog, spawn_use, keyring_use);
+    inspect_nested_rules(&usage, &rule.extra, catalog, spawn_use, keyring_use);
 }
 
-fn inspect_nested_values(
-    mapping: &yaml_serde::Mapping,
+fn inspect_kind_capabilities(
+    usage: &str,
+    kind: &str,
     catalog: alint_core::KindCatalog<'_>,
     spawn_use: &mut Option<String>,
     keyring_use: &mut Option<String>,
 ) {
-    for value in mapping.values() {
-        match value {
-            yaml_serde::Value::Mapping(nested) => {
-                if nested.contains_key("kind")
-                    && let Ok(rule) = yaml_serde::from_value::<RuleSpec>(
-                        yaml_serde::Value::Mapping(nested.clone()),
-                    )
-                {
-                    inspect_rule_capabilities(&rule, catalog, spawn_use, keyring_use);
-                } else {
-                    inspect_nested_values(nested, catalog, spawn_use, keyring_use);
-                }
+    let Some(meta) = catalog.meta(kind) else {
+        return;
+    };
+    for capability in meta.effective_capabilities() {
+        match capability.capability {
+            Capability::SpawnUserCommand if spawn_use.is_none() => {
+                *spawn_use = Some(format!("{usage} ({kind})"));
             }
-            yaml_serde::Value::Sequence(values) => {
-                for value in values {
-                    if let yaml_serde::Value::Mapping(nested) = value {
-                        if nested.contains_key("kind")
-                            && let Ok(rule) = yaml_serde::from_value::<RuleSpec>(
-                                yaml_serde::Value::Mapping(nested.clone()),
-                            )
-                        {
-                            inspect_rule_capabilities(&rule, catalog, spawn_use, keyring_use);
-                        } else {
-                            inspect_nested_values(nested, catalog, spawn_use, keyring_use);
-                        }
-                    }
-                }
+            Capability::HostKeyring if keyring_use.is_none() => {
+                *keyring_use = Some(format!("{usage} ({kind})"));
             }
             _ => {}
         }
+    }
+}
+
+fn inspect_fix_op(
+    usage: &str,
+    op: &str,
+    catalog: alint_core::KindCatalog<'_>,
+    spawn_use: &mut Option<String>,
+) {
+    if spawn_use.is_none()
+        && catalog
+            .fix_op(op)
+            .is_some_and(|meta| meta.trust == alint_core::FixTrustClass::Spawning)
+    {
+        *spawn_use = Some(format!("{usage} fix.{op}"));
+    }
+}
+
+/// Nested rules (a `require:` entry, at any depth) are raw mappings in the
+/// parent's options: they have no `id` or `level` of their own, so each one is
+/// read by its `kind` and its `fix:` operations, following `require:` only, as
+/// the configuration trust gate reads them. Loading refuses a nested `fix:`
+/// today, so it never reaches this check; it counts anyway, so a change that
+/// runs nested fixes cannot skip it.
+fn inspect_nested_rules(
+    usage: &str,
+    rule: &alint_core::yaml::Mapping,
+    catalog: alint_core::KindCatalog<'_>,
+    spawn_use: &mut Option<String>,
+    keyring_use: &mut Option<String>,
+) {
+    let nested = rule
+        .get("require")
+        .and_then(alint_core::yaml::Value::as_sequence);
+    for (index, nested) in nested.into_iter().flatten().enumerate() {
+        let Some(nested) = nested.as_mapping() else {
+            continue;
+        };
+        let usage = format!("{usage} require[{index}]");
+        if let Some(kind) = nested.get("kind").and_then(alint_core::yaml::Value::as_str) {
+            inspect_kind_capabilities(&usage, kind, catalog, spawn_use, keyring_use);
+        }
+        let fix = nested
+            .get("fix")
+            .and_then(alint_core::yaml::Value::as_mapping);
+        for op in fix.into_iter().flat_map(alint_core::yaml::Mapping::keys) {
+            if let Some(op) = op.as_str() {
+                inspect_fix_op(&usage, op, catalog, spawn_use);
+            }
+        }
+        inspect_nested_rules(&usage, nested, catalog, spawn_use, keyring_use);
     }
 }
 
@@ -1079,14 +1156,22 @@ impl alint_dsl::ConfigSourceProvider for PackageConfigSource {
         {
             return Ok(cached);
         }
+        let read_capped = |p: &Path| -> std::io::Result<String> {
+            let bytes = alint_core::bounded_file::read_regular_capped(
+                p,
+                alint_core::MAX_STRUCTURED_BYTES as u64,
+            )?;
+            String::from_utf8(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        };
         let contents = if let Some((inline, contents)) = &self.inline {
             if &canonical == inline {
                 contents.clone()
             } else {
-                std::fs::read_to_string(&canonical)?
+                read_capped(&canonical)?
             }
         } else {
-            std::fs::read_to_string(&canonical)?
+            read_capped(&canonical)?
         };
         self.memo
             .lock()
@@ -1165,19 +1250,83 @@ fn materialize_repository(
     package: &PackageRoot,
     repository: &Path,
 ) -> Result<()> {
-    if let Some(tree) = &test.given.tree {
-        return materialize(tree, repository);
-    }
-    let relative = test
-        .given
-        .fixture
-        .as_deref()
-        .ok_or_else(|| Error::runtime("validated test has no repository source"))?;
-    let fixture = package.validate_fixture(relative).map_err(Error::from)?;
-    copy_fixture_dir(&fixture, &fixture, repository)
+    materialize_repository_within(test, package, repository, MAX_FIXTURE_COPY_BYTES)
 }
 
-fn copy_fixture_dir(fixture_root: &Path, source: &Path, destination: &Path) -> Result<()> {
+/// [`materialize_repository`] with `fixture_limit` in place of
+/// [`MAX_FIXTURE_COPY_BYTES`].
+fn materialize_repository_within(
+    test: &PolicyTest,
+    package: &PackageRoot,
+    repository: &Path,
+    fixture_limit: u64,
+) -> Result<()> {
+    if let Some(tree) = &test.given.tree {
+        materialize(tree, repository)?;
+    } else {
+        let relative = test
+            .given
+            .fixture
+            .as_deref()
+            .ok_or_else(|| Error::runtime("validated test has no repository source"))?;
+        let fixture = package.validate_fixture(relative).map_err(Error::from)?;
+        let mut budget = FixtureCopyBudget::new(&test.name, fixture_limit);
+        copy_fixture_dir(&fixture, &fixture, repository, &mut budget)?;
+    }
+    validate_repository_symlinks(repository).map_err(Error::from)
+}
+
+/// The most bytes one test copies from its fixture into its sandbox. A file
+/// with several hard links is copied once per link (linking the copies would
+/// tie the sandbox to the package), so a small package can name far more
+/// bytes than it holds. The largest policy-test package in this repository
+/// holds about 160 KB.
+const MAX_FIXTURE_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What is left of one test's [`MAX_FIXTURE_COPY_BYTES`].
+struct FixtureCopyBudget<'a> {
+    test: &'a str,
+    limit: u64,
+    copied: u64,
+}
+
+impl<'a> FixtureCopyBudget<'a> {
+    fn new(test: &'a str, limit: u64) -> Self {
+        Self {
+            test,
+            limit,
+            copied: 0,
+        }
+    }
+
+    /// Take `bytes` for the copy of `path`, or refuse once the test's copies
+    /// would pass the limit.
+    fn take(&mut self, bytes: u64, path: &Path) -> Result<()> {
+        self.copied = self.copied.saturating_add(bytes);
+        if self.copied > self.limit {
+            return Err(Error::runtime(format!(
+                "test {:?}: its fixture copies more than {} bytes into the sandbox (at {}); \
+                 a test copies at most {} bytes, each hard link counted as a copy",
+                self.test,
+                self.limit,
+                normalized_path(path),
+                self.limit,
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Copy a validated fixture directory. Its symlinks are made after its other
+/// entries, so no copy follows one. Each file's size is taken from `budget`
+/// before it is copied.
+fn copy_fixture_dir(
+    fixture_root: &Path,
+    source: &Path,
+    destination: &Path,
+    budget: &mut FixtureCopyBudget<'_>,
+) -> Result<()> {
+    let mut links = Vec::new();
     for entry in std::fs::read_dir(source).map_err(|source_error| Error::Io {
         path: source.to_path_buf(),
         source: source_error,
@@ -1197,7 +1346,7 @@ fn copy_fixture_dir(fixture_root: &Path, source: &Path, destination: &Path) -> R
                 path: to.clone(),
                 source: source_error,
             })?;
-            copy_fixture_dir(fixture_root, &from, &to)?;
+            copy_fixture_dir(fixture_root, &from, &to, budget)?;
         } else if metadata.file_type().is_file() {
             let canonical = from.canonicalize().map_err(|source_error| Error::Io {
                 path: from.clone(),
@@ -1208,6 +1357,8 @@ fn copy_fixture_dir(fixture_root: &Path, source: &Path, destination: &Path) -> R
                     path: normalized_path(&from),
                 }));
             }
+            let relative = from.strip_prefix(fixture_root).unwrap_or(&from);
+            budget.take(metadata.len(), relative)?;
             std::fs::copy(&from, &to).map_err(|source_error| Error::Io {
                 path: from.clone(),
                 source: source_error,
@@ -1232,22 +1383,32 @@ fn copy_fixture_dir(fixture_root: &Path, source: &Path, destination: &Path) -> R
                 path: from.clone(),
                 source: source_error,
             })?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &to).map_err(|source_error| Error::Io {
-                path: to.clone(),
-                source: source_error,
-            })?;
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file(&target, &to).map_err(|source_error| Error::Io {
-                path: to.clone(),
-                source: source_error,
-            })?;
+            links.push((target, to));
         }
+    }
+    for (target, to) in links {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &to).map_err(|source_error| Error::Io {
+            path: to.clone(),
+            source: source_error,
+        })?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &to).map_err(|source_error| Error::Io {
+            path: to.clone(),
+            source: source_error,
+        })?;
     }
     Ok(())
 }
 
 /// Deterministic, isolated Git setup used by the public runner and docs exporter.
+///
+/// Git runs with only the variables of `environment` that the runner itself
+/// sets (`PATH`, `HOME`, `GNUPGHOME`, `LC_ALL`, the `GIT_CONFIG_NOSYSTEM`,
+/// `GIT_CONFIG_GLOBAL`, `GIT_TERMINAL_PROMPT` and `GIT_OPTIONAL_LOCKS`
+/// settings, and Windows' system variables); any other variable is dropped. A
+/// policy test's `given.env` must not reach Git: `GIT_CONFIG_*` can name a
+/// command Git runs, and `LD_PRELOAD` a library it loads.
 pub fn setup_git(
     root: &Path,
     spec: &PolicyGit,
@@ -1349,12 +1510,27 @@ fn git(
     extra_environment: &[(&str, &str)],
     environment: &BTreeMap<String, String>,
 ) -> Result<()> {
+    // Every command names the repository (`init` the one it makes), so Git
+    // never discovers one: a fixture shaped like a bare repository stays
+    // content whatever the Git version (see alint-core's `git_command`).
+    let top = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut git_dir = std::ffi::OsString::from("--git-dir=");
+    git_dir.push(top.join(".git"));
+    let mut work_tree = std::ffi::OsString::from("--work-tree=");
+    work_tree.push(&top);
     let mut command = Command::new("git");
     command
         .env_clear()
-        .envs(environment)
+        .envs(
+            environment
+                .iter()
+                .filter(|(name, _)| RUNNER_GIT_VARIABLES.contains(&name.as_str())),
+        )
         .arg("--literal-pathspecs")
         .arg("--no-replace-objects")
+        .args(["-c", "safe.bareRepository=explicit"])
+        .arg(git_dir)
+        .arg(work_tree)
         .arg("-C")
         .arg(root)
         .args(args);
@@ -1374,17 +1550,50 @@ fn git(
     Ok(())
 }
 
-fn deterministic_process_environment(
-    test: &PolicyTest,
-    sandbox: &Path,
-    host_keyring: bool,
-) -> Result<BTreeMap<String, String>> {
+/// The variables of the runner's own Git commands: the fixture setup and
+/// alint-core's Git reads. Nothing else reaches them (see [`setup_git`]).
+const RUNNER_GIT_VARIABLES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "GNUPGHOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_OPTIONAL_LOCKS",
+    "LC_ALL",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+];
+
+/// The fixed environment of the runner's own Git commands, without
+/// `given.env`: a sandboxed home (or the host's, when the host keyring is
+/// granted), no system or global Git configuration (so no global excludes or
+/// attributes file, even from the host's home), a discovery that stops at the
+/// sandbox, no prompts and the C locale.
+fn runner_git_environment(sandbox: &Path, host_keyring: bool) -> Result<BTreeMap<String, String>> {
     let home = sandbox.join("home");
     std::fs::create_dir(&home).map_err(|source_error| Error::Io {
         path: home.clone(),
         source: source_error,
     })?;
-    let mut environment = test.given.env.clone();
+    let mut environment = BTreeMap::new();
+    // Without `given.git` the repository has no `.git`, and Git would look
+    // for one in every directory above it, up to a repository the host's
+    // temporary directory is in. The sandbox is the last it reads. (Git
+    // resolves the symlinks in a ceiling itself, and drops a relative one.)
+    let sandbox = std::path::absolute(sandbox).unwrap_or_else(|_| sandbox.to_path_buf());
+    if let Some(parent) = sandbox.parent() {
+        environment.insert(
+            "GIT_CEILING_DIRECTORIES".to_string(),
+            parent.to_string_lossy().into_owned(),
+        );
+    }
     if let Some(path) = std::env::var_os("PATH") {
         environment.insert("PATH".to_string(), path.to_string_lossy().into_owned());
     }
@@ -1401,6 +1610,13 @@ fn deterministic_process_environment(
             home.join("gnupg").to_string_lossy().into_owned(),
         );
     }
+    // Git's default global excludes and attributes files are under
+    // `$XDG_CONFIG_HOME/git`, or `$HOME/.config/git` (the host's, when the
+    // host keyring is granted); `GIT_CONFIG_GLOBAL` does not cover them.
+    environment.insert(
+        "XDG_CONFIG_HOME".to_string(),
+        home.join(".config").to_string_lossy().into_owned(),
+    );
     environment.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     environment.insert(
         "GIT_CONFIG_GLOBAL".to_string(),
@@ -1410,12 +1626,48 @@ fn deterministic_process_environment(
     environment.insert("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
     environment.insert("LC_ALL".to_string(), "C".to_string());
     #[cfg(windows)]
-    for name in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+    for name in WINDOWS_SYSTEM_VARIABLES {
         if let Ok(value) = std::env::var(name) {
-            environment.entry(name.to_string()).or_insert(value);
+            environment.insert(name.to_string(), value);
         }
     }
     Ok(environment)
+}
+
+/// Windows' system variables, which the runner takes from the host for its
+/// granted commands (read on Windows targets only).
+#[allow(dead_code)]
+const WINDOWS_SYSTEM_VARIABLES: [&str; 6] =
+    ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"];
+
+/// The environment of the commands a test was granted (`spawn`): `given.env`,
+/// overridden by the runner's variables, except that `given.env` may set
+/// Windows' system variables.
+fn granted_process_environment(
+    test: &PolicyTest,
+    runner_environment: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut environment = test.given.env.clone();
+    for (name, value) in runner_environment {
+        #[cfg(windows)]
+        if WINDOWS_SYSTEM_VARIABLES.contains(&name.as_str()) {
+            environment
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+            continue;
+        }
+        environment.insert(name.clone(), value.clone());
+    }
+    environment
+}
+
+/// The environment a test's `when:` conditions (`env.X`) and legacy `${VAR}`
+/// expansions read: solely `given.env`, matching `FixedEnvironment` for
+/// `{{env.*}}`. Runner-injected host/sandbox paths (`PATH`, `HOME`, `GNUPGHOME`,
+/// `XDG_CONFIG_HOME`, `GIT_CEILING_DIRECTORIES`, Windows system variables)
+/// never reach rule evaluation.
+fn condition_environment(test: &PolicyTest) -> BTreeMap<String, String> {
+    test.given.env.clone()
 }
 
 fn sanitize_observation(observation: &mut StepObservation, context: &ExecutionContext<'_>) {

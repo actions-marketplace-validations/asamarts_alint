@@ -8,7 +8,7 @@ will too.
 
 - **Version:** pre-1.0. The current version is `[workspace.package].version`
   in [`Cargo.toml`](Cargo.toml) and the latest tag on
-  [GitHub Releases](https://github.com/asamarts/alint/releases) (not
+  [GitHub Releases](https://github.com/zeropier/alint/releases) (not
   repeated here, so this page cannot go stale). The DSL, plugin ABI, and
   `alint-core` public API are not yet committed to semver-major stability. Versioning
   is plain semver `x.y.z`: pre-1.0, a minor bump (`0.y` → `0.(y+1)`) may
@@ -30,12 +30,12 @@ will too.
   any change at any time. Reasons will be stated in the PR or issue
   thread. Common ones: scope creep beyond the project's deliberate
   non-goals (AST-aware linting, IaC scanning, secret scanning; see
-  [`README.md`](README.md) "When alint is NOT the right tool"); a
+  [`README.md`](README.md) "What alint is not"); a
   rule kind without 3 demand sources from the case-study corpus
   (the saturation bar is documented in
   [`docs/development/launch-evidence.md`](docs/development/launch-evidence.md));
   performance regressions outside the published bench tolerances.
-- **Roadmap changes:** discussed in [Discussions](https://github.com/asamarts/alint/discussions)
+- **Roadmap changes:** discussed in [Discussions](https://github.com/zeropier/alint/discussions)
   under "Ideas." Roadmap edits land via PR against
   `docs/design/ROADMAP.md` once the discussion has converged.
 
@@ -47,8 +47,8 @@ will too.
   runs automatically). See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 - **New rule kinds:** open an issue first using the feature-request
   template. The bar is documented at
-  [`CONTRIBUTING.md` § Proposing a new rule kind](CONTRIBUTING.md).
-  Two real-repo demand sources is the floor; three is preferred.
+  [`CONTRIBUTING.md` § Proposing a new rule kind](CONTRIBUTING.md):
+  at least three real production repositories converging on the same convention.
 - **New bundled rulesets:** same bar of three or more real repos
   converging on the same set of conventions.
 - **DSL or schema changes:** issue first; these affect every

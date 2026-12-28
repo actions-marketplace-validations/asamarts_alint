@@ -1,45 +1,68 @@
 //! Pre-parse bounds on YAML flow-collection nesting depth and alias use.
 //!
-//! `yaml_serde`/libyaml-rs is super-linear on deeply-nested FLOW collections
-//! (`[[[…]]]` / `{{{…}}}`): a ~40 KB `[`×20000 document already takes seconds,
-//! and a slightly deeper one hangs the whole run — an algorithmic-complexity `DoS`
-//! reachable both from a `yaml_path_*` rule over crafted repo content and from a
-//! deeply-nested config / `extends:`'d ruleset (which the config loader parses
-//! with the same library). libyaml has no nesting limit and the slowness is in
-//! its tokenizer, so only a cheap pre-parse scan of the raw text can bound it.
+//! The parser bounds both itself: ayaml stops at 128 levels of nesting, block
+//! and flow, and at an alias-expansion budget, in time linear in the input,
+//! under the limits [`crate::yaml`] sets from this module's constants. These
+//! guards scan the raw text before any parse and refuse a document past bounds
+//! of their own with alint's own error: flow nesting past the same 128 levels,
+//! and an alias expansion the guard charges more strictly than ayaml (see
+//! [`MAX_YAML_FLOW_DEPTH`] and [`MAX_YAML_EXPANSION_BYTES`]). They were written
+//! for the parser v0.22 used (libyaml-rs through `yaml_serde`), whose tokenizer
+//! was super-linear on deep flow nesting (a 40 KB `[`x20000 document took
+//! seconds) and which did not bound one anchor replayed many times. They stay
+//! as defense in depth (`docs/design/yaml-parser.md`,
+//! "Security and resource invariants"). The flow guard reads the raw text
+//! itself, so it refuses a flow bomb before any parser reads it. The alias
+//! guard measures with ayaml, so it vouches only for a text ayaml reads: when
+//! ayaml refuses the text first, the guard says so ([`Expansion::Unparsed`]),
+//! and a caller that reads the text with another parser (such as the test-only
+//! reference parsers behind `yaml-reference`) must refuse it too.
 //!
-//! **The scan is a port of libyaml's own token-boundary logic** (`Lexer`), not a
-//! heuristic. Both guards are only as sound as the scanner's agreement with
-//! libyaml on where a scalar or comment ENDS: any region the scanner wrongly
+//! **The scan follows the parser's token boundaries** (`Lexer`), not a
+//! heuristic. Both guards are only as sound as the scanner's agreement with the
+//! parser on where a scalar or comment ENDS: any region the scanner wrongly
 //! treats as opaque hides the structure inside it (a `#` comment in a flow
 //! collection whose `"` a heuristic read as a string to EOF; a block-scalar line
-//! starting with `"`; a plain-scalar continuation line) -- and a hidden `[[[…` or
-//! `*alias` run is exactly the `DoS` the guard exists to stop. So the lexer mirrors
-//! libyaml's scanner (libyaml-rs 0.3.0, `scanner.rs`): token dispatch,
+//! starting with `"`; a plain-scalar continuation line) -- and a hidden `[[[…`
+//! or `*alias` run is exactly what the guards exist to stop. The lexer began as
+//! a port of libyaml-rs 0.3.0's scanner and keeps its structure: token dispatch,
 //! comments at any token start, plain-scalar end rules (incl. multi-line
 //! continuation bounded by the block indent), quoted-scalar escapes,
-//! indentation-delimited block scalars (auto-detected or explicit indent), the
-//! indent stack it rolls on `-` / `?` / simple keys, and NEL / LS / PS as line
-//! breaks. Where libyaml would raise a scanner error the lexer simply keeps
-//! going: libyaml stops there, so nothing after the error point can reach the
-//! super-linear parse, and continuing (rather than stopping) never hides input.
-//! A differential property test pins the parity against the real parser.
+//! indentation-delimited block scalars (auto-detected or explicit indent), and
+//! the indent stack it rolls on `-` / `?` / simple keys. Where ayaml's
+//! compatibility reader, which alint parses with, reads YAML differently from
+//! libyaml, the lexer follows ayaml: NEL, LS and PS are content, not line
+//! breaks; in a flow collection a `:` is the value indicator before a blank,
+//! `,`, `]` or `}`, or right after a quoted scalar or a closed collection, and
+//! a `?` is the key indicator, as in libyaml (ayaml refuses a `:` before `[`
+//! or `{` and a `?` before any flow indicator, and the lexer reads the
+//! indicator there: see `is_key_indicator_at` and `is_value_indicator_at`); an
+//! anchor or alias name runs to a blank or a flow indicator; a tag runs over
+//! ayaml's tag characters, `#` among them; an implicit key's `:` may come up to
+//! 1024 characters after the key, counted in characters, not bytes; and a byte
+//! order mark that starts a line is read in each of three ways (see `lex`). Where
+//! the parser would raise a syntax error the lexer keeps going: the parser
+//! stops there, so nothing after the error point is ever parsed, and continuing
+//! (rather than stopping) never hides input. A differential property test
+//! against ayaml pins the parity.
 
 /// Real config/manifest YAML nests a handful of flow levels; anything past this
-/// is a bomb. Pinned to `yaml_serde`'s own recursion limit: its deserializer
-/// allows 128 nested collections (block or flow) and fails the 129th, so a
-/// document whose flow nesting alone exceeds 128 can never deserialize into a
-/// value anyway -- rejecting it here introduces no new false reject, only skips
-/// the libyaml tokenizing (whose per-token simple-key bookkeeping grows with the
-/// flow depth) that would end in that same error. (The one exception is a
-/// subtree serde IGNORES -- `IgnoredAny` skips events without a depth check --
-/// which no alint path relies on: configs are `deny_unknown_fields`, and every
-/// structured query builds the whole tree.)
+/// is a bomb. It is also the parser's depth limit ([`crate::yaml`] sets it): the
+/// parser allows 128 nested collections (block or flow) and fails the 129th,
+/// whatever the document decodes into, so a document whose flow nesting alone
+/// exceeds 128 never decodes anyway. The guard counts only flow levels, so the
+/// parser still refuses documents the guard passes, nested deep in block
+/// collections.
+///
+/// The guard refuses one documented form the parser reads, where the lexer
+/// counts more than ayaml nests (see the module docs): it reads a `...` right
+/// after a run of byte order marks that starts the text as a document end,
+/// where ayaml reads `\u{feff}... [[[…` as one plain scalar.
 pub const MAX_YAML_FLOW_DEPTH: usize = 128;
 
 /// `true` when the YAML text's flow-collection nesting stays within
-/// [`MAX_YAML_FLOW_DEPTH`]. A cheap single-pass scan with libyaml's own lexical
-/// rules (see the module docs), so brackets inside scalars and comments don't
+/// [`MAX_YAML_FLOW_DEPTH`]. A cheap single-pass scan with the parser's own
+/// lexical rules (see the module docs), so brackets inside scalars and comments don't
 /// count and no construct can hide real nesting from it.
 #[must_use]
 pub fn flow_depth_within_limit(text: &str) -> bool {
@@ -54,7 +77,7 @@ fn flow_depth_within_limit_with(text: &str, max: usize) -> bool {
         return true;
     }
     let mut within = true;
-    Lexer::new(text).run(|tok| match tok {
+    lex(text, |tok| match tok {
         Tok::FlowOpen(depth) if depth > max => {
             within = false;
             false
@@ -69,13 +92,19 @@ fn flow_depth_within_limit_with(text: &str, max: usize) -> bool {
 /// [`YAML_NODE_COST`] for the estimate, [`expansion_budget`] for the whole
 /// budget).
 ///
-/// `yaml_serde` materializes each `*alias` by COPYING its anchor's whole
-/// subtree -- every node and every scalar string -- and its OWN limits do not
-/// bound this: the recursion limit (128) only catches *nested* aliases (classic
-/// billion-laughs), and the alias-DEREF counter (`jumpcount > events.len()*100`)
-/// is never reached by a SINGLE anchor referenced many times -- N flat `*a` refs
-/// make only N derefs but N x (anchor size) materializations. Measured (release,
-/// peak RSS, both the `yaml_serde::Value` config path and the
+/// Decoding materializes each `*alias` by COPYING its anchor's whole subtree --
+/// every node and every scalar string. The parser v0.22 used did not bound
+/// this: its recursion limit (128) only caught *nested* aliases (classic
+/// billion-laughs), and its alias-DEREF counter (`jumpcount > events.len()*100`)
+/// was never reached by a SINGLE anchor referenced many times -- N flat `*a`
+/// refs make only N derefs but N x (anchor size) materializations. ayaml
+/// charges an alias budget of its own, set from these constants by
+/// [`crate::yaml`], but not the same one: it charges only what each alias
+/// replays, where this guard's pass charges every node of the expanded tree,
+/// the document's own nodes too. The guard is deliberately the stricter of the
+/// two, and refuses some alias-bearing documents ayaml would decode (a large
+/// document with one small alias). Measured on the parser v0.22 used (release,
+/// peak RSS, both the `ayaml::Value` config path and the
 /// `serde_json::Value` structured-query path): an 18.5 KB `a: &a [{k: v} x 500]` +
 /// 5000 refs (7.5M nodes, ~235 B/node) took 1.6-1.8 GB and 2-3 s, and a 1 MB
 /// `a: &a "<1 MB>"` + 4000 refs (only 4000 nodes, but 4 GB of string copies)
@@ -119,55 +148,126 @@ const _: () = assert!(
 /// The alias-expansion budget for a document of `len` input bytes: the fixed
 /// [`MAX_YAML_EXPANSION_BYTES`] amplification allowance plus a share
 /// proportional to the input (see [`YAML_EXPANSION_BYTES_PER_INPUT_BYTE`]),
-/// counted up to the structured-parse byte cap so padding a config body (which
-/// has no such cap) cannot buy more: the budget never exceeds ~768 MiB.
+/// counted up to the structured-parse byte cap. [`crate::yaml`] sets that cap
+/// as the parser's input cap for every document, config bodies included, so a
+/// longer text never decodes; counting only up to it keeps the budget at
+/// ~768 MiB at most whatever `len` a caller passes.
 #[must_use]
 pub fn expansion_budget(len: usize) -> usize {
     let len = len.min(crate::structured_format::MAX_STRUCTURED_BYTES);
     MAX_YAML_EXPANSION_BYTES + len * YAML_EXPANSION_BYTES_PER_INPUT_BYTE
 }
 
-/// `true` when the YAML text's ALIAS expansion stays within its
-/// [`expansion_budget`]. Only a document that actually uses an alias
-/// (`*name`) can amplify, so alias-free text short-circuits to `true` at zero cost
-/// (its node count is ~linear in bytes, already bounded by the read cap). For
-/// alias-bearing text a cheap DISCARD-ONLY pass drives `yaml_serde`'s
-/// deserializer, which replays anchored events through the visitor -- so the
-/// expansion is charged ([`YAML_NODE_COST`] per node plus every scalar's bytes,
-/// exactly the copies the real parse would make) and the pass bails once the
-/// budget is exceeded (measured, release: both reported bombs -- 7.5M map
-/// nodes, and 4000 copies of a 1 MB scalar -- are rejected in well under a
-/// second without allocating). It builds NO value, so it cannot change the real
-/// parse's output; the caller runs the real parse only after this returns
-/// `true`. A non-budget deserialize error (malformed YAML, or an unusual node the
-/// counter doesn't model) is ignored -- only a genuine budget overflow returns
-/// `false`, and everything else falls through to the real parse, which produces
-/// the proper error. This is fail-safe: a real bomb is ordinary scalars /
-/// sequences / maps (and tagged nodes, via `visit_enum`) and is counted.
+/// What the alias-expansion guard found ([`expansion`], [`GuardScan::expansion`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expansion {
+    /// The text holds no alias, or the guard read it whole and its alias
+    /// expansion fits the [`expansion_budget`].
+    WithinLimit,
+    /// The alias expansion exceeds the budget: refuse the text.
+    OverLimit,
+    /// The text holds an alias, but the parser the guard measures with
+    /// (ayaml, which alint decodes with) refused it before the expansion was
+    /// counted, for the reason this holds: a syntax error, or a limit other
+    /// than the alias budget, such as the input cap. The guard does not know
+    /// what the aliases expand to. A caller whose real parse is that same
+    /// parser may go on, as the parse refuses the text with the proper error;
+    /// a caller that reads the text with another parser (such as a test-only
+    /// reference parser), which may accept what ayaml refused, must refuse the
+    /// text, or it reads aliases nothing has bounded.
+    Unparsed(String),
+}
+
+impl Expansion {
+    /// `false` only for [`Expansion::OverLimit`]: the verdict for a caller
+    /// whose real parse is ayaml, which refuses an [`Expansion::Unparsed`]
+    /// text itself.
+    #[must_use]
+    pub const fn within_limit_for_ayaml(&self) -> bool {
+        !matches!(self, Self::OverLimit)
+    }
+}
+
+/// The alias-expansion verdict for `text` (see [`Expansion`]). Only a document
+/// that actually uses an alias (`*name`) can amplify, so alias-free text
+/// short-circuits to [`Expansion::WithinLimit`] at zero cost (its node count is
+/// ~linear in bytes, already bounded by the read cap). For alias-bearing text a
+/// cheap DISCARD-ONLY pass drives the parser's deserializer, which replays
+/// anchored events through the visitor -- so the expansion is charged
+/// ([`YAML_NODE_COST`] per node plus every scalar's bytes, exactly the copies
+/// the real parse would make) and the pass bails once the budget is exceeded
+/// (measured, release: both reported bombs -- 7.5M map nodes, and 4000 copies
+/// of a 1 MB scalar -- are rejected in well under a second without
+/// allocating). It builds NO value, so it cannot change the real parse's
+/// output. A document ayaml refuses for another reason (malformed YAML, a
+/// limit other than the alias budget) is [`Expansion::Unparsed`]: ayaml
+/// streams events directly into the visitor at every input size in bounded
+/// line windows, so an alias bomb before a later parser or scanner error is
+/// still caught as [`Expansion::OverLimit`], while any refusal before the
+/// budget overflows leaves [`Expansion::Unparsed`]. A real bomb is ordinary
+/// scalars / sequences / maps (and tagged nodes, via `visit_enum`) and is
+/// counted.
+#[must_use]
+pub fn expansion(text: &str) -> Expansion {
+    expansion_with(text, expansion_budget(text.len()))
+}
+
+/// `true` unless [`expansion`] is [`Expansion::OverLimit`]: the guard for a
+/// caller whose real parse is ayaml, which refuses an [`Expansion::Unparsed`]
+/// text with the proper error. A caller that parses with anything else uses
+/// [`expansion`] and refuses [`Expansion::Unparsed`] too.
 #[must_use]
 pub fn expansion_within_limit(text: &str) -> bool {
-    expansion_within_limit_with(text, expansion_budget(text.len()))
+    expansion(text).within_limit_for_ayaml()
 }
 
-/// [`expansion_within_limit`] with an explicit byte budget, so tests can exercise
-/// the counting + bail + alias-gate logic with a small budget (fast) instead of
+/// [`expansion`] with an explicit byte budget, so tests can exercise the
+/// counting + bail + alias-gate logic with a small budget (fast) instead of
 /// materializing millions of nodes at the production ceiling.
-fn expansion_within_limit_with(text: &str, max: usize) -> bool {
-    !contains_alias(text) || expansion_budget_pass(text, max)
+fn expansion_with(text: &str, max: usize) -> Expansion {
+    if contains_alias(text) {
+        expansion_budget_pass(text, max).0
+    } else {
+        Expansion::WithinLimit
+    }
 }
 
-/// The discard-only counting pass of [`expansion_within_limit`], for text that
-/// holds an alias.
-fn expansion_budget_pass(text: &str, max: usize) -> bool {
-    use serde::de::DeserializeSeed as _;
+/// [`expansion_within_limit`] with an explicit byte budget (see
+/// [`expansion_with`]).
+#[cfg(test)]
+fn expansion_within_limit_with(text: &str, max: usize) -> bool {
+    expansion_with(text, max).within_limit_for_ayaml()
+}
+
+/// The discard-only counting pass of [`expansion`], for text that holds an
+/// alias, and the bytes it charged: the expanded tree's estimated size when
+/// it read the text whole, `0` otherwise.
+fn expansion_budget_pass(text: &str, max: usize) -> (Expansion, usize) {
     let remaining = std::cell::Cell::new(max);
     let exceeded = std::cell::Cell::new(false);
     let seed = NodeBudget {
         remaining: &remaining,
         exceeded: &exceeded,
     };
-    let _ = seed.deserialize(yaml_serde::Deserializer::from_str(text));
-    !exceeded.get()
+    let expansion = match crate::yaml::ayaml_from_str_seed(text, seed) {
+        Ok(()) if !exceeded.get() => return (Expansion::WithinLimit, max - remaining.get()),
+        Ok(()) => Expansion::OverLimit,
+        // D28: ayaml enforces its own alias budget before the visitor sees
+        // every node. Its alias-expansion limit error therefore means the
+        // document is over budget, exactly like a NodeBudget overflow.
+        Err(error)
+            if exceeded.get()
+                || error
+                    .limit()
+                    .is_some_and(|limit| limit.kind() == ayaml::LimitKind::AliasExpansion) =>
+        {
+            Expansion::OverLimit
+        }
+        // Any other refusal (a syntax error, the input cap, the document
+        // count) came before the expansion was counted.
+        Err(error) => Expansion::Unparsed(error.to_string()),
+    };
+    (expansion, 0)
 }
 
 /// Both YAML guards from one lexer pass. Callers that checked
@@ -189,11 +289,117 @@ impl GuardScan {
         self.flow_within_limit
     }
 
-    /// Same verdict as [`expansion_within_limit`] for the scanned `text`.
+    /// Same verdict as [`expansion_within_limit`] for the scanned `text`: for
+    /// a caller whose real parse is ayaml.
     #[must_use]
     pub fn expansion_within_limit(&self, text: &str) -> bool {
-        !self.has_alias || expansion_budget_pass(text, expansion_budget(text.len()))
+        self.expansion(text).within_limit_for_ayaml()
     }
+
+    /// Same verdict as [`expansion`] for the scanned `text`. A caller that
+    /// reads the text with a parser other than ayaml refuses
+    /// [`Expansion::Unparsed`] as well as [`Expansion::OverLimit`].
+    #[must_use]
+    pub fn expansion(&self, text: &str) -> Expansion {
+        self.expansion_and_size(text).0
+    }
+
+    /// [`Self::expansion`], and the size its pass estimated for the tree the
+    /// aliases expand into: [`YAML_NODE_COST`] for each node and the bytes of
+    /// each string, every alias's replay included. `0` when the text holds no
+    /// alias, which the pass skips, and when the pass did not read the text
+    /// whole. The YAML parse budget charges a parse that materializes the
+    /// aliases by this size ([`crate::yaml_budget::parse_cost`]).
+    #[must_use]
+    pub fn expansion_and_size(&self, text: &str) -> (Expansion, usize) {
+        if self.has_alias {
+            expansion_budget_pass(text, expansion_budget(text.len()))
+        } else {
+            (Expansion::WithinLimit, 0)
+        }
+    }
+
+    /// [`Self::expansion_and_size`], plus the estimated bytes contributed
+    /// specifically by replaying `*alias` nodes (`alias_replayed_bytes`).
+    ///
+    /// Separating alias-replayed bytes from document-literal nodes allows
+    /// [`crate::yaml_budget::retained_alias_cost`] to bound alias-amplified
+    /// trees of every input size (including `16..=32 MiB` files) without
+    /// penalizing large alias-light documents.
+    #[must_use]
+    pub(crate) fn expansion_and_alias_sizes(self, text: &str) -> (Expansion, usize, usize) {
+        let (expansion, expanded) = self.expansion_and_size(text);
+        if !matches!(expansion, Expansion::WithinLimit) {
+            return (expansion, expanded, 0);
+        }
+        // Only perform the linear event scan when the total expanded tree can
+        // exceed the retained-lease threshold (`> 16 MiB` expanded bytes).
+        let threshold = crate::yaml_budget::YAML_BUDGET_THRESHOLD_BYTES
+            .saturating_mul(crate::yaml_budget::EXPANSION_BYTES_PER_COST_BYTE);
+        let alias_replayed = if self.has_alias && expanded > threshold {
+            alias_replayed_bytes(text)
+        } else {
+            0
+        };
+        (expansion, expanded, alias_replayed)
+    }
+}
+
+/// Linear event-stream estimate of bytes materialized specifically by replaying
+/// `*alias` nodes in the first YAML document of `text`.
+pub(crate) fn alias_replayed_bytes(text: &str) -> usize {
+    let Ok(events) = crate::yaml::parse_events_stream(text) else {
+        return 0;
+    };
+    let mut anchor_costs: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut stack: Vec<(Option<String>, usize)> = Vec::new();
+    let mut replayed: usize = 0;
+
+    for parsed in events {
+        let Ok(event) = parsed else {
+            return 0;
+        };
+        match event {
+            ayaml::Event::DocumentEnd { .. } | ayaml::Event::StreamEnd { .. } => break,
+            ayaml::Event::Scalar { value, anchor, .. } => {
+                let cost = YAML_NODE_COST.saturating_add(value.len());
+                if let Some(anchor) = anchor {
+                    anchor_costs.insert(anchor.as_str().to_owned(), cost);
+                }
+                if let Some((_, parent)) = stack.last_mut() {
+                    *parent = parent.saturating_add(cost);
+                }
+            }
+            ayaml::Event::SequenceStart { anchor, .. }
+            | ayaml::Event::MappingStart { anchor, .. } => {
+                stack.push((anchor.map(|a| a.as_str().to_owned()), YAML_NODE_COST));
+            }
+            ayaml::Event::SequenceEnd { .. } | ayaml::Event::MappingEnd { .. } => {
+                let Some((anchor, cost)) = stack.pop() else {
+                    break;
+                };
+                if let Some(anchor) = anchor {
+                    anchor_costs.insert(anchor, cost);
+                }
+                if let Some((_, parent)) = stack.last_mut() {
+                    *parent = parent.saturating_add(cost);
+                }
+            }
+            ayaml::Event::Alias { anchor, .. } => {
+                let cost = anchor_costs
+                    .get(anchor.as_str())
+                    .copied()
+                    .unwrap_or(YAML_NODE_COST);
+                replayed = replayed.saturating_add(cost);
+                if let Some((_, parent)) = stack.last_mut() {
+                    *parent = parent.saturating_add(cost);
+                }
+            }
+            _ => {}
+        }
+    }
+    replayed
 }
 
 /// Scan `text` once for both guards; see [`GuardScan`].
@@ -212,7 +418,7 @@ fn scan_guards_with(text: &str, max_depth: usize) -> GuardScan {
     if !has_flow && !has_star {
         return scan;
     }
-    Lexer::new(text).run(|tok| {
+    lex(text, |tok| {
         match tok {
             Tok::FlowOpen(depth) if depth > max_depth => scan.flow_within_limit = false,
             Tok::Alias => scan.has_alias = true,
@@ -225,13 +431,13 @@ fn scan_guards_with(text: &str, max_depth: usize) -> GuardScan {
     scan
 }
 
-/// `true` when the text holds a genuine YAML alias token (`*name`), as libyaml's
-/// scanner would see it -- so a `"**/*.rs"` glob or a `*` inside a comment, block
+/// `true` when the text holds a genuine YAML alias token (`*name`), as the
+/// parser's scanner would see it -- so a `"**/*.rs"` glob or a `*` inside a comment, block
 /// scalar or plain scalar doesn't count.
 ///
 /// Safety property: it must NEVER return `false` when a real alias exists (that
 /// would skip the expansion budget pass and re-open the alias-bomb `DoS`). It
-/// reports every `*` at a token start, even a malformed one libyaml would reject:
+/// reports every `*` at a token start, even a malformed one the parser rejects:
 /// a false positive merely triggers the (still correct, still bounded) counting
 /// pass.
 fn contains_alias(text: &str) -> bool {
@@ -240,7 +446,7 @@ fn contains_alias(text: &str) -> bool {
         return false;
     }
     let mut found = false;
-    Lexer::new(text).run(|tok| {
+    lex(text, |tok| {
         if matches!(tok, Tok::Alias) {
             found = true;
         }
@@ -249,108 +455,24 @@ fn contains_alias(text: &str) -> bool {
     found
 }
 
-#[derive(Clone, Copy)]
-struct LiteralScalarNode<'a> {
-    value: Option<&'a str>,
+/// One open collection of [`mapping_subtree_is_literal`]'s walk.
+struct LiteralFrame {
+    mapping: bool,
+    /// How many keys of the path led here, while they match (`None` once a
+    /// key does not); the path's length means inside the subtree.
+    candidate: Option<usize>,
+    /// The collection has an anchor or a tag.
     indirect: bool,
+    /// In a mapping, whether a key or a value comes next.
+    due: Due,
 }
 
-fn walk_literal_subtree<'event>(
-    events: &'event [(saphyr_parser::Event<'_>, saphyr_parser::Span)],
-    scalar_anchors: &std::collections::HashMap<usize, &'event str>,
-    index: &mut usize,
-    candidate_depth: Option<usize>,
-    target: &[&str],
-    literal: &mut bool,
-) -> Result<LiteralScalarNode<'event>, String> {
-    use saphyr_parser::Event;
-
-    let Some((event, _)) = events.get(*index) else {
-        return Err("unexpected end of YAML event stream".to_string());
-    };
-    let inside = candidate_depth == Some(target.len());
-    match event {
-        Event::Scalar(value, _, anchor, tag) => {
-            let indirect = *anchor != 0 || tag.is_some();
-            if inside && indirect {
-                *literal = false;
-            }
-            *index += 1;
-            Ok(LiteralScalarNode {
-                value: Some(value.as_ref()),
-                indirect,
-            })
-        }
-        Event::Alias(anchor) => {
-            if inside {
-                *literal = false;
-            }
-            *index += 1;
-            Ok(LiteralScalarNode {
-                value: scalar_anchors.get(anchor).copied(),
-                indirect: true,
-            })
-        }
-        Event::SequenceStart(anchor, tag) => {
-            let indirect = *anchor != 0 || tag.is_some();
-            if inside && indirect {
-                *literal = false;
-            }
-            *index += 1;
-            while !matches!(events.get(*index), Some((Event::SequenceEnd, _))) {
-                walk_literal_subtree(
-                    events,
-                    scalar_anchors,
-                    index,
-                    inside.then_some(target.len()),
-                    target,
-                    literal,
-                )?;
-            }
-            *index += 1;
-            Ok(LiteralScalarNode {
-                value: None,
-                indirect,
-            })
-        }
-        Event::MappingStart(anchor, tag) => {
-            let indirect = *anchor != 0 || tag.is_some();
-            if inside && indirect {
-                *literal = false;
-            }
-            *index += 1;
-            while !matches!(events.get(*index), Some((Event::MappingEnd, _))) {
-                let key = walk_literal_subtree(
-                    events,
-                    scalar_anchors,
-                    index,
-                    inside.then_some(target.len()),
-                    target,
-                    literal,
-                )?;
-                if inside && key.value == Some("<<") {
-                    *literal = false;
-                }
-                let child_depth = match candidate_depth {
-                    Some(depth) if depth == target.len() => Some(depth),
-                    Some(depth) if depth < target.len() && key.value == Some(target[depth]) => {
-                        if key.indirect {
-                            *literal = false;
-                        }
-                        Some(depth + 1)
-                    }
-                    _ => None,
-                };
-                walk_literal_subtree(events, scalar_anchors, index, child_depth, target, literal)?;
-            }
-            *index += 1;
-            Ok(LiteralScalarNode {
-                value: None,
-                indirect,
-            })
-        }
-        other => Err(format!("unexpected YAML event {other:?} inside a value")),
-    }
+/// What a mapping of [`mapping_subtree_is_literal`]'s walk reads next.
+#[derive(Clone, Copy)]
+enum Due {
+    Key,
+    /// A value, with its candidate depth (see [`LiteralFrame::candidate`]).
+    Value(Option<usize>),
 }
 
 /// Return whether the mapping value at `path` contains only direct YAML nodes.
@@ -358,43 +480,173 @@ fn walk_literal_subtree<'event>(
 /// Compatibility metadata uses this after the cheap complexity guards to reject
 /// anchors, aliases, explicit tags, and merge keys before typed deserialization.
 /// The rest of the document is not restricted. An absent path is literal.
+///
+/// It reads the text as alint decodes it (ayaml), so the verdict cannot depend
+/// on another parser's reading, and it walks the events with a stack of its own
+/// rather than recursion: a document nested deeper than
+/// [`MAX_YAML_FLOW_DEPTH`] is an error, never a deep native stack.
+///
+/// # Errors
+///
+/// When the text does not parse, or nests deeper than [`MAX_YAML_FLOW_DEPTH`].
 pub fn mapping_subtree_is_literal(text: &str, path: &[&str]) -> Result<bool, String> {
-    use saphyr_parser::{Event, Parser};
+    use ayaml::Event;
 
     if path.is_empty() {
         return Ok(true);
     }
-    let events = Parser::new_from_str(text)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    let scalar_anchors = events
-        .iter()
-        .filter_map(|(event, _)| match event {
-            Event::Scalar(value, _, anchor, _) if *anchor != 0 => Some((*anchor, value.as_ref())),
-            _ => None,
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    let Some(mut index) = events.iter().position(|(event, _)| {
-        matches!(
-            event,
-            Event::Scalar(..)
-                | Event::Alias(..)
-                | Event::SequenceStart(..)
-                | Event::MappingStart(..)
-        )
-    }) else {
-        return Ok(true);
-    };
+    let events = crate::yaml::stream_events(text).map_err(|error| error.to_string())?;
+    // Anchor names that name a scalar, so far: an alias key reads as its text.
+    let mut scalar_anchors = std::collections::HashMap::<&str, &str>::new();
+    let mut stack: Vec<LiteralFrame> = Vec::new();
     let mut literal = true;
-    walk_literal_subtree(
-        &events,
-        &scalar_anchors,
-        &mut index,
-        Some(0),
-        path,
-        &mut literal,
-    )?;
-    Ok(literal)
+    for event in &events {
+        let candidate = match stack.last() {
+            None => Some(0),
+            Some(frame) => match frame.due {
+                Due::Value(value) => value,
+                Due::Key => (frame.candidate == Some(path.len())).then_some(path.len()),
+            },
+        };
+        let inside = candidate == Some(path.len());
+        // The node just completed: its text (a scalar's, or the scalar an
+        // alias names) and whether it has an anchor, a tag, or is an alias.
+        let (value, indirect) = match event {
+            Event::Scalar {
+                value, anchor, tag, ..
+            } => {
+                if let Some(anchor) = anchor {
+                    scalar_anchors.insert(anchor.as_str(), value.as_ref());
+                }
+                (Some(value.as_ref()), anchor.is_some() || tag.is_some())
+            }
+            Event::Alias { anchor, .. } => {
+                literal &= !inside;
+                (scalar_anchors.get(anchor.as_str()).copied(), true)
+            }
+            Event::SequenceStart { anchor, tag, .. } | Event::MappingStart { anchor, tag, .. } => {
+                if let Some(anchor) = anchor {
+                    scalar_anchors.remove(anchor.as_str());
+                }
+                let indirect = anchor.is_some() || tag.is_some();
+                literal &= !(inside && indirect);
+                stack.push(LiteralFrame {
+                    mapping: matches!(event, Event::MappingStart { .. }),
+                    candidate,
+                    indirect,
+                    due: Due::Key,
+                });
+                if stack.len() > MAX_YAML_FLOW_DEPTH {
+                    return Err(format!(
+                        "YAML nesting exceeds the maximum supported depth ({MAX_YAML_FLOW_DEPTH})"
+                    ));
+                }
+                continue;
+            }
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
+                let Some(frame) = stack.pop() else {
+                    return Err("unbalanced YAML event stream".to_string());
+                };
+                (None, frame.indirect)
+            }
+            _ => continue,
+        };
+        if matches!(event, Event::Scalar { .. }) {
+            literal &= !(inside && indirect);
+        }
+        let Some(parent) = stack.last_mut() else {
+            // The first document's root is complete.
+            return Ok(literal);
+        };
+        if !parent.mapping {
+            continue;
+        }
+        if matches!(std::mem::replace(&mut parent.due, Due::Key), Due::Value(_)) {
+            // That was a value; a key is due.
+            continue;
+        }
+        // That was a key: decide what its value is.
+        let parent_inside = parent.candidate == Some(path.len());
+        literal &= !(parent_inside && value == Some("<<"));
+        parent.due = Due::Value(match parent.candidate {
+            Some(depth) if depth == path.len() => Some(depth),
+            Some(depth) if depth < path.len() && value == Some(path[depth]) => {
+                literal &= !indirect;
+                Some(depth + 1)
+            }
+            _ => None,
+        });
+    }
+    Ok(true)
+}
+
+/// How the first document's top-level `key` is written: `Ok(None)` when the
+/// document's root is not a mapping or has no such key, `Ok(Some(None))` when
+/// its value is anything but a plain scalar without a tag or an anchor (a
+/// quoted or block scalar, an alias, a collection), and `Ok(Some(Some(text)))`
+/// with that plain scalar's text (as written, without the space before a
+/// comment). The first such key counts.
+///
+/// The config loader's version dispatch reads it: a parsed value cannot tell a
+/// plain `2` from `+2`, `0x2` or `0o2`, and a document a duplicate key keeps
+/// from parsing to a value still has events. Hidden from the documented API
+/// because that dispatch is experimental (`version: 2`, ADR-0034 decision 1);
+/// public only so alint-dsl can call it.
+///
+/// # Errors
+///
+/// When the text does not parse into YAML events.
+#[doc(hidden)]
+pub fn top_level_plain_scalar(text: &str, key: &str) -> Result<Option<Option<String>>, String> {
+    use ayaml::{Event, ScalarStyle};
+
+    let events = crate::yaml::stream_events(text).map_err(|error| error.to_string())?;
+    let mut events = events.iter().filter(|event| {
+        !matches!(
+            event,
+            Event::StreamStart { .. } | Event::DocumentStart { .. } | Event::Directive { .. }
+        )
+    });
+    if !matches!(events.next(), Some(Event::MappingStart { .. })) {
+        return Ok(None);
+    }
+    // How deep below the root mapping the walk is, whether the root's next
+    // node is a key, and whether the key just read is `key`.
+    let mut depth = 0_usize;
+    let mut at_key = true;
+    let mut found = false;
+    for event in events {
+        if depth == 0 && found {
+            return Ok(Some(match event {
+                Event::Scalar {
+                    value,
+                    style: ScalarStyle::Plain,
+                    tag: None,
+                    anchor: None,
+                    ..
+                } => Some(value.to_string()),
+                _ => None,
+            }));
+        }
+        match event {
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => depth += 1,
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
+                // The root mapping ended without the key.
+                let Some(inner) = depth.checked_sub(1) else {
+                    return Ok(None);
+                };
+                depth = inner;
+                at_key ^= depth == 0;
+            }
+            Event::Scalar { value, .. } if depth == 0 => {
+                found = at_key && value.as_ref() == key;
+                at_key = !at_key;
+            }
+            Event::Alias { .. } if depth == 0 => at_key = !at_key,
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// A structural event the [`Lexer`] reports to its consumer.
@@ -407,23 +659,62 @@ enum Tok {
 }
 
 /// The position of the (only) simple-key candidate the lexer tracks: the one at
-/// flow level 0, which decides the column libyaml rolls the block indent to when
+/// flow level 0, which decides the column the scanner rolls the block indent to when
 /// its `:` arrives. Flow-level keys never move the indent, so they're not kept.
 #[derive(Debug, Clone, Copy)]
 struct KeyMark {
     line: usize,
-    index: usize,
     col: isize,
 }
 
-/// A port of the token-boundary logic of libyaml-rs 0.3.0's scanner
-/// (`yaml_parser_fetch_next_token` and the `scan_*` routines it calls). It
-/// tracks exactly the state that decides where tokens begin and end -- flow
-/// level, the block indent stack, `simple_key_allowed`, and the level-0 simple
-/// key -- and skips scalar / comment CONTENTS the way libyaml does, reporting
-/// flow opens and aliases. Scanner errors are not modelled: libyaml stops at an
-/// error, so the lexer just keeps going (see the module docs). Columns count
-/// characters, as libyaml's marks do.
+/// Run `emit` over the tokens of `text`, in each way a parser alint uses may
+/// read a byte order mark that starts a line, until `emit` returns `false`. A
+/// text without a byte order mark has one reading.
+fn lex(text: &str, mut emit: impl FnMut(Tok) -> bool) {
+    let mut open = true;
+    for bom in [Bom::Column, Bom::Stripped, Bom::Ayaml] {
+        let needed = match bom {
+            Bom::Column => true,
+            Bom::Stripped => text.contains('\u{feff}'),
+            Bom::Ayaml => text.starts_with('\u{feff}'),
+        };
+        if open && needed {
+            Lexer::new(text, bom).run(|tok| {
+                open = emit(tok);
+                open
+            });
+        }
+    }
+}
+
+/// How a [`Lexer`] reads a byte order mark that starts a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bom {
+    /// Every one takes a column, as libyaml reads them. So does ayaml, for one
+    /// that starts any line but the first, and for the `---` check after the
+    /// one that starts the text: `\u{feff}---` is text to it.
+    Column,
+    /// Every one has no width: a text whose leading byte order marks have been
+    /// stripped before scanning.
+    Stripped,
+    /// As ayaml reads a text that starts with one or more byte order marks:
+    /// those marks have no width, so the first line's indentation counts from
+    /// column 0 and a `...` after them ends a document (one that more text
+    /// follows on its line is text to ayaml, as to libyaml, so there this
+    /// reading counts more than ayaml); and one that starts a later line takes
+    /// a column.
+    Ayaml,
+}
+
+/// The token-boundary logic of a YAML scanner, ported from libyaml-rs 0.3.0
+/// (`yaml_parser_fetch_next_token` and the `scan_*` routines it calls; the
+/// methods below keep those names) and adjusted to read as ayaml does (see the
+/// module docs). It tracks exactly the state that decides where tokens begin
+/// and end -- flow level, the block indent stack, `simple_key_allowed`, and the
+/// level-0 simple key -- and skips scalar / comment CONTENTS the way the parser
+/// does, reporting flow opens and aliases. Syntax errors are not modelled: the
+/// parser stops at one, so the lexer just keeps going (see the module docs).
+/// Columns count characters, as the parser's marks do.
 #[derive(Debug)]
 struct Lexer<'a> {
     b: &'a [u8],
@@ -435,18 +726,30 @@ struct Lexer<'a> {
     indents: Vec<isize>,
     simple_key_allowed: bool,
     key: Option<KeyMark>,
+    /// The token just scanned was a JSON-like node (a quoted scalar or a
+    /// closed flow collection), after which a flow `:` is a value indicator
+    /// even with no space after it.
+    after_json_node: bool,
+    /// How a byte order mark that starts a line reads (see [`lex`]).
+    bom: Bom,
+    /// Whether content, a directive, or a BOM-prefixed document marker has
+    /// appeared in the current document, where ayaml's `owner_of` returns
+    /// `Owner::Unknown` and requires standalone plain-scalar continuations to
+    /// stay at or past the scalar's starting column.
+    saw_content: bool,
+    /// The anchor names so far in this document that end in `:`, which an
+    /// alias keeps whole.
+    colon_anchors: std::collections::HashSet<&'a [u8]>,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(text: &'a str) -> Self {
-        // No BOM special-casing here: `yaml_serde` sets the parser's encoding
-        // to UTF-8 explicitly, so libyaml's reader never runs its BOM detection
-        // and hands a leading BOM to the scanner. The scanner skips it in
-        // `scan_to_next_token` (at column 0, like any line start) with an
-        // ordinary `SKIP`, which ADVANCES the column: a `---` right after a BOM
-        // sits at column 1 and is not a document marker. Stripping the BOM up
-        // front left the lexer one column behind libyaml on line 1, which hid
-        // flow bombs and aliases behind a `\u{feff}---`.
+    fn new(text: &'a str, bom: Bom) -> Self {
+        // No BOM stripping here: `scan_to_next_token` skips a BOM that starts
+        // a line, and in the reading that gives it a column (`Bom::Column`) a
+        // `---` right after it sits at column 1 and is not a document marker.
+        // Stripping the BOM up front left the lexer one column behind the
+        // parser on line 1, which hid flow bombs and aliases behind a
+        // `\u{feff}---`.
         Self {
             b: text.as_bytes(),
             i: 0,
@@ -457,10 +760,15 @@ impl<'a> Lexer<'a> {
             indents: Vec::new(),
             simple_key_allowed: true,
             key: None,
+            after_json_node: false,
+            bom,
+            saw_content: false,
+            colon_anchors: std::collections::HashSet::new(),
         }
     }
 
-    /// Byte at `i + k`, or `0` past the end (libyaml's NUL-terminated buffer).
+    /// Byte at `i + k`, or `0` past the end (a NUL-terminated buffer, as in the
+    /// scanner the lexer was ported from).
     fn at(&self, k: usize) -> u8 {
         self.b.get(self.i + k).copied().unwrap_or(0)
     }
@@ -469,14 +777,9 @@ impl<'a> Lexer<'a> {
         self.i >= self.b.len()
     }
 
-    /// libyaml `IS_BREAK_AT`: CR, LF, NEL (U+0085), LS (U+2028), PS (U+2029).
+    /// A line break: CR or LF. NEL, LS and PS are content to ayaml.
     fn is_break_at(&self, k: usize) -> bool {
-        match self.at(k) {
-            b'\r' | b'\n' => true,
-            0xC2 => self.at(k + 1) == 0x85,
-            0xE2 => self.at(k + 1) == 0x80 && matches!(self.at(k + 2), 0xA8 | 0xA9),
-            _ => false,
-        }
+        matches!(self.at(k), b'\r' | b'\n')
     }
 
     fn is_blank_at(&self, k: usize) -> bool {
@@ -491,12 +794,6 @@ impl<'a> Lexer<'a> {
         self.is_blank_at(k) || self.is_breakz_at(k)
     }
 
-    /// libyaml `IS_ALPHA`: the anchor / tag-handle character class.
-    fn is_alpha_at(&self, k: usize) -> bool {
-        let c = self.at(k);
-        c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
-    }
-
     /// `---` / `...` at column 0 followed by a blank or end of line.
     fn at_document_marker(&self) -> bool {
         self.col == 0
@@ -505,7 +802,7 @@ impl<'a> Lexer<'a> {
             && self.is_blankz_at(3)
     }
 
-    /// libyaml `SKIP`: advance one character (its UTF-8 width), one column.
+    /// `SKIP`: advance one character (its UTF-8 width), one column.
     fn advance(&mut self) {
         if self.eof() {
             return;
@@ -521,7 +818,7 @@ impl<'a> Lexer<'a> {
         self.col += 1;
     }
 
-    /// libyaml `SKIP_LINE`: consume one line break (CRLF as one).
+    /// `SKIP_LINE`: consume one line break (CRLF as one).
     fn skip_line(&mut self) {
         if self.at(0) == b'\r' && self.at(1) == b'\n' {
             self.i += 2;
@@ -554,7 +851,6 @@ impl<'a> Lexer<'a> {
         if self.flow == 0 && self.simple_key_allowed {
             self.key = Some(KeyMark {
                 line: self.line,
-                index: self.i,
                 col: self.col,
             });
         }
@@ -566,15 +862,44 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn scan_directive(&mut self) {
+        // A directive (`%YAML` / `%TAG`) runs to the end of its line.
+        self.unroll_indent(-1);
+        self.remove_simple_key();
+        self.simple_key_allowed = false;
+        self.saw_content = true;
+        while !self.is_breakz_at(0) {
+            self.advance();
+        }
+    }
+
+    fn scan_document_marker(&mut self) {
+        self.unroll_indent(-1);
+        self.remove_simple_key();
+        self.simple_key_allowed = false;
+        // In ayaml compat mode, a stream-initial BOM before `...` or `---`
+        // leaves the mark on line 0 when `owner_of` inspects previous lines,
+        // yielding `Owner::Unknown` for the next line.
+        self.saw_content =
+            self.bom == Bom::Ayaml && self.line == 0 && self.b.starts_with("\u{feff}".as_bytes());
+        // An alias keeps a final `:` only for an anchor of its own document,
+        // as ayaml forgets the names at either marker.
+        self.colon_anchors.clear();
+        for _ in 0..3 {
+            self.advance();
+        }
+    }
+
     /// Run the scanner to the end (or until `emit` returns `false`).
     fn run(mut self, mut emit: impl FnMut(Tok) -> bool) {
         loop {
             self.scan_to_next_token();
-            // `yaml_parser_stale_simple_keys`: a key candidate expires at a new
-            // line or 1024 bytes on.
+            // `yaml_parser_stale_simple_keys`, by ayaml's rule: a key candidate
+            // expires at a new line or more than 1024 characters on, as ayaml
+            // refuses a key whose `:` is further from it (`implicit_key_fits`).
             if self
                 .key
-                .is_some_and(|k| k.line < self.line || k.index + 1024 < self.i)
+                .is_some_and(|k| k.line < self.line || k.col + 1024 < self.col)
             {
                 self.key = None;
             }
@@ -583,25 +908,17 @@ impl<'a> Lexer<'a> {
                 return;
             }
             let c = self.at(0);
+            let start = self.i;
+            let after_json_node = std::mem::take(&mut self.after_json_node);
             if self.col == 0 && c == b'%' {
-                // A directive (`%YAML` / `%TAG`) runs to the end of its line.
-                self.unroll_indent(-1);
-                self.remove_simple_key();
-                self.simple_key_allowed = false;
-                while !self.is_breakz_at(0) {
-                    self.advance();
-                }
+                self.scan_directive();
             } else if self.at_document_marker() {
-                self.unroll_indent(-1);
-                self.remove_simple_key();
-                self.simple_key_allowed = false;
-                for _ in 0..3 {
-                    self.advance();
-                }
+                self.scan_document_marker();
             } else if c == b'[' || c == b'{' {
                 self.save_simple_key();
                 self.flow += 1;
                 self.simple_key_allowed = true;
+                self.saw_content = true;
                 self.advance();
                 if !emit(Tok::FlowOpen(self.flow)) {
                     return;
@@ -610,30 +927,32 @@ impl<'a> Lexer<'a> {
                 self.remove_simple_key();
                 self.flow = self.flow.saturating_sub(1);
                 self.simple_key_allowed = false;
+                self.saw_content = true;
                 self.advance();
+                self.after_json_node = true;
             } else if c == b',' {
                 self.remove_simple_key();
                 self.simple_key_allowed = true;
+                self.saw_content = true;
                 self.advance();
             } else if c == b'-' && self.is_blankz_at(1) {
                 self.roll_indent(self.col);
                 self.remove_simple_key();
                 self.simple_key_allowed = true;
                 self.advance();
-            } else if c == b'?' && (self.flow != 0 || self.is_blankz_at(1)) {
-                self.roll_indent(self.col);
-                self.remove_simple_key();
-                self.simple_key_allowed = self.flow == 0;
-                self.advance();
-            } else if c == b':' && (self.flow != 0 || self.is_blankz_at(1)) {
+            } else if c == b'?' && self.is_key_indicator_at() {
+                self.fetch_key();
+            } else if c == b':'
+                && (self.is_value_indicator_at() || (self.flow != 0 && after_json_node))
+            {
                 self.fetch_value();
             } else if c == b'*' || c == b'&' {
                 self.save_simple_key();
                 self.simple_key_allowed = false;
-                self.advance();
-                while self.is_alpha_at(0) {
-                    self.advance();
+                if c == b'*' {
+                    self.saw_content = true;
                 }
+                self.scan_anchor(c == b'*');
                 if c == b'*' && !emit(Tok::Alias) {
                     return;
                 }
@@ -644,18 +963,32 @@ impl<'a> Lexer<'a> {
             } else if (c == b'|' || c == b'>') && self.flow == 0 {
                 self.remove_simple_key();
                 self.simple_key_allowed = true;
+                self.saw_content = true;
                 self.scan_block_scalar();
             } else if c == b'\'' || c == b'"' {
                 self.save_simple_key();
                 self.simple_key_allowed = false;
+                self.saw_content = true;
                 self.scan_flow_scalar(c == b'\'');
+                self.after_json_node = true;
             } else if self.can_start_plain(c) {
                 self.save_simple_key();
                 self.simple_key_allowed = false;
                 self.scan_plain_scalar();
             } else {
-                // "found character that cannot start any token": libyaml stops
+                // A character that cannot start a token: the parser stops
                 // here. Step over it and keep scanning (never hides input).
+                self.saw_content = true;
+                self.advance();
+            }
+            // Every token consumes input. One that did not would be read
+            // again forever, so a scanner bug fails tests, and in a release
+            // build the scanner steps over the byte rather than hang.
+            debug_assert!(
+                self.i > start,
+                "the scanner made no progress at byte {start}"
+            );
+            if self.i == start {
                 self.advance();
             }
         }
@@ -663,14 +996,34 @@ impl<'a> Lexer<'a> {
 
     /// `yaml_parser_scan_to_next_token`: skip blanks, a comment (a `#` at any
     /// token start), and line breaks; a line break in block context re-allows a
-    /// simple key. (Tabs are skipped unconditionally: where libyaml would refuse
+    /// simple key. (Tabs are skipped unconditionally: where the parser refuses
     /// one it errors and stops.)
     fn scan_to_next_token(&mut self) {
         loop {
-            // libyaml skips ONE BOM at column 0 as an ordinary character (the
-            // column advances to 1), so a second BOM starts a plain scalar.
+            // A BOM at column 0 is skipped, or read as content (see `Bom`).
+            // Read as a character (the column advances to 1), a second BOM
+            // starts a plain scalar; ayaml skips a whole run of leading BOMs
+            // at the start of the stream without width.
             if self.col == 0 && self.b[self.i.min(self.b.len())..].starts_with(b"\xEF\xBB\xBF") {
-                self.advance();
+                match self.bom {
+                    Bom::Stripped => {
+                        while self.b[self.i..].starts_with(b"\xEF\xBB\xBF") {
+                            self.i += 3;
+                        }
+                    }
+                    Bom::Ayaml if self.i == 0 => {
+                        while self.b[self.i..].starts_with(b"\xEF\xBB\xBF") {
+                            self.i += 3;
+                        }
+                    }
+                    Bom::Column if self.i == 0 => {
+                        while self.b[self.i..].starts_with(b"\xEF\xBB\xBF") {
+                            self.i += 3;
+                        }
+                        self.col = 1;
+                    }
+                    Bom::Column | Bom::Ayaml => self.advance(),
+                }
             }
             while self.is_blank_at(0) {
                 self.advance();
@@ -688,6 +1041,14 @@ impl<'a> Lexer<'a> {
                 self.simple_key_allowed = true;
             }
         }
+    }
+
+    /// `yaml_parser_fetch_key`: a `?` key indicator.
+    fn fetch_key(&mut self) {
+        self.roll_indent(self.col);
+        self.remove_simple_key();
+        self.simple_key_allowed = self.flow == 0;
+        self.advance();
     }
 
     /// `yaml_parser_fetch_value`: a `:` value indicator. In block context it rolls
@@ -734,11 +1095,83 @@ impl<'a> Lexer<'a> {
             );
         !indicator
             || (c == b'-' && !self.is_blank_at(1))
-            || (self.flow == 0 && (c == b'?' || c == b':') && !self.is_blankz_at(1))
+            || (c == b'?' && !self.is_key_indicator_at())
+            || (c == b':' && !self.is_value_indicator_at())
     }
 
-    /// `yaml_parser_scan_tag`: `!<verbatim-uri>` or `!handle!suffix` / `!suffix`;
-    /// the token is a run of URI characters (`,` `[` `]` only inside `!<…>`).
+    /// Whether the `?` at the cursor is the key indicator rather than the start
+    /// of a plain scalar: it is in a flow collection, where ayaml's
+    /// compatibility reader keeps libyaml's rule (`[?a]` is the key `a`), and
+    /// elsewhere when a blank or a line break follows it. ayaml refuses a flow
+    /// `?` right before a flow indicator (`[?[a]]`); the lexer reads the key
+    /// indicator there, and the parser stops at it.
+    fn is_key_indicator_at(&self) -> bool {
+        self.flow != 0 || self.is_blankz_at(1)
+    }
+
+    /// Whether the `:` at the cursor is the value indicator rather than the
+    /// start of a plain scalar: a blank or a line break follows it, or, in a
+    /// flow collection, a flow indicator does. ayaml takes a `,`, `]` or `}`
+    /// after it there (YAML 1.2: `[a:b]` is one scalar), and refuses a `[` or
+    /// `{` (`[a:[b]]`), unless the `:` follows a quoted scalar or a closed
+    /// collection; the lexer reads the value indicator before those too, so it
+    /// counts the collection the parser stops at.
+    fn is_value_indicator_at(&self) -> bool {
+        self.is_blankz_at(1) || (self.flow != 0 && self.is_flow_indicator_at(1))
+    }
+
+    /// `scan_anchor` as ayaml's compatibility reader runs it: an anchor or alias
+    /// name runs to a blank, a line break or a flow indicator, so `&a"` names
+    /// `a"` rather than opening a quoted scalar. Like libyaml, it stops at a `?`
+    /// that no flow indicator follows, and, outside a flow collection, at a `:`
+    /// after the name's first character that a character other than a blank or a
+    /// line break follows. An alias name that ends in `:` gives the `:` back
+    /// unless an anchor before it in its document has that whole name.
+    fn scan_anchor(&mut self, alias: bool) {
+        self.advance();
+        let start = self.i;
+        while !self.is_blankz_at(0) && !self.is_flow_indicator_at(0) {
+            let unicode_nl_at_1 = self.b[self.i + 1..].starts_with("\u{85}".as_bytes())
+                || self.b[self.i + 1..].starts_with("\u{2028}".as_bytes())
+                || self.b[self.i + 1..].starts_with("\u{2029}".as_bytes());
+            let stop = match self.at(0) {
+                b'?' => {
+                    !self.is_blankz_at(1)
+                        && !self.is_flow_indicator_at(1)
+                        && (self.flow != 0 || !unicode_nl_at_1)
+                }
+                b':' => {
+                    self.flow == 0 && self.i > start && !self.is_blankz_at(1) && !unicode_nl_at_1
+                }
+                _ => false,
+            };
+            if stop {
+                break;
+            }
+            self.advance();
+        }
+        let name = &self.b[start..self.i];
+        if name.last() == Some(&b':') {
+            if !alias {
+                self.colon_anchors.insert(name);
+            } else if name.len() > 1 && !self.colon_anchors.contains(name) {
+                self.i -= 1;
+                self.col -= 1;
+            }
+        }
+    }
+
+    /// A flow indicator: `,`, `[`, `]`, `{` or `}`.
+    fn is_flow_indicator_at(&self, k: usize) -> bool {
+        matches!(self.at(k), b',' | b'[' | b']' | b'{' | b'}')
+    }
+
+    /// `yaml_parser_scan_tag`: `!<verbatim-uri>` or `!handle!suffix` / `!suffix`.
+    /// The token runs over ayaml's characters for each: a verbatim tag over URI
+    /// characters (`is_uri_char`), a shorthand over tag characters
+    /// (`is_tag_char`: the URI characters but `!`, `,`, `[` and `]`) and the `!`s
+    /// of its handle. A `#` is one of them, so `!a# [b]` is the tag `!a#`, not a
+    /// tag and a comment.
     fn scan_tag(&mut self) {
         let verbatim = self.at(1) == b'<';
         self.advance();
@@ -748,7 +1181,7 @@ impl<'a> Lexer<'a> {
         loop {
             let c = self.at(0);
             let uri = c.is_ascii_alphanumeric()
-                || b"-_;/?:@&=+$.%!~*'()".contains(&c)
+                || b"-#_;/?:@&=+$.%!~*'()".contains(&c)
                 || (verbatim && matches!(c, b',' | b'[' | b']'));
             if !uri || self.eof() {
                 break;
@@ -798,13 +1231,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// `yaml_parser_scan_plain_scalar`: ends before `: ` / ` #`, a flow indicator
-    /// (in flow context), a document marker, or -- in block context -- a
-    /// continuation line indented less than the block indent + 1. Consumes the
-    /// trailing blanks / breaks, and re-allows a simple key if it ended on a
-    /// line break.
+    /// `yaml_parser_scan_plain_scalar`: ends before a `:` value indicator, ` #`,
+    /// a flow indicator (in flow context), a document marker, or -- in block
+    /// context -- a continuation line indented less than the block indent + 1.
+    /// Consumes the trailing blanks / breaks, and re-allows a simple key if it
+    /// ended on a line break.
     fn scan_plain_scalar(&mut self) {
-        let min_col = self.indent + 1;
+        let min_col = if self.indent < 0 && self.saw_content {
+            self.col
+        } else {
+            self.indent + 1
+        };
+        self.saw_content = true;
         let mut leading_blanks = false;
         loop {
             if self.at_document_marker() || self.at(0) == b'#' {
@@ -812,15 +1250,11 @@ impl<'a> Lexer<'a> {
             }
             while !self.is_blankz_at(0) {
                 let c = self.at(0);
-                if self.flow != 0
-                    && c == b':'
-                    && matches!(self.at(1), b',' | b'?' | b'[' | b']' | b'{' | b'}')
-                {
-                    // libyaml: "found unexpected ':'" -- it stops here.
-                    return;
-                }
-                if (c == b':' && self.is_blankz_at(1))
-                    || (self.flow != 0 && matches!(c, b',' | b'[' | b']' | b'{' | b'}'))
+                // In a flow collection a `:` before any other character is
+                // content, as in `[a:?b]`, the one scalar `a:?b` to ayaml, where
+                // libyaml stopped with "found unexpected ':'".
+                if (c == b':' && self.is_value_indicator_at())
+                    || (self.flow != 0 && self.is_flow_indicator_at(0))
                 {
                     break;
                 }
@@ -830,21 +1264,72 @@ impl<'a> Lexer<'a> {
             if !(self.is_blank_at(0) || self.is_break_at(0)) {
                 break;
             }
+            // On a continuation line, only leading spaces count toward block
+            // indentation (ayaml counts `take_while(|c| c == ' ')`); a leading
+            // tab has zero spaces of indentation and ends the scalar instead
+            // of swallowing tokens on the next line.
+            let mut indent_spaces: isize = 0;
+            let mut in_indent = false;
             while self.is_blank_at(0) || self.is_break_at(0) {
                 if self.is_blank_at(0) {
+                    if in_indent {
+                        if self.at(0) == b' ' {
+                            indent_spaces += 1;
+                        } else {
+                            in_indent = false;
+                        }
+                    }
                     self.advance();
                 } else {
                     self.skip_line();
                     leading_blanks = true;
+                    indent_spaces = 0;
+                    in_indent = true;
                 }
             }
-            if self.flow == 0 && self.col < min_col {
+            if self.flow == 0
+                && (self.col < min_col
+                    || (leading_blanks
+                        && (indent_spaces < min_col || self.continuation_looks_like_block_start())))
+            {
                 break;
             }
         }
         if leading_blanks {
             self.simple_key_allowed = true;
         }
+    }
+
+    /// Whether a block plain-scalar continuation line starting at `self.i`
+    /// holds a mapping value indicator (`:` followed by blank/break/EOF before
+    /// any ` #` comment), matching ayaml's `looks_like_block_start`. Compat
+    /// continues a plain scalar onto a line starting with a BOM regardless.
+    fn continuation_looks_like_block_start(&self) -> bool {
+        if self.eof() || self.b[self.i..].starts_with("\u{feff}".as_bytes()) {
+            return false;
+        }
+        let mut idx = self.i;
+        let mut prev_blank = idx > 0 && matches!(self.b[idx - 1], b' ' | b'\t');
+        while idx < self.b.len() {
+            match self.b[idx] {
+                b'\n' | b'\r' => break,
+                b'#' if prev_blank => break,
+                b':' if idx + 1 >= self.b.len()
+                    || matches!(self.b[idx + 1], b' ' | b'\t' | b'\n' | b'\r') =>
+                {
+                    return true;
+                }
+                b' ' | b'\t' => {
+                    prev_blank = true;
+                    idx += 1;
+                }
+                _ => {
+                    prev_blank = false;
+                    idx += 1;
+                }
+            }
+        }
+        false
     }
 
     /// `yaml_parser_scan_block_scalar`: the `|` / `>` header (chomping and
@@ -873,19 +1358,33 @@ impl<'a> Lexer<'a> {
             }
         }
         if !self.is_breakz_at(0) {
-            // libyaml: "did not find expected comment or line break" -- it stops.
+            // The parser expects a comment or a line break here; it stops.
             return;
         }
         self.skip_line();
-        let mut content_indent: isize = if increment == 0 {
-            0
+        let mut content_indent: Option<isize> = if increment == 0 {
+            None
         } else if self.indent >= 0 {
-            self.indent + increment
+            Some(self.indent + increment)
         } else {
-            increment
+            Some(increment)
         };
         self.block_scalar_breaks(&mut content_indent);
-        while self.col == content_indent && !self.eof() {
+        let fixed_indent = content_indent.unwrap_or(0);
+        let mut seen_content = false;
+        while self.col == fixed_indent && !self.eof() {
+            // Match ayaml's compat block-scalar termination at column 0:
+            // document markers always end the scalar, a column-0 BOM always
+            // ends it, and a column-0 `#` before any content is a comment
+            // ending an empty root scalar.
+            if fixed_indent == 0
+                && (self.at_document_marker()
+                    || self.b[self.i..].starts_with("\u{feff}".as_bytes())
+                    || (!seen_content && self.at(0) == b'#'))
+            {
+                break;
+            }
+            seen_content = true;
             while !self.is_breakz_at(0) {
                 self.advance();
             }
@@ -895,11 +1394,12 @@ impl<'a> Lexer<'a> {
 
     /// `yaml_parser_scan_block_scalar_breaks`: skip indentation (up to the content
     /// indent once known) and empty lines; on first use, auto-detect the content
-    /// indent from the most-indented leading line.
-    fn block_scalar_breaks(&mut self, content_indent: &mut isize) {
+    /// indent from the most-indented leading line (allowing column 0 for a
+    /// root block scalar where `self.indent < 0`).
+    fn block_scalar_breaks(&mut self, content_indent: &mut Option<isize>) {
         let mut max_indent: isize = 0;
         loop {
-            while (*content_indent == 0 || self.col < *content_indent) && self.at(0) == b' ' {
+            while content_indent.is_none_or(|limit| self.col < limit) && self.at(0) == b' ' {
                 self.advance();
             }
             max_indent = max_indent.max(self.col);
@@ -908,8 +1408,8 @@ impl<'a> Lexer<'a> {
             }
             self.skip_line();
         }
-        if *content_indent == 0 {
-            *content_indent = max_indent.max(self.indent + 1).max(1);
+        if content_indent.is_none() {
+            *content_indent = Some(max_indent.max(self.indent + 1));
         }
     }
 }
@@ -920,9 +1420,9 @@ impl<'a> Lexer<'a> {
 /// [`expansion_within_limit`] to bound YAML alias expansion without materializing a
 /// value. `Copy` (it holds only shared `Cell` refs), so it seeds child nodes freely.
 #[derive(Clone, Copy)]
-struct NodeBudget<'a> {
-    remaining: &'a std::cell::Cell<usize>,
-    exceeded: &'a std::cell::Cell<bool>,
+pub(crate) struct NodeBudget<'a> {
+    pub(crate) remaining: &'a std::cell::Cell<usize>,
+    pub(crate) exceeded: &'a std::cell::Cell<bool>,
 }
 
 impl NodeBudget<'_> {
@@ -1009,627 +1509,5 @@ impl<'de> serde::de::Visitor<'de> for NodeBudget<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The byte prefilters must never change a verdict: compare them with the
-    /// lexer walks they short-circuit, over every string up to length 4 on an
-    /// alphabet of YAML's structural characters.
-    #[test]
-    fn prefilters_agree_with_the_lexer() {
-        fn flow_reference(text: &str, max: usize) -> bool {
-            let mut within = true;
-            Lexer::new(text).run(|tok| match tok {
-                Tok::FlowOpen(depth) if depth > max => {
-                    within = false;
-                    false
-                }
-                _ => true,
-            });
-            within
-        }
-        fn alias_reference(text: &str) -> bool {
-            let mut found = false;
-            Lexer::new(text).run(|tok| {
-                if matches!(tok, Tok::Alias) {
-                    found = true;
-                }
-                !found
-            });
-            found
-        }
-        const ALPHABET: [char; 14] = [
-            'a', ' ', '\n', ':', '-', '[', ']', '{', '}', '*', '&', '#', '\'', '"',
-        ];
-        let mut idx = [0usize; 4];
-        let mut checked = 0usize;
-        for len in 0..=4 {
-            idx.fill(0);
-            loop {
-                let text: String = idx[..len].iter().map(|&i| ALPHABET[i]).collect();
-                for max in [0, 1] {
-                    assert_eq!(
-                        flow_depth_within_limit_with(&text, max),
-                        flow_reference(&text, max),
-                        "{text:?} max={max}"
-                    );
-                }
-                assert_eq!(contains_alias(&text), alias_reference(&text), "{text:?}");
-                let scan = scan_guards_with(&text, 1);
-                assert_eq!(
-                    scan.flow_within_limit(),
-                    flow_reference(&text, 1),
-                    "{text:?}"
-                );
-                if scan.flow_within_limit() {
-                    assert_eq!(scan.has_alias, alias_reference(&text), "{text:?}");
-                }
-                checked += 1;
-                let mut pos = 0;
-                while pos < len {
-                    idx[pos] += 1;
-                    if idx[pos] < ALPHABET.len() {
-                        break;
-                    }
-                    idx[pos] = 0;
-                    pos += 1;
-                }
-                if pos == len {
-                    break;
-                }
-            }
-        }
-        assert!(checked > 40_000, "{checked}");
-    }
-
-    #[test]
-    fn shallow_and_realistic_yaml_passes() {
-        assert!(flow_depth_within_limit(
-            "a: [1, 2, [3, {b: 4}]]\nc:\n  - x\n  - y\n"
-        ));
-        // Plain scalars containing brackets must NOT be counted as flow.
-        assert!(flow_depth_within_limit(&"k: value[0][1]\n".repeat(5000)));
-        // Brackets inside quoted scalars don't count.
-        assert!(flow_depth_within_limit(&"k: \"[[[[[[[[[[\"\n".repeat(5000)));
-    }
-
-    #[test]
-    fn deep_flow_nesting_is_rejected() {
-        let bomb = format!("x: {}{}", "[".repeat(5000), "]".repeat(5000));
-        assert!(!flow_depth_within_limit(&bomb));
-        // With content between the opens (`[1,[1,[1,…`) it still nests.
-        let bomb2 = format!("x: {}1{}", "[1,".repeat(2000), "]".repeat(2000));
-        assert!(!flow_depth_within_limit(&bomb2));
-        // Curly flow maps too.
-        let bomb3 = format!("x: {}1{}", "{a: ".repeat(2000), "}".repeat(2000));
-        assert!(!flow_depth_within_limit(&bomb3));
-    }
-
-    #[test]
-    fn flow_depth_limit_matches_yaml_serdes_recursion_limit() {
-        // The ceiling sits exactly at yaml_serde's recursion limit: the
-        // deepest flow document it can deserialize passes the guard and parses
-        // to the same value as without the guard, and one level deeper is a
-        // document yaml_serde could never deserialize (so the guard adds no
-        // new false reject). A regression to a looser ceiling (1024 before) fails
-        // the second half.
-        let at = MAX_YAML_FLOW_DEPTH;
-        let ok = bomb(at);
-        assert!(flow_depth_within_limit(&ok));
-        let parsed = yaml_serde::from_str::<serde_json::Value>(&ok).unwrap();
-        assert_eq!(crate::Format::Yaml.parse(&ok).unwrap(), parsed);
-        let over = bomb(at + 1);
-        assert!(yaml_serde::from_str::<serde_json::Value>(&over).is_err());
-        assert!(yaml_serde::from_str::<yaml_serde::Value>(&over).is_err());
-        assert!(!flow_depth_within_limit(&over));
-        // Curly flow maps count the same way.
-        let maps = |n: usize| format!("{}1{}", "{a: ".repeat(n), "}".repeat(n));
-        assert!(yaml_serde::from_str::<serde_json::Value>(&maps(at)).is_ok());
-        assert!(flow_depth_within_limit(&maps(at)));
-        assert!(yaml_serde::from_str::<serde_json::Value>(&maps(at + 1)).is_err());
-        assert!(!flow_depth_within_limit(&maps(at + 1)));
-    }
-
-    #[test]
-    fn contains_alias_detects_aliases_not_globs() {
-        assert!(contains_alias("x: *anchor\n"));
-        assert!(contains_alias("  - <<: *base\n"));
-        assert!(contains_alias("k:\n  - *a\n  - *a\n"));
-        // A quoted glob is not an alias.
-        assert!(!contains_alias("paths:\n  - \"**/*.rs\"\n"));
-        assert!(!contains_alias("p: '*.rs'\n"));
-        // Multiplication (space after `*`) and comments are not aliases.
-        assert!(!contains_alias("expr: 2 * 3\n"));
-        assert!(!contains_alias("# a comment mentioning *stars\n"));
-        assert!(!contains_alias("plain: value\nother: 42\n"));
-    }
-
-    #[test]
-    fn alias_hidden_behind_plain_scalar_quote_is_still_detected() {
-        // A plain scalar containing a quote is valid, extremely common YAML. The
-        // alias detector must not treat that quote as a string delimiter and skip
-        // past a real `*alias` after it -- doing so would bypass the budget pass and
-        // re-open the alias-bomb DoS. Both quote flavors, both "unclosed to EOF" and
-        // "a later quote pairs across the alias" shapes.
-        let cases = [
-            "desc: it's fine\nanchor: &a [1, 2, 3]\nuse: *a\n",
-            "size: 12\" wide\nanchor: &a [1, 2, 3]\nuse: *a\n",
-            "a: it's\nb: &x [1]\nc: *x\nd: 'closed'\n",
-            "a: 12\" x\nb: &x [1]\nc: *x\ntail: \"y\"\n",
-        ];
-        for case in cases {
-            // Sanity: each case is genuinely parseable YAML (so the bomb is real).
-            let parsed: Result<yaml_serde::Value, _> = yaml_serde::from_str(case);
-            assert!(parsed.is_ok(), "case must be valid YAML: {case:?}");
-            assert!(
-                contains_alias(case),
-                "alias must not be hidden behind a plain-scalar quote: {case:?}"
-            );
-        }
-        // A GENUINE quoted scalar containing `*` is correctly skipped (no alias).
-        assert!(!contains_alias("pattern: \"*.rs\"\nother: '*.md'\n"));
-        assert!(!contains_alias("- \"a*b\"\n- '*'\n"));
-        // A genuine quoted scalar AFTER an anchor/tag is still recognized (skipped).
-        assert!(!contains_alias("k: &a \"*.rs\"\n"));
-        assert!(!contains_alias("k: !!str '*.md'\n"));
-        // But a real alias that references an anchored node is still detected.
-        assert!(contains_alias("base: &b [1]\nuse: *b\n"));
-        // End-to-end: a real bomb hidden behind an innocuous apostrophe line must be
-        // rejected (previously slipped through the short-circuit).
-        let anchor: String = (0..200).map(|_| "0,".to_string()).collect();
-        let refs: String = (0..500).map(|_| "  - *a\n".to_string()).collect();
-        let hidden = format!("desc: it's fine\nanchor: &a [{anchor}]\nrefs:\n{refs}");
-        assert!(
-            !expansion_within_limit_with(&hidden, 10_000 * YAML_NODE_COST),
-            "alias bomb hidden behind a plain-scalar quote must still be rejected"
-        );
-    }
-
-    #[test]
-    fn flow_bomb_hidden_behind_plain_scalar_quote_is_still_rejected() {
-        // A mid-plain-scalar quote must not let a deep flow collection on a later
-        // line escape the depth count. `lead: it's` opens a bogus quote region in a
-        // naive scanner that would swallow the `deep: [[[[...` bomb below it.
-        let bomb = format!(
-            "lead: it's\ndeep: {}1{}\n",
-            "[".repeat(4000),
-            "]".repeat(4000)
-        );
-        assert!(
-            !flow_depth_within_limit(&bomb),
-            "flow bomb after a mid-scalar quote must still be rejected"
-        );
-        let bomb2 = format!(
-            "lead: 12\" x\ndeep: {}1{}\n",
-            "[".repeat(4000),
-            "]".repeat(4000)
-        );
-        assert!(!flow_depth_within_limit(&bomb2));
-        // A genuine quoted scalar full of brackets must still NOT false-reject.
-        assert!(flow_depth_within_limit(
-            &"re: \"[[[[[[[[[[[[[[[[[[[[\"\n".repeat(3000)
-        ));
-        assert!(flow_depth_within_limit(&"re: '[[[[[[[[[[' \n".repeat(3000)));
-        // Anchored / tagged quoted scalars full of brackets must NOT false-reject
-        // (the quote still opens at a node position after `&a` / `!!str`).
-        assert!(flow_depth_within_limit(
-            &"k: &a \"[[[[[[[[[[\"\n".repeat(2000)
-        ));
-        assert!(flow_depth_within_limit(
-            &"k: !!str \"[[[[[[[[[[\"\n".repeat(2000)
-        ));
-        // But an anchored FLOW bomb is still caught.
-        let anchored = format!("k: &a {}1{}\n", "[".repeat(4000), "]".repeat(4000));
-        assert!(!flow_depth_within_limit(&anchored));
-    }
-
-    /// `true` when the REAL parser (libyaml-rs via `yaml_serde`) sees nesting past
-    /// its 128-level recursion limit -- i.e. the fixture's bracket run is genuine
-    /// structure, not text hidden inside a scalar or comment.
-    fn libyaml_sees_deep_nesting(doc: &str) -> bool {
-        yaml_serde::from_str::<yaml_serde::Value>(doc)
-            .err()
-            .is_some_and(|e| e.to_string().contains("recursion limit"))
-    }
-
-    /// `true` when the bracket run itself is what pushes the real parser past its
-    /// recursion limit: `deep` trips it and the same document with a one-level
-    /// `shallow` bomb does not. A self-referencing alias (`&a` anchoring a node
-    /// that contains `*a`) trips the limit with no nesting at all, so the bare
-    /// [`libyaml_sees_deep_nesting`] verdict is not proof of a flow bomb.
-    fn libyaml_bomb_causes_deep_nesting(deep: &str, shallow: &str) -> bool {
-        libyaml_sees_deep_nesting(deep) && !libyaml_sees_deep_nesting(shallow)
-    }
-
-    #[test]
-    fn self_referencing_alias_is_not_mistaken_for_a_flow_bomb() {
-        // Proptest counterexample (windows CI): `&a` anchors a mapping holding
-        // `*a`, so libyaml reports "recursion limit" at any bracket depth. The
-        // brackets sit inside a double-quoted scalar, which the scanner rightly
-        // skips; the oracle must not blame it for the alias recursion.
-        let doc = |b: &str| format!("&a \n*a : \"\n{b}\nc: \"\"\n");
-        let (deep, shallow) = (doc(&bomb(300)), doc(&bomb(1)));
-        assert!(libyaml_sees_deep_nesting(&deep));
-        assert!(libyaml_sees_deep_nesting(&shallow));
-        assert!(!libyaml_bomb_causes_deep_nesting(&deep, &shallow));
-        assert!(flow_depth_within_limit_with(&deep, 200));
-    }
-
-    /// `true` when the REAL parser sees a genuine alias token (an undefined
-    /// `*undefined_zz` reference is reported as an unknown anchor).
-    fn libyaml_sees_alias(doc: &str) -> bool {
-        yaml_serde::from_str::<yaml_serde::Value>(doc)
-            .err()
-            .is_some_and(|e| e.to_string().contains("unknown anchor"))
-    }
-
-    fn bomb(n: usize) -> String {
-        format!("{}1{}", "[".repeat(n), "]".repeat(n))
-    }
-
-    #[test]
-    fn flow_bomb_hidden_by_a_lexer_desync_is_still_rejected() {
-        // GATE for the scanner's lexer parity with libyaml. Each fixture hides a
-        // deep flow collection behind a construct a naive scanner mis-lexes into
-        // a quoted scalar running past the bomb. Each is probed against the real
-        // parser so the bomb is proven to be structure libyaml actually nests.
-        let n = MAX_YAML_FLOW_DEPTH + 76;
-        let b = bomb(n);
-        let fixtures = [
-            // `#` comment inside a flow collection (a `"` in it is comment text).
-            ("flow-comment", format!("b: [ #\"\n{b}\n ]\n")),
-            // `#` right at a flow token start is a comment too in libyaml.
-            ("flow-comment-no-space", format!("b: [#\"\n{b}\n ]\n")),
-            // A block scalar line starting with `"` is content, not a string.
-            ("block-scalar", format!("s: |\n  \"\nb: {b}\nc: \"\"\n")),
-            ("folded-chomp", format!("s: >-\n  \"\nb: {b}\nc: \"\"\n")),
-            ("explicit-indent", format!("s: |2\n  \"\nb: {b}\nc: \"\"\n")),
-            (
-                "block-in-seq-map",
-                format!("- k: |\n    \"\n  b: {b}\n  c: \"\"\n"),
-            ),
-            // A plain scalar CONTINUATION line starting with `"` is content.
-            (
-                "plain-continuation",
-                format!("k: some text\n  \"more\nb: {b}\nz: \"x\"\n"),
-            ),
-            // A `"` mid-plain-scalar inside a flow collection is content.
-            ("flow-mid-plain", format!("a: [x\"y, {b}, z\"w]\n")),
-            // `-"` / `?"` / `:"` with no space are plain scalars, not indicators.
-            ("dash-quote", format!("a: -\"\nb: {b}\nc: \"\"\n")),
-            ("colon-quote", format!("a: x:\"\nb: {b}\nc: \"\"\n")),
-            // NEL / LS are line breaks to libyaml, ending a comment.
-            ("nel-ends-comment", format!("# c \"\u{85}b: {b}\nc: \"\"\n")),
-            (
-                "ls-ends-comment",
-                format!("# c \"\u{2028}b: {b}\nc: \"\"\n"),
-            ),
-            // A `#` WITHOUT preceding space is plain-scalar content (not a comment).
-            ("hash-in-plain", format!("a: b#c\nb: {b}\n")),
-            // Single-quoted `''` escape does not end the scalar early.
-            ("single-quote-escape", format!("a: 'it''s'\nb: {b}\n")),
-        ];
-        for (name, doc) in &fixtures {
-            assert!(
-                libyaml_sees_deep_nesting(doc),
-                "{name}: fixture must nest for real in libyaml"
-            );
-            assert!(
-                !flow_depth_within_limit(doc),
-                "{name}: the scanner must see the hidden flow bomb"
-            );
-        }
-    }
-
-    #[test]
-    fn scalar_and_comment_contents_never_false_reject() {
-        // The other half of parity: brackets / quotes inside genuine scalars and
-        // comments are not structure, so ordinary YAML must still pass.
-        let deep = "[".repeat(MAX_YAML_FLOW_DEPTH + 50);
-        let ok = [
-            format!("s: |\n  {deep}\n  \"\nt: 1\n"),
-            format!("s: >+\n  {deep}\n\nt: 1\n"),
-            format!("- k: |\n    {deep}\n  j: 2\n"),
-            format!("a: '{deep}'\nb: 'it''s {deep}'\n"),
-            format!("a: \"\\\"{deep}\"\n"),
-            format!("# {deep}\nk: v # {deep}\n"),
-            format!("k: !!str \"{deep}\"\nj: &a \"{deep}\"\n"),
-            format!("k: value{deep}\n"),
-            format!("k: [a, \"{deep}\", '{deep}']\n"),
-        ];
-        for doc in &ok {
-            assert!(
-                yaml_serde::from_str::<yaml_serde::Value>(doc).is_ok(),
-                "fixture must be valid YAML: {doc:?}"
-            );
-            assert!(flow_depth_within_limit(doc), "false reject: {doc:?}");
-        }
-    }
-
-    #[test]
-    fn alias_hidden_by_a_lexer_desync_is_still_detected() {
-        // The alias short-circuit must never miss a real `*alias`: a missed one
-        // skips the expansion budget and re-opens the alias bomb (a block-scalar
-        // line starting with `"` hid 50 000 `*a` refs -> 1.6 GB, 29 s).
-        let fixtures = [
-            "s: |\n  \"\nb: [*undefined_zz]\nc: \"\"\n",
-            "b: [ #\"\n*undefined_zz ]\nc: \"\"\n",
-            "k: some text\n  \"more\nb: *undefined_zz\nz: \"x\"\n",
-            "a: [x\"y, *undefined_zz, z\"w]\n",
-            "a: -\"\nb: *undefined_zz\nc: \"\"\n",
-            "# c \"\u{85}b: *undefined_zz\nc: \"\"\n",
-            "- k: >\n    \"\n  b: *undefined_zz\n  c: \"\"\n",
-        ];
-        for doc in fixtures {
-            assert!(
-                libyaml_sees_alias(doc),
-                "fixture must hold a real alias: {doc:?}"
-            );
-            assert!(contains_alias(doc), "alias must be detected: {doc:?}");
-        }
-        // End to end: the reported billion-laughs shape is rejected.
-        let anchor = "1,".repeat(1000);
-        let refs = "*a,".repeat(50);
-        let doc = format!("a: &a [{anchor}]\ns: |\n  \"\nb: [{refs}]\nc: \"\"\n");
-        assert!(!expansion_within_limit_with(&doc, 10_000 * YAML_NODE_COST));
-    }
-
-    #[test]
-    fn leading_bom_does_not_desync_the_line_one_column() {
-        // Regression: the lexer stripped a leading BOM without advancing the
-        // column, but libyaml-rs (UTF-8 encoding set explicitly by yaml_serde)
-        // skips it as a column-0 character, so `\u{feff}---` is NOT a document
-        // marker to libyaml. The off-by-one hid everything after it inside a
-        // phantom single-quoted scalar: a 60 000-deep flow bomb passed the guard
-        // (7.7 s in libyaml), and an alias bomb skipped the expansion budget
-        // (3.5 GB). Reachable through config / `extends:` / `suggest` bodies,
-        // which are guarded on the raw text (`Format::parse` strips BOMs first).
-        let b = bomb(MAX_YAML_FLOW_DEPTH + 76);
-        for boms in ["\u{feff}", "\u{feff}\u{feff}"] {
-            let flow = format!("{boms}--- 'x: {b}\n'\n");
-            assert!(libyaml_sees_deep_nesting(&flow), "{boms:?}: real nesting");
-            assert!(
-                !flow_depth_within_limit(&flow),
-                "{boms:?}: hidden flow bomb"
-            );
-            let alias = format!("{boms}--- 'x: *undefined_zz\n'\n");
-            assert!(libyaml_sees_alias(&alias), "{boms:?}: real alias");
-            assert!(contains_alias(&alias), "{boms:?}: hidden alias");
-        }
-        // The reported alias-bomb shape, end to end.
-        let anchor = "1,".repeat(1000);
-        let refs = "*a,".repeat(50);
-        let doc = format!(
-            "\u{feff}--- 'k: {{a: &a [{anchor}], b: [{refs}], c: \"{{{{env.HOME}}}}\"}}\n'\n"
-        );
-        assert!(!expansion_within_limit_with(&doc, 10_000 * YAML_NODE_COST));
-        // A BOM before an ordinary document still scans like the document.
-        assert!(flow_depth_within_limit("\u{feff}---\na: [1, [2]]\n"));
-        assert!(!contains_alias("\u{feff}---\na: '*x'\n"));
-    }
-
-    /// The body of the differential parity property (see
-    /// [`scanner_never_misses_what_libyaml_sees`]), shared by its BOM variant.
-    fn check_parity(prefix: &str, sep: &str) -> Result<(), proptest::test_runner::TestCaseError> {
-        let deep = format!("{prefix}{sep}{}\nc: \"\"\n", bomb(300));
-        let shallow = format!("{prefix}{sep}{}\nc: \"\"\n", bomb(1));
-        if libyaml_bomb_causes_deep_nesting(&deep, &shallow) {
-            proptest::prop_assert!(
-                !flow_depth_within_limit_with(&deep, 200),
-                "scanner missed a real flow bomb: {deep:?}"
-            );
-        }
-        let alias = format!("{prefix}{sep}*undefined_zz\nc: \"\"\n");
-        if libyaml_sees_alias(&alias) {
-            proptest::prop_assert!(contains_alias(&alias), "missed alias: {alias:?}");
-        }
-        Ok(())
-    }
-
-    const PARITY_ALPHABET: &[&str] = &[
-        "\"",
-        "'",
-        "''",
-        "#",
-        " #",
-        " ",
-        "\n",
-        "  ",
-        "|",
-        ">",
-        "|2",
-        ">-",
-        "-",
-        "- ",
-        "?",
-        "? ",
-        ":",
-        ": ",
-        "k: ",
-        "x",
-        "[",
-        "]",
-        "{",
-        "}",
-        ",",
-        "&a ",
-        "!t ",
-        "*a ",
-        "\\",
-        "\t",
-        "\u{85}",
-        "\r\n",
-        "---\n",
-        "a#b",
-        "k: |\n  ",
-        "- k: |\n    ",
-    ];
-    const PARITY_SEPS: &[&str] = &["\n", " ", "\n  ", ", ", "\nb: "];
-
-    proptest::proptest! {
-        /// Differential parity against the real parser: whatever adversarial
-        /// prefix precedes a deep flow bomb, if libyaml nests it the scanner must
-        /// see it; and whatever precedes an alias, if libyaml resolves it as an
-        /// alias token the short-circuit must report one.
-        #[test]
-        fn scanner_never_misses_what_libyaml_sees(
-            prefix in proptest::collection::vec(
-                proptest::sample::select(PARITY_ALPHABET), 0..14,
-            ),
-            sep in proptest::sample::select(PARITY_SEPS),
-        ) {
-            check_parity(&prefix.concat(), sep)?;
-        }
-
-        /// The same parity behind one or two leading BOMs, with the document
-        /// markers and quotes that a line-1 column desync turns into hiding
-        /// places (a BOM can also follow a line break, so the alphabet has it).
-        #[test]
-        fn scanner_never_misses_what_libyaml_sees_with_bom(
-            boms in 1usize..3,
-            prefix in proptest::collection::vec(
-                proptest::sample::select(
-                    [PARITY_ALPHABET, &["---", "--- ", "--- '", "...", "\u{feff}", "%"]].concat()
-                ),
-                0..14,
-            ),
-            sep in proptest::sample::select(PARITY_SEPS),
-        ) {
-            check_parity(&format!("{}{}", "\u{feff}".repeat(boms), prefix.concat()), sep)?;
-        }
-    }
-
-    #[test]
-    fn alias_expansion_is_bounded() {
-        // Uses a SMALL budget so the counting/bail logic is exercised fast (the
-        // production ceiling is validated by the compile-time upper-bound assert).
-        // Single-level bomb: one 200-element anchor referenced 500 times -> 100k
-        // nodes, well over a 10k budget -> rejected.
-        let anchor: String = (0..200).map(|_| "0,".to_string()).collect();
-        let refs: String = (0..500).map(|_| "  - *a\n".to_string()).collect();
-        let bomb = format!("anchor: &a [{anchor}]\nrefs:\n{refs}");
-        assert!(
-            !expansion_within_limit_with(&bomb, 10_000 * YAML_NODE_COST),
-            "single-level alias bomb must be rejected"
-        );
-        // Merge-key (`<<: *a`) is the same materialization path -> also rejected.
-        let merge: String = (0..500).map(|_| "  - <<: *a\n".to_string()).collect();
-        let merge_bomb = format!(
-            "anchor: &a {{a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 0, j: 0}}\nrefs:\n{merge}"
-        );
-        assert!(
-            !expansion_within_limit_with(&merge_bomb, 1_000 * YAML_NODE_COST),
-            "merge-key alias bomb must be rejected"
-        );
-        // Legit DRY alias use stays well under budget.
-        let mut dry = String::from("d: &d {a: 1, b: 2, c: 3}\nitems:\n");
-        for _ in 0..50 {
-            dry.push_str("  - <<: *d\n    n: 1\n");
-        }
-        assert!(
-            expansion_within_limit_with(&dry, 10_000 * YAML_NODE_COST),
-            "legit DRY alias bundle must pass"
-        );
-        // Alias-free text short-circuits (never even parses here) -> always within.
-        assert!(expansion_within_limit_with(&"k: v\n".repeat(100_000), 10));
-        // A quoted glob is not an alias -> short-circuits, passes.
-        assert!(expansion_within_limit_with("paths:\n  - \"**/*.rs\"\n", 5));
-    }
-
-    #[test]
-    fn alias_expansion_budget_is_charged_in_bytes() {
-        // Regression: the budget counted NODES, so one big anchored scalar
-        // replayed N times cost N, not N x its size. A 1 MB scalar x 4000 refs
-        // (4000 nodes) passed and the real parse copied 4 GB (3.8 GB peak RSS) on
-        // both the Value config path and the structured-query path. Production
-        // budget, the reported shape (scaled to 3000 refs, still 3 GB of copies).
-        let big = format!(
-            "a: &a \"{}\"\nb: [{}]\n",
-            "x".repeat(1_000_000),
-            "*a,".repeat(3000)
-        );
-        assert!(!expansion_within_limit(&big));
-        assert!(!scan_guards(&big).expansion_within_limit(&big));
-        // The same scalar replayed a handful of times is fine.
-        let few = format!("a: &a \"{}\"\nb: [*a, *a, *a]\n", "x".repeat(1_000_000));
-        assert!(expansion_within_limit(&few));
-        assert!(scan_guards(&few).expansion_within_limit(&few));
-        // Mechanism, small budget: keys and tag names are charged too.
-        let s = "y".repeat(1000);
-        let key = format!("a: &a {{\"{s}\": 1}}\nb: [{}]\n", "*a,".repeat(200));
-        assert!(!expansion_within_limit_with(&key, 300_000));
-        let tag = format!("a: &a !{s} 1\nb: [{}]\n", "*a,".repeat(200));
-        assert!(!expansion_within_limit_with(&tag, 300_000));
-    }
-
-    #[test]
-    fn map_heavy_alias_bomb_is_rejected_at_the_production_budget() {
-        // Regression: 8M nodes was too loose for map-heavy content (~235 B/node):
-        // an 18.5 KB `[{k: v} x 500]` anchor x 5000 refs passed and parsed for
-        // 4.9 s / 1.76 GB. The byte budget cuts it off at ~1M nodes.
-        let doc = format!(
-            "a: &a [{}]\nb: [{}]\n",
-            "{k: v},".repeat(500),
-            "*a,".repeat(5000)
-        );
-        assert!(!expansion_within_limit(&doc));
-        let scan = scan_guards(&doc);
-        assert!(scan.flow_within_limit());
-        assert!(!scan.expansion_within_limit(&doc));
-    }
-
-    #[test]
-    fn realistic_anchor_heavy_yaml_passes_with_a_wide_margin() {
-        // The other half: real alias use must keep a big margin under the budget.
-        // Shaped after the heaviest real file measured (GitLab's
-        // `rules.gitlab-ci.yml`: ~1100 aliases into rule lists, ~4 MB by the
-        // budget's estimate) plus docker-compose `x-` anchors with `<<:` merges:
-        // 65K expanded nodes + 1.3 MB of scalar copies (~18 MB estimated, 12 MB
-        // real peak RSS), ~4.5x that file -- and it must pass a budget 10x
-        // TIGHTER than production.
-        let mut doc = String::from("x-common: &common\n  restart: unless-stopped\n");
-        doc.push_str("  environment: &env\n");
-        doc.extend(
-            (0..40).map(|i| format!("    VAR_{i}: \"value-{i}-with-a-realistic-length\"\n")),
-        );
-        doc.push_str("  logging: {driver: json-file, options: {max-size: 10m}}\n");
-        doc.push_str(".patterns:\n  code: &code\n");
-        doc.extend((0..5).map(|p| format!("    - \"{{app,lib,ee/app,ee/lib}}/**/*-{p}.rb\"\n")));
-        doc.push_str(".rules:\n");
-        for r in 0..300 {
-            doc.push_str("  rules-");
-            doc.push_str(&r.to_string());
-            doc.push_str(": &rules-");
-            doc.push_str(&r.to_string());
-            doc.push('\n');
-            doc.extend((0..3).map(|k| {
-                format!(
-                    "    - if: '$CI_MERGE_REQUEST_LABELS =~ /pipeline:run-{r}-{k}/ && \
-                     $CI_PIPELINE_SOURCE == \"merge_request_event\"'\n      \
-                     changes: *code\n      when: on_success\n"
-                )
-            }));
-        }
-        doc.push_str("services:\n");
-        doc.extend((0..60).map(|s| {
-            format!(
-                "  svc-{s}:\n    <<: *common\n    image: \"registry.example.com/svc-{s}:1.2.3\"\n    \
-                 environment:\n      <<: *env\n      SVC: \"{s}\"\n"
-            )
-        }));
-        doc.push_str("jobs:\n");
-        doc.extend((0..1000).map(|j| {
-            format!(
-                "  job-{j}:\n    script: [\"make test-{j}\"]\n    rules: *rules-{}\n",
-                j % 300
-            )
-        }));
-        assert!(contains_alias(&doc));
-        assert!(yaml_serde::from_str::<yaml_serde::Value>(&doc).is_ok());
-        assert!(expansion_within_limit_with(
-            &doc,
-            MAX_YAML_EXPANSION_BYTES / 10
-        ));
-        assert!(expansion_within_limit(&doc));
-    }
-}
+#[path = "yaml_depth_tests.rs"]
+mod tests;

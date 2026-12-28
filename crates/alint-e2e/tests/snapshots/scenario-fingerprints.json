@@ -102,6 +102,12 @@
     "fingerprint": "05d0e29d1ac7de163c313c62f7b206a27eb8dad9297e068b6eb03d96a20dfc44"
   },
   {
+    "scenario": "check/changed/changed_key_parity_unrelated_skips.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/fr.json",
+    "fingerprint": "05d0e29d1ac7de163c313c62f7b206a27eb8dad9297e068b6eb03d96a20dfc44"
+  },
+  {
     "scenario": "check/changed/changed_max_files_per_directory_counts_unchanged_files.yml",
     "rule_id": "dir-size",
     "path": "dir",
@@ -279,7 +285,7 @@
     "scenario": "check/content/markdown_images_have_alt_fail.yml",
     "rule_id": "image-alt",
     "path": "README.md",
-    "fingerprint": "3db84413db0268cdd86d9a67804ed94abe3a20e863e9bd8f5df41833123c8977"
+    "fingerprint": "ab38ec13f96705166233730884846fd2c1fb8ffdc79cf75894aa7eee511326b3"
   },
   {
     "scenario": "check/content/markdown_no_duplicate_headings_fail.yml",
@@ -400,6 +406,174 @@
     "rule_id": "valid-spdx",
     "path": "src/lib.rs",
     "fingerprint": "c12856a9e55a7bd5fc3ac13fcc60b3fc8ac790800da8a77019055b5e91700fbb"
+  },
+  {
+    "scenario": "check/cross_file/constraint_equal_field_fail.yml",
+    "rule_id": "alias-names-its-target",
+    "path": "exports.json",
+    "fingerprint": "93eb1367417d1ca5b5475094afaf003b6ae5baab9264d98b14842a106dcf5861"
+  },
+  {
+    "scenario": "check/cross_file/constraint_equal_source_fail.yml",
+    "rule_id": "node-matches-nvmrc",
+    "path": "apps/site/package.json",
+    "fingerprint": "5d3fbcab006926996472c0a4052f1857803a0bbc28071d2fd11e4c53cae4c4bb"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_fail.yml",
+    "rule_id": "locales-match-english",
+    "path": "messages.json",
+    "fingerprint": "3276f8d8ebba9139d48cbad04c0dcc674fa50e04588373f2dca21fbb3281ab94"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_fail.yml",
+    "rule_id": "locales-match-english",
+    "path": "messages.json",
+    "fingerprint": "ba610a24b7364f9b0d3b743fc4af61ac40226590281561f2cb9a9b5f732130d4"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_fail.yml",
+    "rule_id": "locales-within-english",
+    "path": "messages.json",
+    "fingerprint": "a076dadaabdc82109ac0fa4cd6f49aa1ba6b98338adcbff80a74496514e93c67"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_fail.yml",
+    "rule_id": "pseudo-locale-apart",
+    "path": "messages.json",
+    "fingerprint": "0485514d0b504865e62592d614d88e312418ef17c37d9819a05532027947d5e7"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_fail.yml",
+    "rule_id": "pseudo-locale-apart",
+    "path": "messages.json",
+    "fingerprint": "743d539710818217628718208289134308722f08b11f8ea9c23eddbe10b8be93"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_fail.yml",
+    "rule_id": "pseudo-locale-apart",
+    "path": "messages.json",
+    "fingerprint": "f663be07ce8e26b9d1b915e538cbc3e4568999e76448e8cc30576e5ac8a32ba9"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_group_by_path_fail.yml",
+    "rule_id": "files-match-english",
+    "path": "locales/de.json",
+    "fingerprint": "9163a67ca01ca4fe4f21592e6c1365a7cb1bf9518c8b81493c25bc9a86869d76"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_group_by_path_fail.yml",
+    "rule_id": "files-match-english",
+    "path": "locales/de.json",
+    "fingerprint": "b4ee7b05324ef71a067a0b6c9ce76609c7e5af7327af685f90f4d1c75e58e723"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_group_by_path_fail.yml",
+    "rule_id": "files-match-english",
+    "path": "locales/fr.json",
+    "fingerprint": "4206db28eb732cd1240e3f698981800266cd57eff87019e4278a306f9d9285d6"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_groups_fail.yml",
+    "rule_id": "every-locale-ships",
+    "path": null,
+    "fingerprint": "8202149bc383a038af19b63b321afca1c717325fefaf481d5688e89d974d4a2e"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_groups_fail.yml",
+    "rule_id": "every-locale-ships",
+    "path": null,
+    "fingerprint": "fd74fd9809dfbac85823a67a9d58c4fd9a624ad0a512b750ee585520e98a0e46"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_plurals_fail.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/pl.yml",
+    "fingerprint": "65bb2abec0fe598a2c9e74b8530e71d3a9e7c75514cb80be1c08974499f4744f"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_plurals_fail.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/pl.yml",
+    "fingerprint": "a4be63e019ca8d8ad9011827d89a190d5db7b43942176602d172c00980753f4d"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_relation_fail.yml",
+    "rule_id": "approved-dependencies",
+    "path": "packages/web/package.json",
+    "fingerprint": "2bda17418affeb510d3f7c4a326b5472c51cde0da2e10adb8eee0a834f9508c5"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_relation_fail.yml",
+    "rule_id": "no-banned-dependencies",
+    "path": "packages/web/package.json",
+    "fingerprint": "061bde70c4e69e3829a6a2e0d000fbdd45793242954fb1e2f10ce8fdab02c4ad"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_relation_fail.yml",
+    "rule_id": "scripts-match-the-template",
+    "path": "packages/api/package.json",
+    "fingerprint": "415aa2019a66fad425382a811ba0439e197c2d62b88ba5d6fb6ae07e65fa5886"
+  },
+  {
+    "scenario": "check/cross_file/constraint_set_relation_fail.yml",
+    "rule_id": "scripts-match-the-template",
+    "path": "packages/api/package.json",
+    "fingerprint": "77efecdae1d9b75cd69efa7546e4e72db0d992a026b4bc4dea4886ec198c9e32"
+  },
+  {
+    "scenario": "check/cross_file/constraint_shapes_fail.yml",
+    "rule_id": "crate-names-unique",
+    "path": "crates/b/Cargo.toml",
+    "fingerprint": "3f3b5bf0b30dbaf6d550e0dbc2fb010cebc3de501495e012ef6b3cc462ee28d9"
+  },
+  {
+    "scenario": "check/cross_file/constraint_shapes_fail.yml",
+    "rule_id": "notes-unique",
+    "path": "notes/fr/a.txt",
+    "fingerprint": "19bd49eb9dfb031309b39a493ede2633f8af932dce5b8f78647dc4ecb55ec0be"
+  },
+  {
+    "scenario": "check/cross_file/constraint_shapes_fail.yml",
+    "rule_id": "ranges-match-pins",
+    "path": "packages/api/package.json",
+    "fingerprint": "3d154ed412a2da7a1bb6e7cd5b9845d91e7adb2866fff20fa1f1872781a6af7b"
+  },
+  {
+    "scenario": "check/cross_file/constraint_shapes_fail.yml",
+    "rule_id": "ranges-match-pins",
+    "path": "packages/lib/package.json",
+    "fingerprint": "15e5644cfc542abd6dfd55cedc51e35e4fd91a4250f7040b532b28759a04fbcd"
+  },
+  {
+    "scenario": "check/cross_file/constraint_shapes_fail.yml",
+    "rule_id": "vetted-ranges-agree",
+    "path": "packages/lib/package.json",
+    "fingerprint": "ab70c78242eaf3f42749a746040b96c226f65ea93ffb8d835cc0d028a5834f00"
+  },
+  {
+    "scenario": "check/cross_file/constraint_shapes_fail.yml",
+    "rule_id": "vetted-ranges-agree",
+    "path": "packages/web/package.json",
+    "fingerprint": "b828ac72e7f6d2dfb91dcfb1d261e45fa3638e5e64cc40aa49c88ef755a9c296"
+  },
+  {
+    "scenario": "check/cross_file/constraint_unique_determines_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/app/package.json",
+    "fingerprint": "679c6c54e867c4a7f0fbecc0a9675430fd955f7ca5664d991797a201c0479f7c"
+  },
+  {
+    "scenario": "check/cross_file/constraint_unique_determines_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/legacy/package.json",
+    "fingerprint": "379645bf76e161d3e18dc0f118775aecd502f6778909122801bac5c6bc782c3a"
+  },
+  {
+    "scenario": "check/cross_file/constraint_unique_fail.yml",
+    "rule_id": "names-unique",
+    "path": "packages/b/package.json",
+    "fingerprint": "4e2777e05efac38051c4ab73c7e7c729bd48d6bbfc6317caf963995f85692ad3"
   },
   {
     "scenario": "check/cross_file/cross_file_dotenv_app_version_drift_fail.yml",
@@ -540,6 +714,12 @@
     "fingerprint": "fbfe8bb94373a23a726f19afc231a6a840988f2308c7c99cf6636f4d83865560"
   },
   {
+    "scenario": "check/cross_file/file_graph_nested_derive_target_dollar_in_a_name.yml",
+    "rule_id": "license-has-notice",
+    "path": "licenses/a$1/lucene-LICENSE.txt",
+    "fingerprint": "915141b3ae77c154248019660811e3878e7f2d37a1936542c68144a07599c1ef"
+  },
+  {
     "scenario": "check/cross_file/file_graph_no_dangling_fail.yml",
     "rule_id": "docs-links-resolve",
     "path": "docs/a.md",
@@ -582,10 +762,34 @@
     "fingerprint": "22848d1fe6207492f3f85640b54346f31a9449300ad81143b54df74407ad849d"
   },
   {
+    "scenario": "check/cross_file/for_each_nested_twice_message_token_spelled_in_a_name.yml",
+    "rule_id": "package-readme",
+    "path": "packages/x{stem}",
+    "fingerprint": "d7135392af5d9fff8d2ae42173aa5dd378ab57eceb7eae9043d9d4db8784c14d"
+  },
+  {
     "scenario": "check/cross_file/key_parity_android_fires.yml",
     "rule_id": "android-strings-match",
     "path": "values-fr/strings.xml",
     "fingerprint": "b403e8d0ba13b462b51326ec06824611b0b084804bd10f2c0662adc37b57b27f"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_empty_peer_fires.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/fr.json",
+    "fingerprint": "da07bba5ccf347ae3fd2f705478588f6da9ad009fbe49524bbd924b3e31bcec1"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_empty_peer_fires.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/fr.json",
+    "fingerprint": "f543ebc2a43049d0bc3928ada039a597b3265331b3a71ce34a54b3cfa52a248f"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_env_ignored_peer_fires.yml",
+    "rule_id": "env-keys-match-example",
+    "path": ".env",
+    "fingerprint": "4a892ca99b6d45f04907101ab26f11f07eab90be1218ac349d71f24ee01f50be"
   },
   {
     "scenario": "check/cross_file/key_parity_fires.yml",
@@ -594,10 +798,124 @@
     "fingerprint": "05d0e29d1ac7de163c313c62f7b206a27eb8dad9297e068b6eb03d96a20dfc44"
   },
   {
+    "scenario": "check/cross_file/key_parity_ignored_keys_empty_peer_fires.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/fr.json",
+    "fingerprint": "da07bba5ccf347ae3fd2f705478588f6da9ad009fbe49524bbd924b3e31bcec1"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_ignored_keys_empty_peer_fires.yml",
+    "rule_id": "locales-match-english",
+    "path": "locales/fr.json",
+    "fingerprint": "f543ebc2a43049d0bc3928ada039a597b3265331b3a71ce34a54b3cfa52a248f"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_ini_fires.yml",
+    "rule_id": "ini-parity",
+    "path": "conf/production.ini",
+    "fingerprint": "958a03f11bb8838ef5dd43d35316d1872f188435d5a2fd6127f75fad92ce571c"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_every_matching_has_fires.yml",
+    "rule_id": "package-locale-parity",
+    "path": "packages/ui/locales/de.json",
+    "fingerprint": "3fd6f06b0b02c6e496af2097b9b591284709906a3efffb5550391a6a7adb3922"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_for_each_dir_fires.yml",
+    "rule_id": "app-locale-parity",
+    "path": "apps/web/fr.json",
+    "fingerprint": "5986ec2b43bd026387a68199f07638bd1f5b21151c07bc916c6ada36ace42739"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_for_each_file_fires.yml",
+    "rule_id": "locale-parity",
+    "path": "locales/fr.json",
+    "fingerprint": "fa8c0e9a3ffca8a371b3e9bcab889ee6ec7679ecce90575c64fa09ac392b4dab"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_glob_peers_exclude_the_reference.yml",
+    "rule_id": "locale-parity",
+    "path": "web/fr.json",
+    "fingerprint": "18e63f8208f3a80f8d8d861bad5c9fc1eb99a4f82dae0ad9e3ba5d1a8e4797e0"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_literal_peer_model_per_iteration.yml",
+    "rule_id": "env-parity",
+    "path": "api/.env",
+    "fingerprint": "1de6a3f4b61b6e73963d9f5cf6f5b19e9988cbe8d8e9aaec9eda69ea43f1c89d"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_strip_root_per_iteration.yml",
+    "rule_id": "locale-parity",
+    "path": "web/fr.json",
+    "fingerprint": "18e63f8208f3a80f8d8d861bad5c9fc1eb99a4f82dae0ad9e3ba5d1a8e4797e0"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_templated_reference_fires.yml",
+    "rule_id": "locale-parity",
+    "path": "api/fr.yml",
+    "fingerprint": "6df3195a2d55c4b0ed9b691cef20e3db0a669869728b55941a7249da48f9f6ca"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_templated_reference_fires.yml",
+    "rule_id": "locale-parity",
+    "path": "web/fr.json",
+    "fingerprint": "18e63f8208f3a80f8d8d861bad5c9fc1eb99a4f82dae0ad9e3ba5d1a8e4797e0"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_twice_fires.yml",
+    "rule_id": "package-locale-parity",
+    "path": "packages/ui/locales/fr.json",
+    "fingerprint": "864ba062abb810c8e8d967484af9f230ae5a6ed82a9f29856637afa3f004075f"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_twice_templated_reference.yml",
+    "rule_id": "package-locale-parity",
+    "path": "packages/ui/fr.json",
+    "fingerprint": "764fe1cdb927354c7d550271166d91128ee13aeb37c68c5de501b47a449049a6"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_nested_twice_token_spelled_in_a_name.yml",
+    "rule_id": "package-locale-parity",
+    "path": "packages/x{stem}/fr.json",
+    "fingerprint": "510fb9993dddb8e07cf0f899fd6d88b7b0451764227a4906830f365544e016a2"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_properties_dotted_fires.yml",
+    "rule_id": "messages-match",
+    "path": "i18n/messages_fr.properties",
+    "fingerprint": "4e5fbe2dcc9daaf56902d3f8865ce81110091ff3c49a502dbc4b183431e1c5c6"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_properties_dotted_fires.yml",
+    "rule_id": "messages-match",
+    "path": "i18n/messages_fr.properties",
+    "fingerprint": "d1514a19f97db0302a8ef567bf3faec26c49b0dbee55ddba4f4401abd68070b1"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_rails_cldr_fires.yml",
+    "rule_id": "rails-locales",
+    "path": "config/locales/fr.yml",
+    "fingerprint": "047decbaf47779311df2d8352e88deedb484687f4c7af83ab44fe55b65e0e72a"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_rails_cldr_fires.yml",
+    "rule_id": "rails-locales",
+    "path": "config/locales/fr.yml",
+    "fingerprint": "ddee5198e9b1cfcc926cf507d63d54d0355717046437cdd839f2f47cc4e22201"
+  },
+  {
     "scenario": "check/cross_file/key_parity_resx_fires.yml",
     "rule_id": "resx-strings-match",
     "path": "Strings.fr.resx",
     "fingerprint": "8917447e6cdd58ead48f959d3975d7fd5a526cb1bd70060f82328834da182bce"
+  },
+  {
+    "scenario": "check/cross_file/key_parity_strip_root_shapes.yml",
+    "rule_id": "locale-parity",
+    "path": "locales/empty.yaml",
+    "fingerprint": "6e52556dba45b079a5706bc236f92e2d8df4093c430d781149770e976c0aae9b"
   },
   {
     "scenario": "check/cross_file/key_parity_toml_fires.yml",
@@ -630,6 +948,12 @@
     "fingerprint": "bf4990bb702034a7f3b90d1939f5e9c654950860803b284f52a519036e410b06"
   },
   {
+    "scenario": "check/cross_file/message_nested_message_placeholder_spelled_in_a_name.yml",
+    "rule_id": "package-header",
+    "path": "pk/x{{ctx.primary}}/a.c",
+    "fingerprint": "3f332d49aec3df2cd33ebe89c09cf62dff4d33a1023c65baa6133a958892398f"
+  },
+  {
     "scenario": "check/cross_file/pair_fail.yml",
     "rule_id": "c-requires-h",
     "path": "src/beta.c",
@@ -642,10 +966,22 @@
     "fingerprint": "92cb1680b329c59b51fcc453d12d251db0e13f2bc6b127a1e3a8e5fdabdfad0e"
   },
   {
+    "scenario": "check/cross_file/pair_nested_token_spelled_in_a_name.yml",
+    "rule_id": "package-header",
+    "path": "packages/x{stem}/a.c",
+    "fingerprint": "f5f77737848ee433aa4f03cf891c546f4280117598e331fabe7b39be0bcf1e6c"
+  },
+  {
     "scenario": "check/cross_file/path_confinement_escape_fail.yml",
     "rule_id": "schema-confined",
     "path": "../escape.json",
     "fingerprint": "35a57546fb2fb12a3add0892bae373e6fecd2ef9a28c05d0f3eb8a54505d4101"
+  },
+  {
+    "scenario": "check/cross_file/registered_nested_token_spelled_in_a_name.yml",
+    "rule_id": "crate-listed",
+    "path": "Cargo.toml",
+    "fingerprint": "e8c904fab11b190d35ffdd5ecf9d47cceaef6af217925663110cde2fb9b03f1d"
   },
   {
     "scenario": "check/cross_file/registry_paths_resolve_fail.yml",
@@ -676,6 +1012,12 @@
     "rule_id": "unique-rs-stems",
     "path": "a/util.rs",
     "fingerprint": "db2ff8be92da367eac4454f39d606b9593c0d3db297229272e50092b7bbb3a8e"
+  },
+  {
+    "scenario": "check/cross_file/unique_by_nested_token_spelled_in_a_name.yml",
+    "rule_id": "one-doc-per-package",
+    "path": "pk/x{stem}/a.md",
+    "fingerprint": "d370a8dd5d6ec15d38feb01763b0c90f213f22840c8f471aabdb5aabddba6f19"
   },
   {
     "scenario": "check/encoding/file_hash_fail.yml",
@@ -948,6 +1290,12 @@
     "fingerprint": "172746a42a857bca2d10a449491a3e77c52825eab97f3b17540831bb27fd6a35"
   },
   {
+    "scenario": "check/git/git_tracked_only_dir_absent_fires_on_force_added.yml",
+    "rule_id": "target-not-tracked",
+    "path": "target",
+    "fingerprint": "61868bcbaf65744e2953af455dd4c7cc221201b4278659a99a557843fe6c8d69"
+  },
+  {
     "scenario": "check/git/git_tracked_only_dir_absent_fires_when_tracked.yml",
     "rule_id": "no-tracked-target",
     "path": "target",
@@ -958,6 +1306,18 @@
     "rule_id": "no-target",
     "path": "target",
     "fingerprint": "b6f3f0bb857661aa0a84d4873c01bbb0c85ffc76b00a97c88796d5e0ac2cf9b9"
+  },
+  {
+    "scenario": "check/git/git_tracked_only_file_absent_fires_on_force_added.yml",
+    "rule_id": "env-not-tracked",
+    "path": ".env",
+    "fingerprint": "33b055c52b3e0158395164017c9805afb4e181bad44647d94f02de8506b1705c"
+  },
+  {
+    "scenario": "check/git/git_tracked_only_keeps_config_ignore_exclusions.yml",
+    "rule_id": "env-not-tracked",
+    "path": ".env",
+    "fingerprint": "33b055c52b3e0158395164017c9805afb4e181bad44647d94f02de8506b1705c"
   },
   {
     "scenario": "check/git/git_tracked_only_outside_git_fails_closed.yml",
@@ -976,6 +1336,18 @@
     "rule_id": "format-version",
     "path": null,
     "fingerprint": "6639699c21d8769cf9f3539035e4d8ad9cd0cadb1da63049c7f368b8ebfc85dd"
+  },
+  {
+    "scenario": "check/interactions/legacy_rule_aliases_compat.yml",
+    "rule_id": "alias-content-forbidden",
+    "path": "bad.sh",
+    "fingerprint": "cb35f080e42b06dbc8f5699a7bc634b3c4725891b2e5681f8dc13aae214a2a00"
+  },
+  {
+    "scenario": "check/interactions/legacy_rule_aliases_compat.yml",
+    "rule_id": "alias-max-lines",
+    "path": "bad.sh",
+    "fingerprint": "986eb5df9ed216fd736e9d3f3a32636124e6a9445ee224b2a4cada4c7b4d8c13"
   },
   {
     "scenario": "check/interactions/multiple_rules_some_fail.yml",
@@ -1164,6 +1536,12 @@
     "fingerprint": "bd63599d46d4a0b5abce41fa9e87b2a3d54ef8ec8e22bbf33b21745fe4f8f97c"
   },
   {
+    "scenario": "check/scope_filter/include_manifest_paths_xml_csproj.yml",
+    "rule_id": "cs-nws",
+    "path": "src/Included.cs",
+    "fingerprint": "6a303f97688f024547cca7261fe99b682429c60a23f4b4f883f3c70b841ecd4f"
+  },
+  {
     "scenario": "check/scope_filter/nested_manifest_dot_entry_does_not_scope_subtree.yml",
     "rule_id": "forbid",
     "path": "pkg/src/app.ts",
@@ -1174,12 +1552,6 @@
     "rule_id": "rust-cargo-lock-exists",
     "path": null,
     "fingerprint": "4d0b407bd9305073370a98281a21ed98f7d41cfab1761662b87dd619ddfd16e8"
-  },
-  {
-    "scenario": "check/scope_filter/scope_filter_dogfood_rust_v1.yml",
-    "rule_id": "rust-cargo-toml-exists",
-    "path": null,
-    "fingerprint": "d22305cbabb6785e2bcf572541ea28aed4d61d8d1aa21832042adfc43f89b2da"
   },
   {
     "scenario": "check/scope_filter/scope_filter_dogfood_rust_v1.yml",
@@ -1290,6 +1662,12 @@
     "fingerprint": "d18c8957b3aefa9f03c48af9f046fa290c4d2c4816b2ddf9e5527c579f0d091d"
   },
   {
+    "scenario": "check/structured/file_is_text_control_dense_binary.yml",
+    "rule_id": "text-only",
+    "path": "control.bin",
+    "fingerprint": "f4d2b165a23e78c20bad43fddfa3a0570d1f7f30da41f39d3a2c748d589efd64"
+  },
+  {
     "scenario": "check/structured/hcl_path_absent_flags_hardcoded_key.yml",
     "rule_id": "no-hardcoded-key",
     "path": "main.tf",
@@ -1359,7 +1737,7 @@
     "scenario": "check/structured/json_schema_passes_dotenv_missing_key_fail.yml",
     "rule_id": "env-has-db-url",
     "path": ".env",
-    "fingerprint": "d46395ac3f9148c4dcfa43e41fa4281af9964d1f6969e5fbead7b49d29444b82"
+    "fingerprint": "df749a87bf700e4c31006047319dc77f52f5a25c6cbbf0c7eac4c9f1abf0e86e"
   },
   {
     "scenario": "check/structured/json_schema_passes_fail.yml",
@@ -1383,13 +1761,73 @@
     "scenario": "check/structured/json_schema_passes_properties_missing_key_fail.yml",
     "rule_id": "app-has-port",
     "path": "application.properties",
-    "fingerprint": "28fbef0feb053cf252f4315726cfeb08045ba9a187c23c2542be14f64eabccfc"
+    "fingerprint": "e1ed5d26dbe6b4885f989c5f8e5293f63517a864ff08cfb208e9da386f65e278"
+  },
+  {
+    "scenario": "check/structured/json_schema_passes_toml_fail.yml",
+    "rule_id": "pyproject-toml-schema",
+    "path": "pyproject.toml",
+    "fingerprint": "5606a53b70ec1acedd727be1484920398b8ed9e9bf8823feb73dc3d28df040ac"
   },
   {
     "scenario": "check/structured/json_schema_passes_xml_autodetect_fail.yml",
     "rule_id": "csproj-conforms",
     "path": "App.csproj",
     "fingerprint": "dae978921cdca413bd0665b1207139db47fa7c16fa7cf015b4133a91f3f60d4b"
+  },
+  {
+    "scenario": "check/structured/json_schema_passes_yaml_fail.yml",
+    "rule_id": "deploy-yaml-schema",
+    "path": "deploy.yml",
+    "fingerprint": "3f7e7a6f81f86c1c5a1bc222aaca94229f7622c06552fe59c0f49cbfe6d6ca0c"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_all_formats_fail.yml",
+    "rule_id": "no-dups",
+    "path": ".env",
+    "fingerprint": "8a23a7315701fd6755ca26d1177f0ab0a663f25328cd337fd8513a9310731d3d"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_all_formats_fail.yml",
+    "rule_id": "no-dups",
+    "path": "app.properties",
+    "fingerprint": "4d9e50d1c60b12bb12ab63ac557bd59d5f1c1c5ace483291bb7c43f715ff65e4"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_all_formats_fail.yml",
+    "rule_id": "no-dups",
+    "path": "config.ini",
+    "fingerprint": "3924d071ac3754587161a38d158f67b7cc8f20fe19a2c9c7e933de92e20b61c0"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_all_formats_fail.yml",
+    "rule_id": "no-dups",
+    "path": "dup.json",
+    "fingerprint": "7a07ec7c6760bb4b0192aa3ce6996b9ad8163e32279bc8587f2a18b758eb6659"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_all_formats_fail.yml",
+    "rule_id": "no-dups",
+    "path": "dup.yaml",
+    "fingerprint": "9e0771ac7d6baa4c16ef42f051d301f2cd2bf70c65af09ba6f657079a7f33ff2"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_all_formats_fail.yml",
+    "rule_id": "no-dups",
+    "path": "main.tf",
+    "fingerprint": "c26694a3dc89198e0142e713e9c0371359a276e991c48e37dae41cc9b856d38e"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_fail.yml",
+    "rule_id": "no-dup-keys",
+    "path": ".github/workflows/ci.yml",
+    "fingerprint": "4738c644db5ac3243f46397529ff9094d7c5281e0c7544b192f5ac622e8ef143"
+  },
+  {
+    "scenario": "check/structured/no_duplicate_keys_fail.yml",
+    "rule_id": "no-dup-keys",
+    "path": "config.json",
+    "fingerprint": "5ad7bd4afa0e1f38e8a6138a54f7d615d81b63e6250bea9c78bd8ea412a8862b"
   },
   {
     "scenario": "check/structured/properties_path_absent_flags_debug_enabled.yml",
@@ -1492,6 +1930,228 @@
     "rule_id": "shebang-needs-x",
     "path": "scripts/hello.sh",
     "fingerprint": "fefe85fb1d9a51c5b26cef56263c9085501351f36150edab768883c2a3c182b1"
+  },
+  {
+    "scenario": "check/version_two/a_qualified_reference_loads.yml",
+    "rule_id": "has-readme",
+    "path": null,
+    "fingerprint": "a2f257d5622baf01fcbb21263a2c2484b6833897e6fbec169966d3edf6ca1037"
+  },
+  {
+    "scenario": "check/version_two/conformance/count_cardinality_fail.yml",
+    "rule_id": "bounded-per-area",
+    "path": null,
+    "fingerprint": "65f2725cc1a10a285ba4c2a2b081e2bacbab1f29ae9b0692ceae89da91b57af1"
+  },
+  {
+    "scenario": "check/version_two/conformance/count_cardinality_fail.yml",
+    "rule_id": "bounded-per-area",
+    "path": "owners.json",
+    "fingerprint": "c142a2ef164362b788992a0f4ecc1855e3b7d12f0d5b3ff84cbcea01ba02229c"
+  },
+  {
+    "scenario": "check/version_two/conformance/count_cardinality_fail.yml",
+    "rule_id": "no-bob-entries",
+    "path": "owners.json",
+    "fingerprint": "70214918f0f7595cf81eeca5dbfa7ec259959dd517168782f3dd7013e7c2b130"
+  },
+  {
+    "scenario": "check/version_two/conformance/dependency_version_berry_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/plugin-npm/package.json",
+    "fingerprint": "4a91b7b2fc7b627a242309ea18216e9fa203ba049e8df2df1e338be2699b2578"
+  },
+  {
+    "scenario": "check/version_two/conformance/dependency_version_berry_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/plugin-patch/package.json",
+    "fingerprint": "5ced70566bbf2bd1644e1f9e29a785a5ae1ad1ad482cec7f3a0b99a7dd0b4492"
+  },
+  {
+    "scenario": "check/version_two/conformance/dependency_version_jest_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/jest-core/package.json",
+    "fingerprint": "4854a8dce222b80d580b93649f32d3c1a2fb07055bfd793cc551a8dacdb9f4c4"
+  },
+  {
+    "scenario": "check/version_two/conformance/dependency_version_jest_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/jest-util/package.json",
+    "fingerprint": "5946b016885a912f680f6196513792befd1a1bb307712591f0c8af5720224f37"
+  },
+  {
+    "scenario": "check/version_two/conformance/dependency_version_trpc_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/client/package.json",
+    "fingerprint": "6428fa7b1eeadeac9a1e312a4f2d1a1bf9e767bf745bc3ee18a03fe80ffaef15"
+  },
+  {
+    "scenario": "check/version_two/conformance/dependency_version_trpc_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/server/package.json",
+    "fingerprint": "876ebbb87a7f6726ab0559ff6bb4911c094b70505a1fa044d94ec480dbde8d4d"
+  },
+  {
+    "scenario": "check/version_two/conformance/extends_alias_policy_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/api/package.json",
+    "fingerprint": "6428fa7b1eeadeac9a1e312a4f2d1a1bf9e767bf745bc3ee18a03fe80ffaef15"
+  },
+  {
+    "scenario": "check/version_two/conformance/extends_alias_policy_fail.yml",
+    "rule_id": "one-range-per-dependency",
+    "path": "packages/web/package.json",
+    "fingerprint": "892bfc03cb891158d79e9ecba0a1feb6a60f5358e69b86bea8987832a0197e8a"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_merged_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "config/locales/de.yml",
+    "fingerprint": "8c1dcb1ab8e14290d17dddb83c8fdadaed08a771f966d74d168e2bf43fecd69f"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_merged_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "config/locales/de.yml",
+    "fingerprint": "950a7e59aecffd71065214e39f8720a2bf2cfee5734880bcb96257df3c1935d9"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_merged_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "config/locales/de.yml",
+    "fingerprint": "9957a1e96c87532f8fd8ada58a2984df1e5a887347859d0282ed88e7c9821edc"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_merged_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "config/locales/fr.yml",
+    "fingerprint": "61ee6ee2ad6a4d2646beb9c884492fbeb6e8c104a22743239a2031bfb131a3a9"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_merged_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "config/locales/pt.yml",
+    "fingerprint": "32c8bf6567b81ea7c2410161869dd17998ae79edebdc8d3f0f1b1d27d53db4f2"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_per_file_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "locales/de.json",
+    "fingerprint": "61d93f92186aa0fcf84efc212dc98339d8b7001994f963bc11287b4b0323abb0"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_per_file_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "locales/de.json",
+    "fingerprint": "8c1dcb1ab8e14290d17dddb83c8fdadaed08a771f966d74d168e2bf43fecd69f"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_per_file_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "locales/fr.json",
+    "fingerprint": "61ee6ee2ad6a4d2646beb9c884492fbeb6e8c104a22743239a2031bfb131a3a9"
+  },
+  {
+    "scenario": "check/version_two/conformance/locale_key_parity_per_file_fail.yml",
+    "rule_id": "locale-key-parity",
+    "path": "locales/fr.json",
+    "fingerprint": "8167dabc3e73ad8ad05c06ab48d480603fc90c95230c177b1a9670e44432c358"
+  },
+  {
+    "scenario": "check/version_two/conformance/message_value_and_counterpart_placement.yml",
+    "rule_id": "locale-parity",
+    "path": "locales/fr/errors.json",
+    "fingerprint": "2a27ad726213f4e0c8228c062dc57efc54a27fc82725d1958927ffa9dba56632"
+  },
+  {
+    "scenario": "check/version_two/conformance/optional_bound_skip_and_missing.yml",
+    "rule_id": "missing-keeps-both-and-rejects-missing-reference",
+    "path": "packages/b/package.json",
+    "fingerprint": "9fb10e9b54ba3ba69957f421c5e6864e92ee6d1054576a823e3f9fa3c8c57af7"
+  },
+  {
+    "scenario": "check/version_two/conformance/records_transforms_and_mixed_union_fail.yml",
+    "rule_id": "known-services",
+    "path": "config.toml",
+    "fingerprint": "377340dcdadf8f0fc50cb1faf2bcdca091cac562ee89014dad1a0b4ef80fb8a6"
+  },
+  {
+    "scenario": "check/version_two/conformance/reference_foreign_key_fail.yml",
+    "rule_id": "service-owner-exists",
+    "path": "services.json",
+    "fingerprint": "28ab95c6480f950a4034ece49a0efd0ea1608caa2fa831f3dc6ecef6129c0d77"
+  },
+  {
+    "scenario": "check/version_two/conformance/reference_foreign_key_fail.yml",
+    "rule_id": "service-owner-exists",
+    "path": "services.json",
+    "fingerprint": "493d5948e2abb22336ed860934fe2c88f9227611fc6027e7cd9468b78aad180d"
+  },
+  {
+    "scenario": "check/version_two/conformance/satisfies_dialects_fail.yml",
+    "rule_id": "node-satisfies",
+    "path": "pins.json",
+    "fingerprint": "4daa2c969b6b39d0d3617fb19a5e6af2d025c969ccfcac2982a5ed4e641601de"
+  },
+  {
+    "scenario": "check/version_two/conformance/set_multi_field_per_group_and_values_fail.yml",
+    "rule_id": "flags-match-per-group",
+    "path": null,
+    "fingerprint": "86f995762092aa0ff79a61c61ad95df9c0c92455c46570892354a1c8ba99a584"
+  },
+  {
+    "scenario": "check/version_two/conformance/set_multi_field_per_group_and_values_fail.yml",
+    "rule_id": "flags-match-per-group",
+    "path": "actual.json",
+    "fingerprint": "2cf96103f2e3d613bead3da745b7ba5c5fe183c0fa24868180d497f1e1db16f8"
+  },
+  {
+    "scenario": "check/version_two/conformance/set_multi_field_per_group_and_values_fail.yml",
+    "rule_id": "flags-subset-of-inline-values",
+    "path": "actual.json",
+    "fingerprint": "d3380ab2d8914ef08e5edecb1f7321e54d5f1af22b472cb690b3a26d0b7323a8"
+  },
+  {
+    "scenario": "check/version_two/conformance/stub_locale_roots_through_join.yml",
+    "rule_id": "locale-parity-joined",
+    "path": "locales/fr.yml",
+    "fingerprint": "31ba74413f1bb90f9c88a13c2d6128479c2d324ed7b8646286541bc1e37c2546"
+  },
+  {
+    "scenario": "check/version_two/conformance/toolchain_pin_signal_fail.yml",
+    "rule_id": "node-pins-agree",
+    "path": "package.json",
+    "fingerprint": "6802acfaab7d798616bb9be3070e777a7c3b521b298319848cf739889caf15e6"
+  },
+  {
+    "scenario": "check/version_two/conformance/toolchain_pin_signal_fail.yml",
+    "rule_id": "node-pins-agree",
+    "path": "package.json",
+    "fingerprint": "ce9e564d3a99aefbb1141849ab953505cab417057a73f81442060a653c1de5f5"
+  },
+  {
+    "scenario": "check/version_two/drop_in/a_fragment_inherits_version_two.yml",
+    "rule_id": "has-changelog",
+    "path": null,
+    "fingerprint": "c83d8f796e763bd3c79d1a8124b890f9249d2261f789452330d4083df9134e80"
+  },
+  {
+    "scenario": "check/version_two/drop_in/a_fragment_inherits_version_two.yml",
+    "rule_id": "has-readme",
+    "path": null,
+    "fingerprint": "a2f257d5622baf01fcbb21263a2c2484b6833897e6fbec169966d3edf6ca1037"
+  },
+  {
+    "scenario": "check/version_two/loads_and_runs_its_rules.yml",
+    "rule_id": "has-readme",
+    "path": null,
+    "fingerprint": "a2f257d5622baf01fcbb21263a2c2484b6833897e6fbec169966d3edf6ca1037"
+  },
+  {
+    "scenario": "check/version_two/loads_and_runs_its_rules.yml",
+    "rule_id": "no-bak",
+    "path": "stale.bak",
+    "fingerprint": "18a3c3cb5a51ba97b5d36cf508fcc3f35b4b228d0e4f9b0b5f502716a9020734"
   },
   {
     "scenario": "check/when_facts/when_gate_admits.yml",
@@ -1641,7 +2301,7 @@
     "scenario": "dotnet/dotnet_flags_misconfigured_project.yml",
     "rule_id": "dotnet-csproj-nullable-enabled",
     "path": "src/App.csproj",
-    "fingerprint": "f2b0baf754d04079306ef6dbe695d8b6134cffb95118c01114df0c81273a69f9"
+    "fingerprint": "7cec074aefa1fba778e7c38400028f6b81d84b3d96f933629a6c2fe6edc1466d"
   },
   {
     "scenario": "dotnet/dotnet_flags_misconfigured_project.yml",
@@ -1671,7 +2331,7 @@
     "scenario": "dotnet/dotnet_global_json_and_cpm_misconfigured_fire.yml",
     "rule_id": "dotnet-central-package-management",
     "path": "Directory.Packages.props",
-    "fingerprint": "65fe7551da05a31fc35b7dd7119c62d76449bdae8424d2d0a322c4a28e912094"
+    "fingerprint": "c5b0f4b4eff0178da469e70dba02c794049893443804664136a8a47f9a326d2b"
   },
   {
     "scenario": "dotnet/dotnet_global_json_and_cpm_misconfigured_fire.yml",
@@ -1680,10 +2340,22 @@
     "fingerprint": "e4c47eab54f7d33c5316710dfa9aeee9fdb4252787782f4b6b3263e013dcb66c"
   },
   {
+    "scenario": "dotnet/dotnet_multi_propertygroup_flagged.yml",
+    "rule_id": "dotnet-csproj-nullable-enabled",
+    "path": "src/App.csproj",
+    "fingerprint": "7cec074aefa1fba778e7c38400028f6b81d84b3d96f933629a6c2fe6edc1466d"
+  },
+  {
     "scenario": "fix/chmod_executable_bit_clear.yml",
     "rule_id": "docs-not-exec",
     "path": "docs/generate.sh",
     "fingerprint": "9f3ab785e7e409358fc6f750cf1e6d8be045e5d0d987170a321bd1b891a0d12b"
+  },
+  {
+    "scenario": "fix/chmod_executable_bit_set.yml",
+    "rule_id": "scripts-must-be-exec",
+    "path": "scripts/run.sh",
+    "fingerprint": "6328e7a22d2516bdd45dd3d28642750503ab8617e35d6284c63fb1558ecff41d"
   },
   {
     "scenario": "fix/chmod_shebang_has_executable.yml",
@@ -1714,6 +2386,12 @@
     "rule_id": "needs-adr-dir",
     "path": null,
     "fingerprint": "17c32464a1b2963642468d0603d72b2a56d8af4c40da4c76437b970a35f5d62d"
+  },
+  {
+    "scenario": "fix/dotenv_multi_bom_set_value.yml",
+    "rule_id": "prod-env",
+    "path": ".env",
+    "fingerprint": "abb3eaccccfd52c0cce242b87ecbe8a3bd97d5d7b7fcfc3c7c7ffc1aa4d19c13"
   },
   {
     "scenario": "fix/file_append.yml",
@@ -1788,6 +2466,12 @@
     "fingerprint": "1bea455df3a7ee521fa1570afa7635a8d08ec8244513971f1aea72d3bbf42d2c"
   },
   {
+    "scenario": "fix/git_untrack_removes_a_force_added_ignored_file.yml",
+    "rule_id": "no-tracked-build",
+    "path": "build/out.o",
+    "fingerprint": "9ce8a2370117d9f71987be4cdcdfa8b2850da96d6e06798573f93efba0330fe8"
+  },
+  {
     "scenario": "fix/git_untrack_removes_from_index.yml",
     "rule_id": "no-tracked-build",
     "path": "build/out.o",
@@ -1822,6 +2506,12 @@
     "rule_id": "ind",
     "path": "a.py",
     "fingerprint": "a4dea2bc79a71bbe9459fe517f5494427b16ab3851ae82bccbe4d7dd30623383"
+  },
+  {
+    "scenario": "fix/ini_lone_cr_set_value_preserves_sections.yml",
+    "rule_id": "pin-host",
+    "path": "app.ini",
+    "fingerprint": "9a07bf1298f4bbc912eb5b69b573161dd13958eb82bc19d03e0100ec3eb53784"
   },
   {
     "scenario": "fix/insert_header_after_shebang.yml",
@@ -2238,6 +2928,30 @@
     "fingerprint": "cb361760edb881c1c2d12f54cf7588a89eb243ee9d17502432e71b0d9db85c8e"
   },
   {
+    "scenario": "fix/remove_value_yaml_keep_chomp_declined.yml",
+    "rule_id": "no-debug",
+    "path": "app.yaml",
+    "fingerprint": "1fc62b146e44751d397b6680fc48fd105539d5f8ecac5e96c70f36190cdea2a8"
+  },
+  {
+    "scenario": "fix/remove_value_yaml_last_entry_leaves_empty_mapping.yml",
+    "rule_id": "no-a",
+    "path": "two.yaml",
+    "fingerprint": "1ac0df76c653cff7cb20d4d6a139833e47234071a0e43f59a53177fae69e2c4e"
+  },
+  {
+    "scenario": "fix/remove_value_yaml_last_entry_leaves_empty_mapping.yml",
+    "rule_id": "no-b",
+    "path": "two.yaml",
+    "fingerprint": "0564a3edaace051834412bfc98faa53d7f8d32bc7746ec53f9c1bf9c6deb2453"
+  },
+  {
+    "scenario": "fix/remove_value_yaml_last_entry_leaves_empty_mapping.yml",
+    "rule_id": "no-lodash",
+    "path": "one.yaml",
+    "fingerprint": "3679eddf981513c12bda6599bd1bab465fe3d778cb8d0e75684bfd3327ded178"
+  },
+  {
     "scenario": "fix/replace.yml",
     "rule_id": "no-console",
     "path": "app.js",
@@ -2284,6 +2998,12 @@
     "rule_id": "v-prefix",
     "path": "app.properties",
     "fingerprint": "e1ebc1eb36b686c123877ff55c7d293e1776b7da5b8239d1a86fd92d4b4c3b8c"
+  },
+  {
+    "scenario": "fix/replace_toml_path_matches.yml",
+    "rule_id": "v-prefix-toml",
+    "path": "Cargo.toml",
+    "fingerprint": "d5a31bd86774f946f51b9a2110d50df068c965b71c63c8440a45da3e3a3bff66"
   },
   {
     "scenario": "fix/replace_unsafe_by_default.yml",
@@ -2430,10 +3150,28 @@
     "fingerprint": "1034252f774ed5676ae91e88e22cab601c5a06e234c3e6b08e1baa0cc8ac95b5"
   },
   {
+    "scenario": "fix/set_value_yaml_keeps_anchor.yml",
+    "rule_id": "defaults-nine",
+    "path": "app.yaml",
+    "fingerprint": "3f4223c1b27c709b4905580e035d813f7509395f9ce0e6c8aebb9e114762fa7f"
+  },
+  {
+    "scenario": "fix/set_value_yaml_keeps_anchor.yml",
+    "rule_id": "defaults-nine",
+    "path": "solo.yaml",
+    "fingerprint": "9ad3a79154fafeac74f427149e624edf0f8dc6bbe5d58dbb2f6c83ae1519c8f7"
+  },
+  {
     "scenario": "fix/set_value_yaml_quoted_preserves_comment.yml",
     "rule_id": "host",
     "path": "app.yaml",
     "fingerprint": "d746a73d8a571c752030b2e9d4693e72768eccc352c6fecbe76b15a68d8f4c36"
+  },
+  {
+    "scenario": "fix/set_value_yaml_through_alias_declined.yml",
+    "rule_id": "job-image",
+    "path": "ci.yaml",
+    "fingerprint": "8cc191f6d095738b4d0a015e8ebd006256e94967ec3c1e30165e10a06038b0ac"
   },
   {
     "scenario": "fix/size_limit_skips_large_files.yml",
@@ -2544,6 +3282,12 @@
     "fingerprint": "2b5cc47c02d70f3c88b7b916cf27dc7189ee7b9779940770212d4fe0401254ee"
   },
   {
+    "scenario": "fix/xml_attribute_set_value.yml",
+    "rule_id": "pin-xml-env",
+    "path": "app.xml",
+    "fingerprint": "0b9ef615f8e38b89c2ca4534813f6b5acfc9449b9f157cf20074f7ab77de5b26"
+  },
+  {
     "scenario": "go/go_flags_malformed_go_mod.yml",
     "rule_id": "go-mod-declares-go-version",
     "path": "go.mod",
@@ -2620,6 +3364,54 @@
     "rule_id": "java-no-tracked-target",
     "path": "target",
     "fingerprint": "313125ac4fa2e43059e4b4a75ebaab479611ab57ae1acfb5d40e4c2fec8e2f30"
+  },
+  {
+    "scenario": "java/java_fires_on_force_added_ignored_outputs.yml",
+    "rule_id": "java-no-class-files",
+    "path": "build/classes/Bar.class",
+    "fingerprint": "42b9924c6c178faf1e7160103ebd538cc76fe10f27aabed85cb33c2330c74713"
+  },
+  {
+    "scenario": "java/java_fires_on_force_added_ignored_outputs.yml",
+    "rule_id": "java-no-class-files",
+    "path": "target/classes/Foo.class",
+    "fingerprint": "b3c60bce43f4dc628e5d2b54132e6ac36d96327c889679f1ceb7eea57d17592c"
+  },
+  {
+    "scenario": "java/java_fires_on_force_added_ignored_outputs.yml",
+    "rule_id": "java-no-tracked-build",
+    "path": "build",
+    "fingerprint": "83243e5e3c3d7df78d6b0a741d3d96ab0caac5ac3ad354816840be321d626231"
+  },
+  {
+    "scenario": "java/java_fires_on_force_added_ignored_outputs.yml",
+    "rule_id": "java-no-tracked-target",
+    "path": "target",
+    "fingerprint": "313125ac4fa2e43059e4b4a75ebaab479611ab57ae1acfb5d40e4c2fec8e2f30"
+  },
+  {
+    "scenario": "java/java_gradle_kotlin_and_nested_manifest.yml",
+    "rule_id": "java-no-tracked-build",
+    "path": "services/api/build",
+    "fingerprint": "c0de654d714ce5a642241215be6966f97d44b775110cbf106b0f3c424cf8406b"
+  },
+  {
+    "scenario": "java/java_ignores_source_packages_named_build.yml",
+    "rule_id": "java-no-tracked-build",
+    "path": "build",
+    "fingerprint": "83243e5e3c3d7df78d6b0a741d3d96ab0caac5ac3ad354816840be321d626231"
+  },
+  {
+    "scenario": "java/java_ignores_source_packages_named_build.yml",
+    "rule_id": "java-no-tracked-build",
+    "path": "buildSrc/build",
+    "fingerprint": "d163d27c4d7fd0191f42c2450b7b8430b47bbdc3b4e8c59a47c0894a26e79da8"
+  },
+  {
+    "scenario": "java/java_ignores_source_packages_named_build.yml",
+    "rule_id": "java-no-tracked-build",
+    "path": "subproject/build",
+    "fingerprint": "003a19e39bce897ee271b1a224bb3d403c140ab02b14a25a6d4a6e653a5f3517"
   },
   {
     "scenario": "monorepo/cargo-workspace/cargo_workspace_fires_on_missing_members.yml",
@@ -2799,7 +3591,7 @@
     "scenario": "python/python_flags_missing_manifest.yml",
     "rule_id": "python-manifest-exists",
     "path": null,
-    "fingerprint": "a647f38cc22dd0a45202855b8cc5b6da094fe1a82aceb7d562f4b5767aff5637"
+    "fingerprint": "95b5ebe06b798d36e66f129991948dd0a017aecb6e93af3983ea6ff5dc60862a"
   },
   {
     "scenario": "rust/rust_gaps_flagged.yml",
@@ -3100,6 +3892,18 @@
     "rule_id": "tooling-gitattributes-exists",
     "path": null,
     "fingerprint": "0cca6fd77d83c8e90505ea0b0def9aa610156023b4092bc1d04b14b0695d43c1"
+  },
+  {
+    "scenario": "v2/js/workspace-deps/workspace_deps_drift_fail.yml",
+    "rule_id": "js-workspace-deps-consistent-range",
+    "path": "packages/alpha/package.json",
+    "fingerprint": "9838b856c3c849bc61f7ec876b26b3b0c11a5dfe1dd921d86ea08dd89b5fef2c"
+  },
+  {
+    "scenario": "v2/js/workspace-deps/workspace_deps_drift_fail.yml",
+    "rule_id": "js-workspace-deps-consistent-range",
+    "path": "packages/beta/package.json",
+    "fingerprint": "f0e4ea5753a4cb68e6841e6d24f0f71a80194ee720e648d172cadde4037c99ae"
   },
   {
     "scenario": "versioning/versioning_drift_fixed.yml",

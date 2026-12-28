@@ -25,7 +25,7 @@ use serde::Serialize;
 
 /// Bumped when the `facts.json` shape changes, so a downstream
 /// consumer (alint.org) can pin the schema it understands.
-const FORMAT_VERSION: u32 = 6;
+const FORMAT_VERSION: u32 = 7;
 
 static RULE_REGISTRY: LazyLock<alint_core::RuleRegistry> =
     LazyLock::new(alint_rules::builtin_registry);
@@ -71,8 +71,18 @@ struct Counts {
 }
 
 #[derive(Serialize)]
+#[allow(clippy::struct_field_names)] // The names are `facts.json` keys.
 struct Compatibility {
+    /// The stable config versions.
     config_versions: Vec<u32>,
+    /// The config versions a build loads as experimental (format v7).
+    experimental_config_versions: Vec<u32>,
+    /// Each canonical kind a config of version 1 may not use, with the lowest
+    /// config version that may (format v7): `{"constraint": 2}`.
+    kind_config_versions: BTreeMap<String, u32>,
+    /// The canonical kinds only an experimental config version may use
+    /// (format v7): `["constraint"]` in v0.23.
+    experimental_rule_kinds: Vec<String>,
     policy_test_versions: Vec<u32>,
 }
 
@@ -139,10 +149,23 @@ fn build_facts() -> Result<Facts> {
         .kind_metadata()
         .map(|(kind, meta)| (kind.to_string(), meta.clone()))
         .collect();
+    let kind_config_versions: BTreeMap<String, u32> = RULE_REGISTRY
+        .canonical_kinds()
+        .map(|kind| (kind.to_string(), RULE_REGISTRY.min_config_version(kind)))
+        .filter(|(_, version)| *version > 1)
+        .collect();
+    let experimental_rule_kinds: Vec<String> = kind_config_versions
+        .iter()
+        .filter(|(_, version)| alint_dsl::EXPERIMENTAL_CONFIG_VERSIONS.contains(version))
+        .map(|(kind, _)| kind.clone())
+        .collect();
     let compatibility = Compatibility {
         config_versions: (alint_core::Config::MIN_SUPPORTED_VERSION
             ..=alint_core::Config::CURRENT_VERSION)
             .collect(),
+        experimental_config_versions: alint_dsl::EXPERIMENTAL_CONFIG_VERSIONS.to_vec(),
+        kind_config_versions,
+        experimental_rule_kinds,
         policy_test_versions: vec![alint_testkit::POLICY_TEST_VERSION],
     };
     let rule_source_files = rule_source_files(&root)?;
@@ -217,10 +240,23 @@ pub fn run(check: bool) -> Result<()> {
 // Each mirrors the source `coverage_audit_readme_claims` pins the
 // README to, so `facts.json`, the README, and the engine agree.
 
-/// Distinct `kind:` values in the `all_kinds.yaml` fixture, sorted.
+/// The fixtures that hold a rule of every kind: `all_kinds.yaml` the kinds a
+/// version 1 config may use, `all_kinds_v2.yaml` the kinds only version 2 may
+/// use.
+pub(crate) const ALL_KINDS_FIXTURES: &[&str] = &[
+    "crates/alint-dsl/tests/fixtures/all_kinds.yaml",
+    "crates/alint-dsl/tests/fixtures/all_kinds_v2.yaml",
+];
+
+/// Distinct `kind:` values in the all-kinds fixtures, sorted.
 fn rule_kinds(root: &Path) -> Result<Vec<String>> {
-    let path = root.join("crates/alint-dsl/tests/fixtures/all_kinds.yaml");
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let mut text = String::new();
+    for fixture in ALL_KINDS_FIXTURES {
+        let path = root.join(fixture);
+        text.push_str(
+            &fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?,
+        );
+    }
     let mut set = BTreeSet::new();
     for raw in text.lines() {
         let line = raw.trim_start();
@@ -269,7 +305,7 @@ fn rule_source_files(root: &Path) -> Result<BTreeMap<String, String>> {
     // live beside the builder, and the module is also the source mapping. `\s`
     // spans multi-line calls.
     let re = Regex::new(
-        r#"\.register(?:_optionless)?\(\s*"([A-Za-z0-9_]+)"\s*,\s*&([a-z0-9_]+)::[A-Z0-9_]+\s*,\s*([a-z0-9_]+)::"#,
+        r#"\.register(?:_optionless|_for_config_version)?\(\s*"([A-Za-z0-9_]+)"\s*,\s*&([a-z0-9_]+)::[A-Z0-9_]+\s*,\s*([a-z0-9_]+)::"#,
     )
     .expect("static regex compiles");
     let src_dir = root.join("crates/alint-rules/src");
@@ -417,10 +453,12 @@ fn families(root: &Path) -> Result<Vec<String>> {
     Ok(set.into_iter().collect())
 }
 
-/// `.yml` files (recursive) under `rulesets/v1/`, as sorted
-/// extension-stripped relative identifiers (`apache/governance`, `go`).
+/// `.yml` files (recursive) under `rulesets/<rev>/`, as sorted
+/// extension-stripped relative identifiers (`apache/governance`, `go`,
+/// `js/workspace-deps`). Fails loudly if two revision directories share the
+/// same bare ruleset name so `facts.json` never silently drops a revision.
 fn bundled_rulesets(root: &Path) -> Result<Vec<String>> {
-    fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<()> {
         for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
             let path = entry?.path();
             if path.is_dir() {
@@ -432,15 +470,22 @@ fn bundled_rulesets(root: &Path) -> Result<Vec<String>> {
                     .with_extension("")
                     .to_string_lossy()
                     .replace('\\', "/");
-                out.insert(rel);
+                let name = rel.split_once('/').map_or(rel.as_str(), |(_, rest)| rest);
+                if let Some(prev) = out.insert(name.to_string(), path.clone()) {
+                    bail!(
+                        "bundled ruleset bare name collision `{name}` across revisions: {} and {}",
+                        prev.display(),
+                        path.display()
+                    );
+                }
             }
         }
         Ok(())
     }
-    let dir = root.join("crates/alint-dsl/rulesets/v1");
-    let mut set = BTreeSet::new();
-    walk(&dir, &dir, &mut set)?;
-    Ok(set.into_iter().collect())
+    let dir = root.join("crates/alint-dsl/rulesets");
+    let mut map = BTreeMap::new();
+    walk(&dir, &dir, &mut map)?;
+    Ok(map.into_keys().collect())
 }
 
 /// Number of **directly-declared** rules in each bundled ruleset (its top-level
@@ -468,20 +513,26 @@ fn bundled_ruleset_sizes(root: &Path) -> Result<BTreeMap<String, usize>> {
                     .with_extension("")
                     .to_string_lossy()
                     .replace('\\', "/");
+                let name = rel.split_once('/').map_or(rel.as_str(), |(_, rest)| rest);
                 let src = fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
-                let doc: yaml_serde::Value = yaml_serde::from_str(&src)
+                let doc: ayaml::Value = alint_core::yaml::from_str(&src)
                     .with_context(|| format!("parse {} as YAML", path.display()))?;
                 let count = doc
                     .get("rules")
-                    .and_then(yaml_serde::Value::as_sequence)
+                    .and_then(ayaml::Value::as_sequence)
                     .map_or(0, Vec::len);
-                out.insert(rel, count);
+                if out.insert(name.to_string(), count).is_some() {
+                    bail!(
+                        "bundled ruleset bare name collision `{name}` across revisions (at {})",
+                        path.display()
+                    );
+                }
             }
         }
         Ok(())
     }
-    let dir = root.join("crates/alint-dsl/rulesets/v1");
+    let dir = root.join("crates/alint-dsl/rulesets");
     let mut map = BTreeMap::new();
     walk(&dir, &dir, &mut map)?;
     Ok(map)
@@ -661,11 +712,22 @@ mod tests {
     #[test]
     fn compatibility_inventory_comes_from_runtime_constants() {
         let facts = build_facts().expect("build facts");
-        assert_eq!(facts.format_version, 6);
+        assert_eq!(facts.format_version, 7);
         assert_eq!(
             facts.compatibility.config_versions,
             vec![alint_core::Config::CURRENT_VERSION]
         );
+        // `version: 2` is experimental in v0.23: listed apart, never among the
+        // stable versions.
+        assert_eq!(facts.compatibility.experimental_config_versions, vec![2]);
+        assert!(!facts.compatibility.config_versions.contains(&2));
+        // `constraint` is the one kind a version 1 config may not use, and it
+        // is experimental with version 2 (design section 11).
+        assert_eq!(
+            facts.compatibility.kind_config_versions,
+            BTreeMap::from([("constraint".to_string(), 2)])
+        );
+        assert_eq!(facts.compatibility.experimental_rule_kinds, ["constraint"]);
         assert_eq!(
             facts.compatibility.policy_test_versions,
             vec![alint_testkit::POLICY_TEST_VERSION]

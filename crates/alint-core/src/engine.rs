@@ -24,7 +24,9 @@ use crate::trace::{
 use crate::walker::FileIndex;
 use crate::when::{WhenEnv, WhenExpr};
 mod fix;
+mod fix_caches;
 mod gates;
+mod preview;
 mod run;
 
 /// Run a parallel `job` inside an explicitly-built rayon pool, degrading gracefully
@@ -541,6 +543,19 @@ impl RuleEntry {
         self
     }
 
+    /// Whether this rule's fix may read or write outside the root: its
+    /// `allow_out_of_root:` permission, never for a rule an `extends:`'d
+    /// ruleset or a nested config shaped
+    /// ([`extended_source`](crate::config::RuleSpec::extended_source)).
+    #[must_use]
+    pub fn fix_may_leave_root(&self) -> bool {
+        self.allow_out_of_root
+            && !self
+                .spec
+                .as_deref()
+                .is_some_and(|spec| spec.extended_source)
+    }
+
     #[must_use]
     pub fn with_when(mut self, expr: WhenExpr) -> Self {
         self.when = Some(expr);
@@ -600,14 +615,10 @@ impl RuleEntry {
     /// The rule's kind-specific options (the flattened non-common `RuleSpec`
     /// fields, e.g. `pattern`, `max_lines`), or `None` when built without a spec.
     #[must_use]
-    pub fn extra(&self) -> Option<&yaml_serde::Mapping> {
+    pub fn extra(&self) -> Option<&crate::yaml::Mapping> {
         self.spec.as_ref().map(|s| &s.extra)
     }
 
-    /// Whether this configured rule tree consumes deterministic analysis time.
-    ///
-    /// Nested iterator rules are instantiated with stable placeholder path
-    /// tokens, matching the engine's preparation traversal.
     /// Pattern hints ([`crate::pattern_hints`]) for this rule and every
     /// nested rule it instantiates.
     #[must_use]
@@ -615,6 +626,10 @@ impl RuleEntry {
         crate::pattern_hints::rule_tree_hints(registry, self.rule.as_ref(), self.spec.as_deref())
     }
 
+    /// Whether this configured rule tree consumes deterministic analysis time.
+    ///
+    /// Nested iterator rules are instantiated with stable placeholder path
+    /// tokens, matching the engine's preparation traversal.
     pub fn wants_analysis_time(&self, registry: &RuleRegistry) -> Result<bool> {
         let mut wants = false;
         visit_rule_tree_with_registry(
@@ -653,7 +668,7 @@ impl RuleEntry {
                 {
                     requires |= meta.effective_capabilities().any(|capability| {
                         matches!(capability.capability, crate::Capability::Git { .. })
-                            && capability_condition_is_active(&capability.condition, spec)
+                            && capability.condition.holds_for(spec)
                     });
                 } else {
                     // `Engine::new` can receive rules without source specs. Keep
@@ -669,61 +684,34 @@ impl RuleEntry {
     }
 }
 
-fn option_value_is_set(value: &yaml_serde::Value) -> bool {
-    match value {
-        yaml_serde::Value::Null => false,
-        yaml_serde::Value::Bool(value) => *value,
-        yaml_serde::Value::String(value) => !value.is_empty(),
-        yaml_serde::Value::Sequence(value) => !value.is_empty(),
-        yaml_serde::Value::Mapping(value) => !value.is_empty(),
-        yaml_serde::Value::Number(_) => true,
-        yaml_serde::Value::Tagged(value) => option_value_is_set(&value.value),
-    }
-}
-
-fn capability_condition_is_active(
-    condition: &crate::CapabilityCondition,
-    spec: &crate::RuleSpec,
-) -> bool {
-    match condition {
-        crate::CapabilityCondition::Always => true,
-        crate::CapabilityCondition::OptionSet { option } => spec
-            .extra
-            .get(option.as_ref())
-            .is_some_and(option_value_is_set),
-        crate::CapabilityCondition::OptionMatches { option, predicate } => {
-            let Some(value) = spec
-                .extra
-                .get(option.as_ref())
-                .and_then(|value| value.as_str())
-            else {
-                return false;
-            };
-            match predicate {
-                crate::OptionPredicate::ContainsLegacyEnvReference => value.contains("${"),
-            }
-        }
-        crate::CapabilityCondition::FixOpConfigured { op } => spec
-            .fix
-            .as_ref()
-            .is_some_and(|fix| fix.op_name() == op.as_ref()),
-        crate::CapabilityCondition::CommonFieldSet { field } => match field.as_ref() {
-            "scope_filter.changed_since" => spec
-                .scope_filter
-                .as_ref()
-                .and_then(|filter| filter.changed_since.as_ref())
-                .is_some(),
-            // Git currently has no other common-field condition. Keep unknown
-            // future fields inactive until their effective-value semantics are
-            // defined here rather than treating mere YAML presence as truth.
-            _ => false,
-        },
-    }
-}
-
 fn unavailable_git_failure() -> Violation {
     Violation::new("Git is unavailable or the lint root is not a usable Git repository")
         .as_analysis_failure(AnalysisFailureKind::ResourceRead)
+}
+
+/// Build one nested rule from the placeholder tokens, inside the preparation
+/// ([`crate::template::Preparation`]) the caller holds open while it visits
+/// the rules nested in this one. An error shows each token as the template
+/// wrote it.
+fn prepare_nested_rule(
+    registry: &RuleRegistry,
+    parent_id: &str,
+    idx: usize,
+    compiled: &crate::config::CompiledNestedSpec,
+    nested_spec: &crate::RuleSpec,
+) -> Result<Box<dyn Rule>> {
+    registry.build(nested_spec).map_err(|error| {
+        Error::rule_config(
+            parent_id,
+            crate::template::unrender_placeholders(
+                &format!(
+                    "nested rule #{idx} (`{}`) could not be prepared: {error}",
+                    compiled.spec.kind
+                ),
+                compiled.spec.templates(),
+            ),
+        )
+    })
 }
 
 pub(crate) fn visit_rule_tree_with_registry(
@@ -737,20 +725,11 @@ pub(crate) fn visit_rule_tree_with_registry(
         return Ok(());
     }
 
-    let tokens = crate::template::PathTokens::from_path(Path::new("_"));
+    let tokens = crate::template::PathTokens::placeholder();
     for (idx, compiled) in rule.nested_rule_specs().iter().enumerate() {
-        let nested_spec = compiled
-            .spec
-            .instantiate(rule.id(), idx, rule.level(), &tokens);
-        let nested_rule = registry.build(&nested_spec).map_err(|error| {
-            Error::rule_config(
-                rule.id(),
-                format!(
-                    "nested rule #{idx} (`{}`) could not be prepared: {error}",
-                    compiled.spec.kind
-                ),
-            )
-        })?;
+        let nested_spec = compiled.instantiate(rule.id(), idx, rule.level(), &tokens);
+        let _preparing = crate::template::Preparation::enter(compiled.spec.templates());
+        let nested_rule = prepare_nested_rule(registry, rule.id(), idx, compiled, &nested_spec)?;
         visit_rule_tree_with_registry(registry, nested_rule.as_ref(), Some(&nested_spec), visit)?;
     }
     Ok(())
@@ -775,7 +754,7 @@ fn when_expr_uses_iter(expr: &WhenExpr) -> bool {
 
 fn configured_iteration_gate(spec: Option<&crate::RuleSpec>) -> Result<Option<WhenExpr>> {
     spec.and_then(|spec| spec.extra.get("when_iter"))
-        .and_then(yaml_serde::Value::as_str)
+        .and_then(crate::yaml::Value::as_str)
         .map(crate::when::parse)
         .transpose()
         .map_err(|error| {
@@ -789,11 +768,11 @@ fn configured_select_scope(spec: Option<&crate::RuleSpec>) -> Result<Option<crat
     let Some(value) = spec.and_then(|spec| spec.extra.get("select")) else {
         return Ok(None);
     };
-    let patterns = match value {
-        yaml_serde::Value::String(pattern) => vec![pattern.clone()],
-        yaml_serde::Value::Sequence(patterns) => patterns
+    let patterns = match value.parser() {
+        ayaml::Value::String(pattern) => vec![pattern.clone()],
+        ayaml::Value::Sequence(patterns) => patterns
             .iter()
-            .filter_map(yaml_serde::Value::as_str)
+            .filter_map(ayaml::Value::as_str)
             .map(str::to_string)
             .collect(),
         _ => return Ok(None),
@@ -812,21 +791,45 @@ fn nested_iteration_accepts_entry(spec: Option<&crate::RuleSpec>, is_dir: bool) 
     }
 }
 
-/// Whether a nested spec reaches at least one runtime iteration.
-///
-/// The scan is dependency preparation only: it never builds or evaluates the
-/// child. It mirrors the parent's configured selector and `when_iter:` gate,
-/// then evaluates the child's already-compiled `when:` with the exact
-/// per-iteration facts. This prevents a dependency probe/read for a child whose
-/// gate is false for every iteration.
-fn nested_rule_can_activate(
+fn scope_filter_uses_path_tokens(spec: &crate::NestedRuleSpec) -> bool {
+    let Some(sf) = &spec.scope_filter else {
+        return false;
+    };
+    let mut uses = false;
+    sf.for_each_template(&mut |s| {
+        if crate::template::TokenSet::of(s) != crate::template::TokenSet::NONE {
+            uses = true;
+        }
+    });
+    uses
+}
+
+fn nested_spec_needs_real_tokens(compiled: &crate::CompiledNestedSpec) -> bool {
+    !compiled.rendered
+        && (scope_filter_uses_path_tokens(&compiled.spec)
+            || compiled.spec.extra.parser().contains_key("require")
+            || matches!(
+                compiled.spec.kind.as_str(),
+                "for_each_dir" | "for_each_file" | "every_matching_has"
+            ))
+}
+
+/// Visit every matching entry for a parent selector/gate + nested `when:` pair.
+/// When `stop_after_first` is true, stops as soon as one entry activates.
+#[allow(clippy::too_many_arguments)]
+fn for_each_active_nested_entry<'a, F>(
     parent_spec: Option<&crate::RuleSpec>,
     parent_gate: Option<&WhenExpr>,
     select: Option<&crate::Scope>,
     nested: &crate::CompiledNestedSpec,
-    index: &FileIndex,
+    index: &'a FileIndex,
     when_env: &WhenEnv<'_>,
-) -> bool {
+    stop_after_first: bool,
+    mut on_match: F,
+) -> Result<bool>
+where
+    F: FnMut(&'a crate::walker::FileEntry) -> Result<()>,
+{
     let child_uses_iter = nested.when.as_ref().is_some_and(when_expr_uses_iter);
     let parent_uses_iter = parent_gate.is_some_and(when_expr_uses_iter);
 
@@ -836,15 +839,38 @@ fn nested_rule_can_activate(
             .as_ref()
             .is_some_and(|expr| !matches!(expr.evaluate(when_env), Ok(true)))
     {
-        return false;
+        return Ok(false);
     }
     if !parent_uses_iter
         && parent_gate.is_some_and(|expr| !matches!(expr.evaluate(when_env), Ok(true)))
     {
-        return false;
+        return Ok(false);
     }
 
-    for entry in index.dirs().chain(index.files()) {
+    let parent_kind = parent_spec.map(|spec| spec.kind.as_str());
+    let candidates: Box<dyn Iterator<Item = &'a crate::walker::FileEntry> + 'a> =
+        match (select, parent_kind) {
+            (Some(scope), Some("for_each_dir")) => Box::new(scope.candidate_dirs(index)),
+            (Some(scope), Some("for_each_file")) => Box::new(scope.candidate_files(index)),
+            (Some(scope), _) => {
+                let ranges = scope.candidate_ranges(index);
+                let dirs = ranges
+                    .clone()
+                    .into_iter()
+                    .flat_map(|r| &index.entries[r])
+                    .filter(|e| e.is_dir);
+                let files = ranges
+                    .into_iter()
+                    .flat_map(|r| &index.entries[r])
+                    .filter(|e| !e.is_dir);
+                Box::new(dirs.chain(files))
+            }
+            (None, Some("for_each_dir")) => Box::new(index.dirs()),
+            (None, Some("for_each_file")) => Box::new(index.files()),
+            (None, _) => Box::new(index.dirs().chain(index.files())),
+        };
+    let mut matched = false;
+    for entry in candidates {
         if !nested_iteration_accepts_entry(parent_spec, entry.is_dir)
             || select.is_some_and(|scope| !scope.matches(&entry.path, index))
         {
@@ -869,9 +895,13 @@ fn nested_rule_can_activate(
         {
             continue;
         }
-        return true;
+        matched = true;
+        on_match(entry)?;
+        if stop_after_first {
+            break;
+        }
     }
-    false
+    Ok(matched)
 }
 
 fn visit_active_rule_tree_with_registry(
@@ -889,30 +919,54 @@ fn visit_active_rule_tree_with_registry(
 
     let parent_gate = configured_iteration_gate(spec)?;
     let select = configured_select_scope(spec)?;
-    let tokens = crate::template::PathTokens::from_path(Path::new("_"));
+    let placeholder_tokens = crate::template::PathTokens::placeholder();
     for (idx, compiled) in rule.nested_rule_specs().iter().enumerate() {
-        if !nested_rule_can_activate(
+        if spec.is_some() && select.is_some() && nested_spec_needs_real_tokens(compiled) {
+            for_each_active_nested_entry(
+                spec,
+                parent_gate.as_ref(),
+                select.as_ref(),
+                compiled,
+                index,
+                when_env,
+                false,
+                |entry| {
+                    let tokens = crate::template::PathTokens::from_path(&entry.path);
+                    let nested_spec = compiled.instantiate(rule.id(), idx, rule.level(), &tokens);
+                    // Per-iteration build errors belong to `evaluate_for_each`
+                    // (which surfaces them as `NestedRuleBuild` analysis
+                    // failures) rather than aborting dependency preparation.
+                    let Ok(nested_rule) = registry.build(&nested_spec) else {
+                        return Ok(());
+                    };
+                    visit_active_rule_tree_with_registry(
+                        registry,
+                        nested_rule.as_ref(),
+                        Some(&nested_spec),
+                        index,
+                        when_env,
+                        visit,
+                    )
+                },
+            )?;
+            continue;
+        }
+        let active = for_each_active_nested_entry(
             spec,
             parent_gate.as_ref(),
             select.as_ref(),
             compiled,
             index,
             when_env,
-        ) {
+            true,
+            |_| Ok(()),
+        )?;
+        if !active {
             continue;
         }
-        let nested_spec = compiled
-            .spec
-            .instantiate(rule.id(), idx, rule.level(), &tokens);
-        let nested_rule = registry.build(&nested_spec).map_err(|error| {
-            Error::rule_config(
-                rule.id(),
-                format!(
-                    "nested rule #{idx} (`{}`) could not be prepared: {error}",
-                    compiled.spec.kind
-                ),
-            )
-        })?;
+        let nested_spec = compiled.instantiate(rule.id(), idx, rule.level(), &placeholder_tokens);
+        let _preparing = crate::template::Preparation::enter(compiled.spec.templates());
+        let nested_rule = prepare_nested_rule(registry, rule.id(), idx, compiled, &nested_spec)?;
         visit_active_rule_tree_with_registry(
             registry,
             nested_rule.as_ref(),
@@ -941,6 +995,9 @@ pub struct Engine {
     fix_size_limit: Option<u64>,
     analysis_time: Option<crate::AnalysisTimeResolution>,
     process_environment: Option<BTreeMap<String, String>>,
+    /// What `env.*` in a `when:` and a legacy `${VAR}` read, when it is not
+    /// [`Self::process_environment`]; see [`Engine::with_condition_environment`].
+    condition_environment: Option<BTreeMap<String, String>>,
     analysis_time_required: OnceLock<bool>,
     analysis_time_cache: Mutex<Option<AnalysisTimeCache>>,
     /// In `--changed` mode, the set of paths (relative to root)
@@ -948,11 +1005,22 @@ pub struct Engine {
     /// engine bypasses every changed-set short-circuit. See
     /// [`Engine::with_changed_paths`] for the contract.
     changed_paths: Option<HashSet<PathBuf>>,
+    /// The changed paths Git lists as a directory (a submodule, an untracked
+    /// repository); see [`Engine::with_changed_set`].
+    changed_directories: HashSet<PathBuf>,
     /// When set (`fix --baseline`), the loaded baseline: the fix pass SKIPS
     /// (surfaces, never applies) any violation the baseline suppresses, so `fix`
     /// resolves only NEW findings -- matching `check --baseline`. `None` means
     /// "fix everything". See [`Engine::with_fix_baseline`].
     fix_baseline: Option<crate::baseline::Baseline>,
+    /// The resolved files the configuration came from, which a fix from an
+    /// `extends:`'d rule never writes. See [`Engine::with_config_files`].
+    config_files: Vec<PathBuf>,
+    /// Subset of `config_files` reachable only through an environment-chosen
+    /// `extends:` entry, so fix refusals structurally mask their paths.
+    environment_config_files: Vec<PathBuf>,
+    /// Runtime relation limits resolved from top-level `limits:` in `.alint.yml`.
+    relation_limits: crate::relation::Limits,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -969,13 +1037,164 @@ fn evaluate_per_file_entries<const TRACE: bool>(
     // Resolve the relation cache once, not once per file: S2 at 1M otherwise
     // pays a million OnceLock reads even though the cache is absent.
     let read_cache = per_file_ctx.index.read_cache();
-    let by_file: Vec<(usize, Violation)> = with_worker_pool(|| {
-        walk_index
-            .entries
+    let by_file = evaluate_per_file_slice::<TRACE>(
+        root,
+        &walk_index.entries,
+        live,
+        any_full_index,
+        filtered_ctx,
+        per_file_ctx,
+        read_cache,
+        considered.as_ref(),
+        matched.as_ref(),
+    );
+    (
+        by_file,
+        if TRACE {
+            TraceCounts {
+                considered: considered.as_ref().unwrap().load(Ordering::Relaxed),
+                matched: matched.as_ref().unwrap().load(Ordering::Relaxed),
+                ..TraceCounts::default()
+            }
+        } else {
+            TraceCounts::default()
+        },
+    )
+}
+
+/// Chunked deterministic counterpart to [`evaluate_per_file_entries`] used only
+/// when at least one live per-file rule enforces `findings_per_rule`
+/// (ADR-0050 D6 for `no_duplicate_keys`). Processes `walk_index.entries` in
+/// index-ordered parallel chunks so once a capped rule hits `cap`, subsequent
+/// chunks skip evaluating it (bounding memory while preserving deterministic
+/// file-order findings).
+#[allow(clippy::too_many_lines)]
+fn evaluate_per_file_entries_capped<const TRACE: bool>(
+    root: &Path,
+    walk_index: &FileIndex,
+    live: &[(usize, &RuleEntry)],
+    any_full_index: bool,
+    filtered_ctx: Option<&Context<'_>>,
+    per_file_ctx: &Context<'_>,
+    cap: usize,
+) -> (HashMap<usize, Vec<Violation>>, TraceCounts) {
+    const CHUNK_FILES: usize = 128;
+
+    let considered = TRACE.then(|| AtomicU64::new(0));
+    let matched = TRACE.then(|| AtomicU64::new(0));
+    let read_cache = per_file_ctx.index.read_cache();
+    let capped_flags: HashMap<usize, bool> = live
+        .iter()
+        .map(|(idx, entry)| {
+            (
+                *idx,
+                entry
+                    .rule
+                    .as_per_file()
+                    .is_some_and(crate::rule::PerFileRule::enforces_findings_per_rule),
+            )
+        })
+        .collect();
+    let mut active_live: Vec<(usize, &RuleEntry)> = live.to_vec();
+    let mut bucket: HashMap<usize, Vec<Violation>> = HashMap::new();
+    let mut policy_counts: HashMap<usize, usize> = HashMap::new();
+    let mut suppressed: HashMap<usize, usize> = HashMap::new();
+    let mut lower_bound: HashMap<usize, bool> = HashMap::new();
+
+    let total_chunks = walk_index.entries.len().div_ceil(CHUNK_FILES);
+    for (chunk_idx, chunk) in walk_index.entries.chunks(CHUNK_FILES).enumerate() {
+        if active_live.is_empty() {
+            break;
+        }
+        let chunk_violations = evaluate_per_file_slice::<TRACE>(
+            root,
+            chunk,
+            &active_live,
+            any_full_index,
+            filtered_ctx,
+            per_file_ctx,
+            read_cache,
+            considered.as_ref(),
+            matched.as_ref(),
+        );
+        for (idx, v) in chunk_violations {
+            if capped_flags.get(&idx).copied().unwrap_or(false)
+                && v.disposition == crate::rule::FindingDisposition::Violation
+            {
+                let count = policy_counts.entry(idx).or_insert(0);
+                if *count < cap {
+                    *count += 1;
+                    bucket.entry(idx).or_default().push(v);
+                } else {
+                    let sup = suppressed.entry(idx).or_insert(0);
+                    *sup = sup.saturating_add(1);
+                }
+            } else {
+                bucket.entry(idx).or_default().push(v);
+            }
+        }
+        let has_more_chunks = chunk_idx + 1 < total_chunks;
+        active_live.retain(|(idx, _)| {
+            if suppressed.get(idx).copied().unwrap_or(0) > 0 {
+                if has_more_chunks {
+                    lower_bound.insert(*idx, true);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    for (idx, sup) in suppressed {
+        if sup > 0 {
+            let emitted = policy_counts.get(&idx).copied().unwrap_or(0);
+            let is_lower = lower_bound.get(&idx).copied().unwrap_or(false);
+            bucket
+                .entry(idx)
+                .or_default()
+                .push(crate::rule::findings_per_rule_truncation_failure(
+                    cap,
+                    emitted,
+                    sup,
+                    is_lower,
+                    per_file_ctx.findings_per_rule_is_redacted(),
+                ));
+        }
+    }
+
+    (
+        bucket,
+        if TRACE {
+            TraceCounts {
+                considered: considered.as_ref().unwrap().load(Ordering::Relaxed),
+                matched: matched.as_ref().unwrap().load(Ordering::Relaxed),
+                ..TraceCounts::default()
+            }
+        } else {
+            TraceCounts::default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn evaluate_per_file_slice<const TRACE: bool>(
+    root: &Path,
+    entries: &[crate::walker::FileEntry],
+    live: &[(usize, &RuleEntry)],
+    any_full_index: bool,
+    filtered_ctx: Option<&Context<'_>>,
+    per_file_ctx: &Context<'_>,
+    read_cache: Option<&crate::relation::ReadCache>,
+    considered: Option<&AtomicU64>,
+    matched: Option<&AtomicU64>,
+) -> Vec<(usize, Violation)> {
+    with_worker_pool(|| {
+        entries
             .par_iter()
             .filter(|e| !e.is_dir)
             .flat_map_iter(|file_entry| {
-                if let Some(considered) = &considered {
+                if let Some(considered) = considered {
                     considered.fetch_add(1, Ordering::Relaxed);
                 }
                 // Whether this file is in the `--changed` set (always true
@@ -1015,7 +1234,7 @@ fn evaluate_per_file_entries<const TRACE: bool>(
                     })
                     .map(|(idx, entry)| (*idx, *entry))
                     .collect();
-                if let Some(matched) = &matched
+                if let Some(matched) = matched
                     && !applicable.is_empty()
                 {
                     matched.fetch_add(1, Ordering::Relaxed);
@@ -1086,19 +1305,7 @@ fn evaluate_per_file_entries<const TRACE: bool>(
                 dispatch_per_file::<TRACE>(per_file_ctx, &applicable, &file_entry.path, &bytes)
             })
             .collect()
-    });
-    (
-        by_file,
-        if TRACE {
-            TraceCounts {
-                considered: considered.as_ref().unwrap().load(Ordering::Relaxed),
-                matched: matched.as_ref().unwrap().load(Ordering::Relaxed),
-                ..TraceCounts::default()
-            }
-        } else {
-            TraceCounts::default()
-        },
-    )
+    })
 }
 
 /// Dispatch one file's bytes to every applicable per-file rule. Shared by the
@@ -1111,6 +1318,24 @@ fn dispatch_per_file<const TRACE: bool>(
     path: &Path,
     bytes: &[u8],
 ) -> Vec<(usize, Violation)> {
+    // When two or more per-file rules evaluate the same file, share parsed
+    // structured trees in a stack-local cache that drops as soon as this file
+    // finishes (zero cross-worker contention and zero retained memory after the
+    // file completes; #548). Single-rule files skip caching entirely unless a
+    // cross-file rule already populated the run-scoped cache on `ctx`.
+    let file_cache = (applicable.len() >= 2)
+        .then(|| crate::structured_cache::FileStructuredCache::new(ctx.run_structured_cache()));
+    let read_only_ctx;
+    let file_ctx;
+    let eval_ctx = if let Some(cache) = file_cache.as_ref() {
+        file_ctx = ctx.with_file_structured_cache(cache);
+        &file_ctx
+    } else if ctx.run_structured_cache().is_some() {
+        read_only_ctx = ctx.with_read_only_run_cache();
+        &read_only_ctx
+    } else {
+        ctx
+    };
     let mut out = Vec::new();
     for (entry_idx, entry) in applicable {
         let pf = entry
@@ -1118,9 +1343,9 @@ fn dispatch_per_file<const TRACE: bool>(
             .as_per_file()
             .expect("live entries are per-file rules by construction");
         let result = if TRACE {
-            pf.evaluate_file_traced(ctx, path, bytes)
+            pf.evaluate_file_traced(eval_ctx, path, bytes)
         } else {
-            pf.evaluate_file(ctx, path, bytes)
+            pf.evaluate_file(eval_ctx, path, bytes)
         };
         match result {
             Ok(violations) => {
@@ -1422,18 +1647,18 @@ fn trace_selection(trace: Option<&TraceSession>, entry: &RuleEntry, ctx: &Contex
     };
     let considered = u64::try_from(ctx.index.entries.len()).expect("index length fits u64");
     let matched = if let Some(per_file) = entry.rule.as_per_file() {
+        let scope = per_file.path_scope();
         u64::try_from(
-            ctx.index
-                .files()
-                .filter(|file| per_file.path_scope().matches(&file.path, ctx.index))
+            scope
+                .candidate_files(ctx.index)
+                .filter(|file| scope.matches(&file.path, ctx.index))
                 .count(),
         )
         .expect("index length fits u64")
     } else if let Some(scope) = entry.rule.path_scope() {
         u64::try_from(
-            ctx.index
-                .entries
-                .iter()
+            scope
+                .candidates(ctx.index)
                 .filter(|candidate| scope.matches(&candidate.path, ctx.index))
                 .count(),
         )

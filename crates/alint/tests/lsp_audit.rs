@@ -5,7 +5,7 @@
 //!      the "clear the old config error" publish),
 //!   3. a full check overlays unsaved buffers instead of republishing
 //!      stale on-disk results,
-//!   4. per-document config discovery (nearest `.alint.yml`), a broken
+//!   4. config discovery (the workspace folder's `.alint.yml`), a broken
 //!      config disables the stale engine, `baseline:` is honored,
 //!      multi-root workspaces, and `exit` terminates the process.
 //!
@@ -16,7 +16,6 @@ use crate::lsp_common;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -201,10 +200,13 @@ fn lsp_full_check_does_not_clobber_unsaved_buffer() {
     server.shutdown();
 }
 
-/// (4a) Per-document discovery: a file under `pkg/` is linted by
-/// `pkg/.alint.yml` (the nearest config), not the workspace root's.
+/// (4a) The workspace folder's config governs every file in it, as `alint
+/// check` from the folder does: a file under `pkg/` is linted by the root's
+/// config, not by `pkg/.alint.yml`, which (without `nested_configs: true`)
+/// the CLI never reads. Until v0.23 the nearest config governed, which gave
+/// a vendored package's `.alint.yml` the trust of the user's own.
 #[test]
-fn lsp_uses_nearest_config_per_document() {
+fn lsp_a_package_config_does_not_govern_without_nested_configs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::write(root.join(".alint.yml"), NO_TODO).unwrap();
@@ -219,13 +221,24 @@ fn lsp_uses_nearest_config_per_document() {
     std::fs::write(root.join("pkg/a.txt"), text).unwrap();
     let file_uri = uri_of(&root.join("pkg/a.txt"));
 
+    let cli = crate::hermetic::command(env!("CARGO_BIN_EXE_alint"))
+        .args(["check", "--format", "json"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let cli_out = String::from_utf8_lossy(&cli.stdout);
+    assert!(
+        cli_out.contains("no-todo") && !cli_out.contains("pkg-no-fixme"),
+        "{cli_out}"
+    );
+
     let mut server = start(root);
     open(&mut server, &file_uri, text);
     let diags = wait_for_diagnostics(&server.rx, &file_uri);
     assert_eq!(
         codes(&diags),
-        vec!["pkg-no-fixme"],
-        "pkg/a.txt is governed by pkg/.alint.yml: {diags:?}"
+        vec!["no-todo"],
+        "pkg/a.txt is governed by the workspace's .alint.yml: {diags:?}"
     );
     server.shutdown();
 }
@@ -254,7 +267,7 @@ fn lsp_honors_nested_configs_like_the_cli() {
     std::fs::write(root.join("pkg/a.txt"), text).unwrap();
     let file_uri = uri_of(&root.join("pkg/a.txt"));
 
-    let cli = Command::new(env!("CARGO_BIN_EXE_alint"))
+    let cli = crate::hermetic::command(env!("CARGO_BIN_EXE_alint"))
         .args(["check", "--format", "json"])
         .current_dir(root)
         .output()
@@ -365,7 +378,7 @@ fn lsp_honors_config_baseline() {
     )
     .unwrap();
     std::fs::write(root.join("a.txt"), "old TODO\n").unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_alint"))
+    let status = crate::hermetic::command(env!("CARGO_BIN_EXE_alint"))
         .args(["baseline", "--quiet"])
         .current_dir(root)
         .status()
@@ -512,4 +525,96 @@ fn lsp_exits_one_on_exit_without_shutdown() {
     let mut server = start(tmp.path());
     server.send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
     assert_eq!(wait_exit(&mut server, Duration::from_secs(10)), Some(1));
+}
+
+#[test]
+fn lsp_v024_config_spans_no_duplicate_keys_did_change_and_protocol_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // 1. Pre-initialize request returns JSON-RPC `-32002` (ServerNotInitialized, #607).
+    let mut raw_server = spawn_server(root);
+    raw_server.send(&json!({
+        "jsonrpc": "2.0", "id": 99, "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": uri_of(&root.join("a.yaml")) },
+            "position": { "line": 0, "character": 0 }
+        }
+    }));
+    let err_resp = loop {
+        let msg = raw_server
+            .rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for ServerNotInitialized response");
+        if msg["id"] == 99 {
+            break msg;
+        }
+    };
+    assert_eq!(
+        err_resp["error"]["code"].as_i64(),
+        Some(-32002),
+        "expected ServerNotInitialized (-32002): {err_resp}"
+    );
+    raw_server.send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+    let _ = wait_exit(&mut raw_server, Duration::from_secs(5));
+
+    // 2. `no_duplicate_keys` fires live on `didChange` and clears when fixed, and
+    //    `$/cancelRequest` is handled cleanly without crashing.
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: no-dups\n    kind: no_duplicate_keys\n    paths: \"*.yaml\"\n    level: error\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("cfg.yaml"), "a: 1\nb: 2\n").unwrap();
+    let cfg_uri = uri_of(&root.join("cfg.yaml"));
+    let alint_uri = uri_of(&root.join(".alint.yml"));
+
+    let mut server = start(root);
+    open(&mut server, &cfg_uri, "a: 1\nb: 2\n");
+    let initial = wait_for_diagnostics(&server.rx, &cfg_uri);
+    assert!(
+        initial.is_empty(),
+        "clean yaml should have no diagnostics: {initial:?}"
+    );
+
+    change(&mut server, &cfg_uri, 2, "a: 1\na: 2\n");
+    let (_, dups) = next_publish(&server.rx, &cfg_uri);
+    assert_eq!(codes(&dups), vec!["no-dups"], "{dups:?}");
+
+    change(&mut server, &cfg_uri, 3, "a: 1\nb: 2\n");
+    let (_, cleared) = next_publish(&server.rx, &cfg_uri);
+    assert!(
+        cleared.is_empty(),
+        "fixed yaml should clear diagnostics: {cleared:?}"
+    );
+
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancelRequest",
+        "params": { "id": 12345 }
+    }));
+
+    // 3. Config error spans (#571): nested unknown field highlights exact nested key,
+    //    not top-level `level:`.
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: r1\n    kind: content_matches\n    paths: '*.rs'\n    pattern: foo\n    level: error\n    scope_filter:\n      level: error\n",
+    )
+    .unwrap();
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWatchedFiles",
+        "params": { "changes": [{ "uri": alint_uri, "type": 2 }] }
+    }));
+    let cfg_diags = wait_for_diagnostics(&server.rx, &alint_uri);
+    assert!(
+        !cfg_diags.is_empty(),
+        "expected config diagnostic on .alint.yml"
+    );
+    assert_eq!(
+        cfg_diags[0]["range"]["start"]["line"].as_u64(),
+        Some(8),
+        "expected nested `scope_filter.level` span at line 8: {cfg_diags:?}"
+    );
+    server.shutdown();
 }

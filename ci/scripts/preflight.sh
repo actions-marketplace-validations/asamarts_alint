@@ -20,9 +20,17 @@
 #   - coverage (~5 min; not load-bearing for correctness)
 #   - cross-platform build matrix (~10 min wall-clock for the five
 #     release targets — release.yml is the gate that matters)
-#   - shell-tests (~1s; CI runs `ci/scripts/shell-tests.sh` as its
+#   - shell-tests (~3 min; CI runs `ci/scripts/shell-tests.sh` as its
 #     own job — opt in locally with that script if you've changed
 #     anything under ci/scripts/*.sh)
+#   - YAML compare mode (the workspace's tests again, with every
+#     decode checked against libyaml and saphyr; CI's `YAML Compare`
+#     job and the release preflight run `ci/scripts/yaml-compare.sh`;
+#     opt in locally when a change touches how alint reads YAML)
+#
+# CONTRIBUTING.md's "Not in `preflight.sh`" list names every script
+# the release preflight runs that this bundle does not, and
+# ci/scripts/test-release-preflight-parity.sh keeps it complete.
 #   - examples-validate (~30s build + run; CI runs it as its own
 #     job when examples/ or schemas/ change)
 #
@@ -64,6 +72,9 @@ run() {
 #     snapshots
 #   - doc: ~10s; rustdoc warnings would otherwise bypass
 #     check / test / clippy
+#   - docs-overlay: ~1s; a line added since the latest v* tag
+#     in a page alint.org overlays from main must sit in a
+#     since-block (needs the tags: `git fetch --tags`)
 #   - dogfood: ~5s if release binary is fresh; runs alint
 #     against its own repo
 #
@@ -72,10 +83,11 @@ run() {
 # things broken in one pass instead of fix-rerun-fix-rerun.
 run fmt           bash ci/scripts/fmt.sh                          || true
 run clippy        bash ci/scripts/clippy.sh                       || true
-run shadow-feature bash ci/scripts/check-shadow-feature-tree.sh  || true
 run test          bash ci/scripts/test.sh                         || true
 run doc           bash ci/scripts/docs.sh                         || true
+run docs-overlay  python3 ci/scripts/check-docs-overlay-since.py || true
 run version-pins  bash ci/scripts/check-version-pins.sh           || true
+run v2-schema-id  bash ci/scripts/check-v2-schema-id.sh           || true
 run dep-floors    bash ci/scripts/check-workspace-dep-floors.sh   || true
 run secrets-inv   bash ci/scripts/check-secrets-inventory.sh      || true
 run dogfood       bash ci/scripts/dogfood.sh                      || true

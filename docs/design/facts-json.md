@@ -11,7 +11,7 @@ Pages because the consumer and producer disagreed on a hand-counted number.
 ## 1. Problem
 
 alint asserts its own surface area as prose in many places — the README sentence
-("102 rule kinds across 13 families, plus 11 aliases; 24 bundled ecosystem rulesets, 26 auto-fix
+("105 rule kinds across 13 families, plus 11 aliases; 25 bundled ecosystem rulesets, 26 auto-fix
 ops, 8 output formats", "13 subcommands"), `docs/site/about/index.md`, and the
 alint.org marketing site (a separate, private repo). Every one of these is a
 hand-maintained number that drifts the instant a rule kind, fixer, formatter, or
@@ -42,7 +42,7 @@ volatile fields, so it is committed and content-diff gated like the schema.
 
 ```json
 {
-  "format_version": 6,
+  "format_version": 7,
   "alint_version": "0.19.0",
   "counts": {
     "rule_kinds": 102,
@@ -78,6 +78,9 @@ volatile fields, so it is committed and content-diff gated like the schema.
   },
   "compatibility": {
     "config_versions": [1],
+    "experimental_config_versions": [2],
+    "kind_config_versions": { "constraint": 2 },
+    "experimental_rule_kinds": ["constraint"],
     "policy_test_versions": [1]
   },
   "bundled_rulesets": ["apache/governance", "go", "rust", "..."],
@@ -97,7 +100,13 @@ list-backed counts equal their list lengths; `auto_fix_ops` is count-only.
 `facts.json` ships alongside the volatile build-time `manifest.json`. Format v4 added the
 `kind_meta` inventory. Format v5 added `compatibility`, derived from the config and policy-test
 runtime constants. Format v6 adds each canonical kind's allowed/required trace stages, preview
-capability, and nested-evaluation capability to that same inventory. The alint.org facts loader
+capability, and nested-evaluation capability to that same inventory. Format v7 adds
+`compatibility.experimental_config_versions`, the versions a build loads but does not yet call
+stable (`[2]` in v0.23); `config_versions` stays the stable list. It also adds
+`compatibility.kind_config_versions`, the lowest config version of each kind that needs more than
+version 1 (`{"constraint": 2}`), and `compatibility.experimental_rule_kinds`, the kinds only an
+experimental config version can use; both were added before v0.23 shipped, so the format stays
+v7. A kind in neither runs in every config version. The alint.org facts loader
 ignores unknown keys; its supported-version checks apply to the separate bundle manifest.
 
 ## 3. Semantics
@@ -112,10 +121,14 @@ uses, so `facts.json` can never disagree with the README:
 | `rule_aliases` (count and map) | `ALIAS_TO_CANONICAL` in the generated category bridge |
 | `kind_meta` | canonical `KindMeta` records in the built-in `RuleRegistry`; aliases resolve through `rule_aliases` |
 | `compatibility.config_versions` | `Config::{MIN_SUPPORTED_VERSION,CURRENT_VERSION}` |
+| `compatibility.experimental_config_versions` | `alint_dsl::EXPERIMENTAL_CONFIG_VERSIONS` |
+| `compatibility.kind_config_versions` | `RuleRegistry::min_config_version` of each built-in kind, kept when above 1 |
+| `compatibility.experimental_rule_kinds` | the kinds whose minimum config version is in `EXPERIMENTAL_CONFIG_VERSIONS` |
 | `compatibility.policy_test_versions` | `alint_testkit::POLICY_TEST_VERSION` |
-| `rule_kinds` (list) | accepted `kind:` values in `crates/alint-dsl/tests/fixtures/all_kinds.yaml`, aliases included |
+| `rule_kinds` (list) | accepted `kind:` values in `crates/alint-dsl/tests/fixtures/all_kinds.yaml` and `all_kinds_v2.yaml`, aliases included |
 | `families` | non-meta `## ` headings in `docs/rules.md` |
-| `bundled_rulesets` | `.yml` files (recursive) under `crates/alint-dsl/rulesets/v1/` |
+| `bundled_rulesets` | `.yml` files (recursive) under `crates/alint-dsl/rulesets/<rev>/` (bare names must be unique across revisions; collisions fail `gen-facts`) |
+| `bundled_ruleset_sizes` | direct top-level `rules:` count per entry in `bundled_rulesets` (collisions across revisions fail `gen-facts`) |
 | `output_formats` | variants of `enum Format` in `crates/alint-output/src/lib.rs`, lowercased |
 | `subcommands` | `CLI_REFERENCE_SUBCMDS` (itself pinned to `enum Command` by a test) |
 | `auto_fix_ops` (count) | `FixSpec::ALL_OP_NAMES` in `alint-core` |

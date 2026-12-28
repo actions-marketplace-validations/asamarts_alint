@@ -22,6 +22,7 @@ PERMISSION_KEYS = {
 
 EXPECTED_TOP = {
     'action-selftest.yml': {'contents': 'read'},
+    'advisories.yml': {'contents': 'read'},
     'bench-docker.yml': {},
     'bench-record.yml': {},
     'ci.yml': {'contents': 'read'},
@@ -35,7 +36,9 @@ EXPECTED_TOP = {
     'kani.yml': {'contents': 'read'},
     'mutants.yml': {'contents': 'read'},
     'post-publish-smoke.yml': {'contents': 'read'},
+    'pull-request-title.yml': {'contents': 'read'},
     'release.yml': {},
+    'yaml-differential.yml': {'contents': 'read'},
 }
 
 EXPECTED_JOB_OVERRIDES = {
@@ -72,8 +75,8 @@ EXPECTED_JOB_OVERRIDES = {
         'contents': 'read',
         'id-token': 'write',
     },
+    ('release.yml', 'build-wheels'): {'contents': 'read'},
     ('release.yml', 'publish-pypi'): {
-        'contents': 'read',
         'id-token': 'write',
     },
     ('release.yml', 'homebrew'): {'contents': 'read'},
@@ -196,6 +199,7 @@ def effective_permissions(workflow: str, job: str) -> dict[str, str]:
 
 ORDINARY_READ_ONLY_WORKFLOWS = {
     'action-selftest.yml',
+    'advisories.yml',
     'ci.yml',
     'corpus-replay.yml',
     'coverage.yml',
@@ -226,7 +230,7 @@ EXTERNAL_WRITE_EXEMPTIONS = {
     # dedicated deploy key; the current repository token stays contents: read.
     ('release.yml', 'homebrew', 'git push'): (
         'ssh-private-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}',
-        'git clone git@github.com:asamarts/homebrew-alint.git tap',
+        'git clone git@github.com:zeropier/homebrew-alint.git tap',
     ),
 }
 
@@ -253,7 +257,10 @@ WRITE_INDICATORS = (
     (re.compile(r'\bgh\s+workflow\s+run\b'), 'actions', 'workflow dispatch'),
     (re.compile(r'^\s*push:\s*true\s*$', re.MULTILINE), 'packages', 'registry push'),
     (re.compile(r'actions/attest-build-provenance@'), 'attestations', 'GitHub attestation'),
+    (re.compile(r'actions/attest@'), 'attestations', 'GitHub SBOM attestation'),
 )
+
+PIP_INSTALL_RE = re.compile(r'\b(?:python3?\s+-m\s+)?pip3?\s+install\b[^\n]*')
 
 for workflow, (_, jobs) in parsed.items():
     for job_name, job in jobs.items():
@@ -264,6 +271,13 @@ for workflow, (_, jobs) in parsed.items():
         for pattern, permission, marker in WRITE_INDICATORS:
             if pattern.search(code):
                 require_write(workflow, job_name, permission, marker, code)
+        effective = effective_permissions(workflow, job_name)
+        for match in PIP_INSTALL_RE.finditer(code):
+            cmd = match.group(0)
+            if effective.get('id-token') == 'write':
+                fail(f'{workflow}:{job_name}: pip install is prohibited in a job with id-token: write')
+            if '==' not in cmd and '-r ' not in cmd and '--requirement' not in cmd:
+                fail(f'{workflow}:{job_name}: unpinned pip install is prohibited: {cmd.strip()}')
 
 # Review approval is intentionally prohibited while GitHub's combined
 # create/approve setting must remain enabled for bench-record's `gh pr create`.

@@ -173,9 +173,26 @@ fn git_mode(st_mode: u32) -> u32 {
 /// paths. `ESC` (0x1b) and `BEL` (0x07) -- the screen-clear / banner-forge /
 /// OSC-injection vectors -- are the ones that matter.
 fn has_terminal_control(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .any(|&c| (c < 0x20 && c != b'\t' && c != b'\n' && c != b'\r') || c == 0x7f)
+    for (i, &c) in bytes.iter().enumerate() {
+        if c == b'\r' {
+            // Allow Windows CRLF (`\r\n`), but treat a bare `\r` as a terminal
+            // control byte: `similar` splits lines on bare `\r` without
+            // emitting `\n`, which lets a diff line visually overwrite itself.
+            if bytes.get(i + 1) != Some(&b'\n') {
+                return true;
+            }
+        } else if (c < 0x20 && c != b'\t' && c != b'\n') || c == 0x7f {
+            return true;
+        }
+    }
+    // Also treat UTF-8 C1 controls (U+0080..=U+009F, e.g. 8-bit CSI U+009B)
+    // and display-deceptive Unicode characters (bidi overrides/isolates,
+    // zero-width, astral tags) as unsafe to echo verbatim to a terminal.
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        text.chars().any(|c| {
+            (0x80..=0x9f).contains(&(c as u32)) || alint_core::invisible::is_deceptive_on_display(c)
+        })
+    })
 }
 
 /// `a/<path>`, git-C-quoted if the path needs it (the `---` / `diff --git` side).
@@ -199,7 +216,10 @@ fn b(path: &str) -> String {
 fn git_quote_path(s: &str) -> String {
     let needs_quote = s
         .bytes()
-        .any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\' || byte == 0x7f);
+        .any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\' || byte == 0x7f)
+        || s.chars().any(|c| {
+            (0x80..=0x9f).contains(&(c as u32)) || alint_core::invisible::is_deceptive_on_display(c)
+        });
     if !needs_quote {
         return s.to_string();
     }
@@ -233,18 +253,20 @@ fn write_hunks(a: &str, b: &str, old: &str, new: &str, w: &mut dyn Write) -> std
 
 /// One-line summary for a staged change whose content isn't UTF-8, per kind.
 fn write_binary_summary(fix: &StagedFix, w: &mut dyn Write) -> std::io::Result<()> {
-    let path = to_slash(&fix.path);
+    let path_slash = to_slash(&fix.path);
+    let path = crate::sanitize::sanitize_terminal(&path_slash);
     match &fix.kind {
         StagedKind::Create => writeln!(w, "Binary file {path} created ({} bytes)", fix.new.len()),
         StagedKind::Delete => writeln!(w, "Binary file {path} deleted ({} bytes)", fix.old.len()),
         StagedKind::Rename { from } => {
+            let from_slash = to_slash(from);
+            let from = crate::sanitize::sanitize_terminal(&from_slash);
             if fix.old == fix.new {
-                writeln!(w, "Binary file renamed {} -> {path}", to_slash(from))
+                writeln!(w, "Binary file renamed {from} -> {path}")
             } else {
                 writeln!(
                     w,
-                    "Binary file renamed {} -> {path} ({} -> {} bytes)",
-                    to_slash(from),
+                    "Binary file renamed {from} -> {path} ({} -> {} bytes)",
                     fix.old.len(),
                     fix.new.len()
                 )
@@ -534,5 +556,72 @@ mod tests {
             !out.contains("+++ /dev/null"),
             "stale hunkless stanza: {out:?}"
         );
+    }
+
+    #[test]
+    fn binary_summary_sanitizes_terminal_escapes_in_paths() {
+        let staged = vec![StagedFix {
+            path: PathBuf::from("src/\x1b[2Jevil.bin"),
+            old: vec![0xff, 0x00],
+            new: vec![0xfe, 0x01],
+            kind: StagedKind::Rename {
+                from: PathBuf::from("old/\x1b[31mfrom.bin"),
+            },
+        }];
+        let out = render(&staged);
+        assert!(
+            !out.contains('\x1b'),
+            "binary summary leaked raw ESC in path: {out:?}"
+        );
+    }
+
+    #[test]
+    fn diff_blocks_c1_and_invisible_bidi_controls_in_content_and_paths() {
+        // C1 CSI (`\u{009b}`) and bidi override (`\u{202e}`) in content must
+        // force binary summary rather than echoing raw escape sequences.
+        let c1_content = render(&[fix(
+            "a.txt",
+            "hello\n",
+            "hello\u{009b}31mworld\u{202e}\n",
+            StagedKind::Modify,
+        )]);
+        assert!(!c1_content.contains('\u{009b}'), "{c1_content:?}");
+        assert!(!c1_content.contains('\u{202e}'), "{c1_content:?}");
+        assert!(c1_content.to_lowercase().contains("binary"), "{c1_content}");
+
+        // C1 / bidi in filenames must be octal-escaped by git_quote_path.
+        let bidi_path = render(&[fix(
+            "src/\u{202e}evil\u{009b}.txt",
+            "a\n",
+            "b\n",
+            StagedKind::Modify,
+        )]);
+        assert!(!bidi_path.contains('\u{202e}'), "{bidi_path:?}");
+        assert!(!bidi_path.contains('\u{009b}'), "{bidi_path:?}");
+    }
+
+    #[test]
+    fn bare_cr_is_summarized_as_binary_while_crlf_stays_unified_diff() {
+        assert!(has_terminal_control(b"evil();\r// ok\n"));
+        assert!(has_terminal_control(b"trailing\r"));
+        assert!(!has_terminal_control(b"line1\r\nline2\r\n"));
+
+        let out = render(&[fix(
+            "trojan.rs",
+            "evil();\r// ok  \n",
+            "evil();\r// ok\n",
+            StagedKind::Modify,
+        )]);
+        assert!(!out.contains('\r'), "bare CR must not reach diff: {out:?}");
+        assert!(out.to_lowercase().contains("binary"), "{out}");
+
+        let crlf = render(&[fix(
+            "win.rs",
+            "hello  \r\n",
+            "hello\r\n",
+            StagedKind::Modify,
+        )]);
+        assert!(crlf.contains("--- a/win.rs"), "{crlf}");
+        assert!(!crlf.to_lowercase().contains("binary"), "{crlf}");
     }
 }

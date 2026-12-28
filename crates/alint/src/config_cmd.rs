@@ -1,6 +1,6 @@
 //! Shared output setup and configuration loading commands.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -8,7 +8,10 @@ use alint_core::RuleRegistry;
 use alint_output::{ColorChoice, Format, GlyphSet, HumanOptions, sanitize_terminal as term};
 use anyhow::{Context, Result, bail};
 
-use super::{Cli, error_is_internal, print_stdout_line, terminal_error};
+use super::{
+    Cli, error_is_internal, fact_pattern_hints, print_stdout_line, redact_environment_values,
+    remember_environment_values, terminal_error,
+};
 
 /// Build the stdout writer + human-format options from the
 /// user's `--color` / `--ascii` flags.
@@ -81,8 +84,23 @@ pub(super) struct LoadedConfig {
     pub(super) respect_gitignore: bool,
     pub(super) extra_ignores: Vec<String>,
     pub(super) fix_size_limit: Option<u64>,
+    pub(super) limits: alint_core::ConfigLimits,
     /// The `baseline:` config key (the raw repo-root-relative path), if set.
     pub(super) baseline: Option<PathBuf>,
+    /// Whether `baseline:` came from an environment interpolation (`{{env.*}}`).
+    pub(super) baseline_from_environment: bool,
+    /// The resolved local files the configuration came from, which a fix from
+    /// an `extends:`'d ruleset never writes.
+    pub(super) config_files: Vec<PathBuf>,
+    /// Subset of `config_files` reachable only via an environment-chosen
+    /// `extends:` entry, so fix refusals structurally mask their paths.
+    pub(super) environment_config_files: Vec<PathBuf>,
+    /// A version 2 configuration's resolved selectors and relations (`None`
+    /// for version 1), which `list` shows after the rules.
+    pub(super) relation_plan: Option<std::sync::Arc<alint_core::relation::plan::Plan>>,
+    /// Loaded with `--untrusted`: its engine reads an empty environment
+    /// ([`engine_environment`]).
+    pub(super) untrusted: bool,
     /// The loaded top-level config file.
     config_path: PathBuf,
 }
@@ -119,9 +137,11 @@ impl LoadedConfig {
 /// - `0` — config valid, all N rules built cleanly
 /// - `1` — config invalid (load / build / when-parse error). The
 ///   underlying error message includes the v0.9.15 Phase 3 +
+/// - `1` — config is invalid or not found (YAML syntax, unknown rule kind,
+///   bad regex/glob, invalid `when:`, missing config file, etc.), with
 ///   Phase 4 enrichments (did-you-mean, `JSONPath` dashed-key hints,
 ///   `&&` → `and` keyword hints, etc.)
-/// - `2` — invocation error (file missing, etc.) — propagated by
+/// - `2` — CLI invocation error (unsupported `--format`, etc.) — propagated by
 ///   `main`'s top-level error handler.
 /// - `3` — internal error (e.g. a bundled ruleset shipped inside the binary
 ///   fails to parse) — classified by `error_is_internal`, distinguishing an
@@ -137,12 +157,13 @@ pub(super) fn cmd_validate_config(
     // regardless of position (a global `--format sarif` before the subcommand
     // is merged into this `format` by clap). validate-config has only a human
     // and a json renderer.
-    let fmt: Format = format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-    if !matches!(fmt, Format::Human | Format::Json) {
-        bail!(
+    let fmt = match Format::parse_for(format, &[Format::Human, Format::Json]) {
+        Ok(Ok(fmt)) => fmt,
+        Ok(Err(_)) => bail!(
             "`alint validate-config` supports only `--format human` or `--format json` (got {format:?})"
-        );
-    }
+        ),
+        Err(msg) => bail!("{msg}"),
+    };
 
     // Resolve the config path. Three sources, in priority order:
     // 1. positional `path` arg — file path or directory (most explicit;
@@ -151,59 +172,80 @@ pub(super) fn cmd_validate_config(
     //    config in this repo")
     // 2. `--config` global flag (carried via `cli.config`)
     // 3. discovery from the current directory (same as `check`)
-    let config_path: PathBuf = if let Some(p) = path {
+    let (config_path, repo_root): (PathBuf, Option<PathBuf>) = if let Some(p) = path {
         if p.is_dir() {
-            if let Some(found) = alint_dsl::discover(&p) {
-                found
+            if let Some(found) = discover_config(&p) {
+                let root = found.parent().map_or_else(|| p.clone(), Path::to_path_buf);
+                (found, Some(root))
             } else {
                 let err = anyhow::anyhow!(
                     "no .alint.yml found under directory {} \
                      (run `alint init` there to scaffold one)",
                     p.display()
                 );
-                return emit_validate_failure(&err, None, format);
+                return emit_validate_failure(&err, None, fmt, cli);
             }
         } else {
-            p
+            let root = p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            (p, root)
         }
     } else if let Some(first) = cli.config.first() {
-        first.clone()
-    } else if let Some(p) = alint_dsl::discover(Path::new(".")) {
-        p
+        let cwd = std::env::current_dir().ok();
+        (first.clone(), cwd)
+    } else if let Some(p) = discover_config(Path::new(".")) {
+        let root = p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        (p, root)
     } else {
         let err = anyhow::anyhow!(
             "no .alint.yml found (searched from {}) \
              (run `alint init` to scaffold one)",
             Path::new(".").display()
         );
-        return emit_validate_failure(&err, None, format);
+        return emit_validate_failure(&err, None, fmt, cli);
     };
 
     if !config_path.exists() {
         let err = anyhow::anyhow!("config file not found: {}", config_path.display());
-        return emit_validate_failure(&err, Some(&config_path), format);
+        return emit_validate_failure(&err, Some(&config_path), fmt, cli);
     }
 
     // Same load + build + when-parse path as `check`, with the
     // failures plumbed back as a Result for the validate handler
     // rather than aborting the run.
-    match validate_config_inner(&config_path, cli) {
-        Ok((rule_count, hints)) => {
-            emit_validate_success(rule_count, &hints, &config_path, format, cli)
-        }
-        Err(e) => emit_validate_failure(&e, Some(&config_path), format),
+    match validate_config_inner(&config_path, repo_root.as_deref(), cli) {
+        Ok(validated) => emit_validate_success(&validated, &config_path, fmt, cli),
+        Err(e) => emit_validate_failure(&e, Some(&config_path), fmt, cli),
     }
+}
+
+/// What `validate-config` reports about a valid config.
+struct Validated {
+    rule_count: usize,
+    hints: Vec<alint_core::pattern_hints::ConfigHint>,
+    config_version: u32,
 }
 
 fn validate_config_inner(
     config_path: &Path,
+    repo_root: Option<&Path>,
     cli: &Cli,
-) -> Result<(usize, Vec<alint_core::pattern_hints::ConfigHint>)> {
+) -> Result<Validated> {
     let registry = cli.registry();
-    let config = alint_dsl::load_with(
-        config_path,
-        &alint_dsl::LoadOptions::with_catalog(registry.catalog()),
-    )?;
+    let mut options = load_options(&registry, cli);
+    if let Some(root) = repo_root {
+        options = options.with_repository_root(Some(root.to_path_buf()));
+    }
+    let config = alint_dsl::load_with(config_path, &options)?;
+    remember_environment_values(&config);
+    refuse_spawning(&config, &registry, None, cli)?;
+    alint_core::validate_ignore_patterns(&config.ignore).context("validating `ignore` patterns")?;
+    alint_core::validate_facts(&config.facts).context("validating `facts`")?;
     let mut count = 0usize;
     let mut hints = Vec::new();
     for spec in &config.rules {
@@ -216,8 +258,8 @@ fn validate_config_inner(
         // Structurally validate any nested `require:` sub-rules (unknown
         // kind / option / missing field) — the cross-file iteration rules
         // build these lazily, so without this they slip past validate-config.
-        rule.validate_nested(&registry)
-            .map_err(|error| spec.redact_configuration_error(error))
+        registry
+            .validate_nested(spec, rule.as_ref())
             .with_context(|| format!("building rule {:?}", spec.id))?;
         hints.extend(alint_core::pattern_hints::rule_tree_hints(
             &registry,
@@ -226,57 +268,127 @@ fn validate_config_inner(
         ));
         if let Some(when_src) = &spec.when {
             alint_core::when::parse(when_src)
-                .map_err(|error| anyhow::anyhow!(spec.redact_configuration_message(error)))
+                .map_err(|error| anyhow::anyhow!(spec.redact_when_error(error)))
                 .with_context(|| format!("rule {:?}: parsing `when`", spec.id))?;
         }
         count += 1;
     }
-    hints.extend(alint_core::pattern_hints::fact_hints(&config.facts));
-    Ok((count, hints))
+    hints.extend(fact_pattern_hints(&config.facts));
+    Ok(Validated {
+        rule_count: count,
+        hints,
+        config_version: config.version,
+    })
 }
 
 fn emit_validate_success(
-    rule_count: usize,
-    hints: &[alint_core::pattern_hints::ConfigHint],
+    validated: &Validated,
     config_path: &Path,
-    format: &str,
+    format: Format,
     cli: &Cli,
 ) -> Result<ExitCode> {
-    if format == "json" {
+    let Validated {
+        rule_count,
+        hints,
+        config_version,
+    } = validated;
+    let experimental = experimental_version_warning(*config_version, config_path);
+    if format == Format::Json {
         // Pattern hints are advisory: the config is still valid.
-        let warnings: Vec<String> = hints.iter().map(ToString::to_string).collect();
+        // A fact's id may be read from the environment.
+        let warnings: Vec<String> = experimental
+            .iter()
+            .cloned()
+            .chain(
+                hints
+                    .iter()
+                    .map(|hint| redact_environment_values(&hint.to_string()).into_owned()),
+            )
+            .collect();
         let envelope = serde_json::json!({
             "valid": true,
             "rule_count": rule_count,
             "config_path": config_path.display().to_string(),
+            "config_version": config_version,
             "error": serde_json::Value::Null,
             "warnings": warnings,
         });
         print_stdout_line(&serde_json::to_string(&envelope)?)?;
     } else {
         // human format
+        if let Some(warning) = &experimental {
+            eprintln!("alint: warning: {}", term(warning));
+        }
         if !cli.quiet {
             for hint in hints {
-                eprintln!("alint: warning: {}", term(&hint.to_string()));
+                eprintln!(
+                    "alint: warning: {}",
+                    term(&redact_environment_values(&hint.to_string()))
+                );
             }
         }
-        print_stdout_line(&format!(
-            "✓ Config valid: {rule_count} rule(s) loaded from {}",
+        // A version 1 config's line is unchanged; an experimental version is
+        // named on it.
+        let version = if experimental.is_some() {
+            format!(" (config version {config_version}, experimental)")
+        } else {
+            String::new()
+        };
+        let (mut out, opts) = crate::render_env(cli)?;
+        let ok = alint_output::style::SUCCESS;
+        let line = format!(
+            "{ok}{}{ok:#} Config valid: {rule_count} rule(s) loaded from {}{version}",
+            opts.glyphs.success,
             term(&config_path.display().to_string())
-        ))?;
+        );
+        crate::tolerate_broken_pipe(writeln!(out, "{line}"))?;
+        let _ = out.flush();
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The warning for a config of an experimental version (`version: 2` in
+/// v0.23), without the `alint: warning: ` prefix; `None` for a stable one.
+fn experimental_version_warning(version: u32, config_path: &Path) -> Option<String> {
+    alint_dsl::EXPERIMENTAL_CONFIG_VERSIONS
+        .contains(&version)
+        .then(|| {
+            format!(
+                "`version: {version}` is experimental; its syntax may change before a release \
+                 declares it stable, v0.25 at the earliest ({})",
+                config_path.display()
+            )
+        })
+}
+
+/// Print the experimental-version warning for the loaded config, once per
+/// run, whatever `--quiet` says: like the warning for a skipped config, it is
+/// about what was loaded, not a finding.
+pub(super) fn warn_if_experimental(config: &alint_core::Config, config_path: &Path) {
+    warn_if_experimental_version(config.version, config_path);
+}
+
+/// [`warn_if_experimental`] for a config of `version` at `config_path` (for
+/// `alint test`, the policy test that holds it).
+pub(super) fn warn_if_experimental_version(version: u32, config_path: &Path) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(warning) = experimental_version_warning(version, config_path)
+        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("alint: warning: {}", term(&warning));
+    }
 }
 
 fn emit_validate_failure(
     err: &anyhow::Error,
     config_path: Option<&Path>,
-    format: &str,
+    format: Format,
+    cli: &Cli,
 ) -> Result<ExitCode> {
-    if format == "json" {
+    if format == Format::Json {
         // Render the error chain as a single string so editors get
         // the full context including did-you-mean hints.
-        let chain = format!("{err:#}");
+        let chain = redact_environment_values(&format!("{err:#}")).into_owned();
         let envelope = serde_json::json!({
             "valid": false,
             "rule_count": 0,
@@ -289,7 +401,14 @@ fn emit_validate_failure(
         // stdout consumers, then a one-line summary on stdout so
         // terminals show something either way.
         eprintln!("alint: {}", terminal_error(&format!("{err:#}")));
-        print_stdout_line("✗ Config invalid")?;
+        let (mut out, opts) = crate::render_env(cli)?;
+        let err_style = alint_output::style::ERROR;
+        crate::tolerate_broken_pipe(writeln!(
+            out,
+            "{err_style}{}{err_style:#} Config invalid",
+            opts.glyphs.error
+        ))?;
+        let _ = out.flush();
     }
     // An internal error (an alint bug — e.g. a shipped bundled ruleset that
     // fails to parse) is not the user's config being "invalid"; surface it as
@@ -318,10 +437,139 @@ pub(super) fn report_pattern_hints(
     let hints = entries
         .iter()
         .flat_map(|entry| entry.pattern_hints(registry))
-        .chain(alint_core::pattern_hints::fact_hints(facts));
+        .chain(fact_pattern_hints(facts));
     for hint in hints {
-        eprintln!("alint: warning: {}", term(&hint.to_string()));
+        eprintln!(
+            "alint: warning: {}",
+            term(&redact_environment_values(&hint.to_string()))
+        );
     }
+}
+
+/// The config at `config_path` as `export-agents-md` reads it: loaded with
+/// this run's options ([`load_options`]), refusing what `--no-spawn` and
+/// `--untrusted` refuse as `list` does, though it runs nothing.
+pub(super) fn load_for_export(
+    config_path: &Path,
+    repository_root: &Path,
+    registry: &RuleRegistry,
+    cli: &Cli,
+) -> Result<alint_core::Config> {
+    let options =
+        load_options(registry, cli).with_repository_root(Some(repository_root.to_path_buf()));
+    let config = alint_dsl::load_with(config_path, &options)?;
+    remember_environment_values(&config);
+    refuse_spawning(&config, registry, None, cli)?;
+    Ok(config)
+}
+
+/// With `--no-spawn` or `--untrusted`, refuse a config with an enabled rule
+/// (or the off rule `explain --trace` includes), fix or fact that spawns a
+/// process or runs Git.
+fn refuse_spawning(
+    config: &alint_core::Config,
+    registry: &RuleRegistry,
+    include_off_rule: Option<&str>,
+    cli: &Cli,
+) -> Result<()> {
+    let Some(flag) = cli.process_refusal() else {
+        return Ok(());
+    };
+    let enabled = config.rules.iter().filter(|spec| {
+        !matches!(spec.level, alint_core::Level::Off) || include_off_rule == Some(spec.id.as_str())
+    });
+    alint_dsl::refuse_spawning(enabled, &config.facts, registry.catalog(), flag)?;
+    Ok(())
+}
+
+/// An environment that holds nothing, which an `--untrusted` config reads.
+#[derive(Debug)]
+struct EmptyEnvironment;
+
+impl alint_dsl::EnvironmentProvider for EmptyEnvironment {
+    fn get(&self, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The options a config loads with. With `--untrusted`, as the language
+/// server loads an untrusted workspace's: a remote `extends:` is refused
+/// before anything is fetched, a top-level `allow_out_of_root:` is refused,
+/// and `{{env.NAME}}` reads an empty environment.
+fn load_options<'catalog>(
+    registry: &'catalog RuleRegistry,
+    cli: &Cli,
+) -> alint_dsl::LoadOptions<'catalog> {
+    let mut options = alint_dsl::LoadOptions::with_catalog(registry.catalog());
+    if cli.untrusted {
+        options.environment = std::sync::Arc::new(EmptyEnvironment);
+        options.remote_policy = alint_dsl::RemotePolicy::Deny;
+        options.out_of_root_policy = alint_dsl::OutOfRootPolicy::Deny;
+    }
+    options
+}
+
+/// `engine` with this run's `--as-of` date and, with `--untrusted`, an empty
+/// environment ([`engine_environment`]).
+pub(super) fn with_run_settings(engine: alint_core::Engine, cli: &Cli) -> alint_core::Engine {
+    let engine = match cli.as_of {
+        Some(analysis_time) => engine.with_analysis_time(analysis_time),
+        None => engine,
+    };
+    engine_environment(engine, cli.untrusted)
+}
+
+/// `engine`, which for a config loaded `--untrusted` ([`LoadedConfig::untrusted`])
+/// reads an empty environment for `env.*` in a `when:` and a legacy `${VAR}`,
+/// as an untrusted language-server session does.
+pub(super) fn engine_environment(
+    engine: alint_core::Engine,
+    untrusted: bool,
+) -> alint_core::Engine {
+    if untrusted {
+        engine.with_condition_environment(std::collections::BTreeMap::new())
+    } else {
+        engine
+    }
+}
+
+/// The config discovery finds from `start` (`alint_dsl::discover_config`),
+/// with a warning on stderr for each file it skipped because another user
+/// owns it.
+pub(crate) fn discover_config(start: &Path) -> Option<PathBuf> {
+    let discovery = alint_dsl::discover_config(start);
+    for skipped in &discovery.skipped {
+        eprintln!("{}", skipped_config_warning(skipped));
+    }
+    discovery.path
+}
+
+/// Print any visible warnings produced during the repository walk (for example
+/// unreadable, non-regular, or oversize ignore files above the checked root
+/// that were skipped rather than failing the walk, #568).
+///
+/// Deliberately emitted even under `--quiet`: a skipped parent ignore file
+/// alters which files are in scope, matching [`discover_config`]'s skipped
+/// config warnings.
+pub(crate) fn report_walk_warnings(index: &alint_core::FileIndex) {
+    for warning in index.walk_warnings() {
+        let redacted = redact_environment_values(warning);
+        eprintln!("alint: warning: {}", term(&redacted));
+    }
+}
+
+/// The warning for a config file discovery skipped, with how to use it: from
+/// its own directory, discovery takes a config whoever owns it.
+fn skipped_config_warning(path: &Path) -> String {
+    let (path, dir) = (
+        path.display().to_string(),
+        path.parent().unwrap_or(Path::new("")).display().to_string(),
+    );
+    let (shown, dir) = (term(&path), term(&dir));
+    format!(
+        "alint: warning: skipping {shown}: owned by another user; to use it if you trust it, run \
+         alint from {dir} or pass --config {shown}"
+    )
 }
 
 pub(super) fn load_rules(cwd: &Path, cli: &Cli) -> Result<LoadedConfig> {
@@ -340,7 +588,7 @@ pub(super) fn load_rules_for_explain(
         // command's path remains authoritative.
         (first.clone(), cwd_abs)
     } else {
-        let config_path = alint_dsl::discover(cwd).ok_or_else(|| {
+        let config_path = discover_config(cwd).ok_or_else(|| {
             anyhow::anyhow!(
                 "no .alint.yml found (searched from {}) \
                  (run `alint init` to scaffold one)",
@@ -354,10 +602,11 @@ pub(super) fn load_rules_for_explain(
     };
     tracing::debug!(?config_path, "loading config");
     let registry = cli.registry();
-    let config = alint_dsl::load_with(
-        &config_path,
-        &alint_dsl::LoadOptions::with_catalog(registry.catalog()),
-    )?;
+    let options = load_options(&registry, cli).with_repository_root(Some(root.clone()));
+    let config = alint_dsl::load_with(&config_path, &options)?;
+    remember_environment_values(&config);
+    warn_if_experimental(&config, &config_path);
+    refuse_spawning(&config, &registry, include_off_rule, cli)?;
 
     let mut entries: Vec<alint_core::RuleEntry> = Vec::with_capacity(config.rules.len());
     for spec in &config.rules {
@@ -372,14 +621,15 @@ pub(super) fn load_rules_for_explain(
         // Structurally validate nested `require:` sub-rules at load, so a
         // typo'd nested kind/option fails here rather than lazily mid-walk
         // (or never, when the selector matches no entries).
-        rule.validate_nested(&registry)
-            .map_err(|error| spec.redact_configuration_error(error))
+        registry
+            .validate_nested(spec, rule.as_ref())
             .with_context(|| format!("building rule {:?}", spec.id))?;
         // Apply the top-level `allow_out_of_root:` policy (parsed from
-        // the user's own config only — never from `extends:`). A rule
-        // not opted in stays confined (the setter is a no-op for every
-        // kind that doesn't honor the flag).
-        let allow_out_of_root = config.allow_out_of_root.allows(&spec.id, &spec.kind);
+        // the user's own config only — never from `extends:`), to the
+        // user's own rules only: a rule an extended ruleset or a nested
+        // config shaped stays confined. A rule not opted in stays confined
+        // (the setter is a no-op for every kind that doesn't honor the flag).
+        let allow_out_of_root = config.allow_out_of_root.allows_rule(spec);
         rule.set_allow_out_of_root(allow_out_of_root);
         // Retain the whole spec (one `Arc`-wrapped clone) so `explain`/`list`
         // render every configured detail from a single source of truth. The
@@ -390,7 +640,7 @@ pub(super) fn load_rules_for_explain(
             .with_allow_out_of_root(allow_out_of_root);
         if let Some(when_src) = &spec.when {
             let expr = alint_core::when::parse(when_src)
-                .map_err(|error| anyhow::anyhow!(spec.redact_configuration_message(error)))
+                .map_err(|error| anyhow::anyhow!(spec.redact_when_error(error)))
                 .with_context(|| format!("rule {:?}: parsing `when`", spec.id))?;
             entry = entry.with_when(expr);
         }
@@ -405,7 +655,47 @@ pub(super) fn load_rules_for_explain(
         respect_gitignore: config.respect_gitignore,
         extra_ignores: config.ignore,
         fix_size_limit: config.fix_size_limit,
+        limits: config.limits,
         baseline: config.baseline,
+        baseline_from_environment: config.baseline_from_environment,
+        config_files: config.config_files,
+        environment_config_files: config.environment_config_files,
+        relation_plan: config.relation_plan,
+        untrusted: cli.untrusted,
         config_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The warning names the skipped file and how to use it, with any terminal
+    /// control in its path neutralised (a directory name someone else chose).
+    #[test]
+    fn a_skipped_config_is_named_in_a_warning() {
+        assert_eq!(
+            skipped_config_warning(Path::new("/tmp/.alint.yml")),
+            "alint: warning: skipping /tmp/.alint.yml: owned by another user; to use it if you \
+             trust it, run alint from /tmp or pass --config /tmp/.alint.yml"
+        );
+        let hostile = skipped_config_warning(Path::new("/tmp/\u{1b}]8;;x\u{7}/.alint.yml"));
+        assert!(!hostile.contains('\u{1b}'), "{hostile:?}");
+    }
+
+    /// Only an experimental version warns, and the warning names the config.
+    #[test]
+    fn an_experimental_version_is_named_in_a_warning() {
+        assert_eq!(
+            experimental_version_warning(1, Path::new(".alint.yml")),
+            None
+        );
+        assert_eq!(
+            experimental_version_warning(2, Path::new(".alint.yml")).as_deref(),
+            Some(
+                "`version: 2` is experimental; its syntax may change before a release declares \
+                 it stable, v0.25 at the earliest (.alint.yml)"
+            )
+        );
+    }
 }

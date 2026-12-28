@@ -276,7 +276,7 @@ fn flat_scaling_warnings(rows: &[Row]) -> Vec<String> {
     let mut warnings = Vec::new();
     for small in rows
         .iter()
-        .filter(|row| row.size_files == 1_000 && row.mode == "full")
+        .filter(|row| row.size_files == 1_000 && row.mode == "full" && row.scenario != "SYAML")
     {
         let Some(large) = rows.iter().find(|row| {
             row.size_files == 100_000
@@ -335,9 +335,36 @@ struct HfOutput {
     results: Vec<HfResult>,
 }
 
+/// One benchmark from `hyperfine --export-json`. Hyperfine 1.x writes the
+/// wall-clock statistics at the top level; 2.x (`"schema_version": 2`) moves
+/// them under `summary.time_wall_clock`, each with a unit, and the runs under
+/// `measurements`.
 #[derive(Debug, Deserialize)]
-struct HfResult {
-    command: String,
+#[serde(untagged)]
+enum HfResult {
+    V2 {
+        command: String,
+        summary: HfSummary,
+        measurements: Vec<HfMeasurement>,
+    },
+    V1 {
+        command: String,
+        #[serde(flatten)]
+        stats: HfStats,
+        times: Vec<f64>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct HfSummary {
+    time_wall_clock: HfStats,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfStats {
+    /// Only 2.x states it; 1.x always reports seconds.
+    #[serde(default)]
+    unit: Option<String>,
     mean: f64,
     /// Hyperfine reports `null` for stddev when only one
     /// measured run was made (no variance to compute). The
@@ -349,7 +376,54 @@ struct HfResult {
     median: f64,
     min: f64,
     max: f64,
-    times: Vec<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfMeasurement {
+    time_wall_clock: HfValue,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfValue {
+    value: f64,
+    unit: String,
+}
+
+impl HfResult {
+    /// The command, its wall-clock statistics, and every run's time, in
+    /// seconds, whichever schema hyperfine wrote.
+    fn wall_clock(self) -> Result<(String, HfStats, Vec<f64>)> {
+        let seconds = |unit: Option<&str>| unit.is_none_or(|unit| unit == "second");
+        match self {
+            Self::V1 {
+                command,
+                stats,
+                times,
+            } => Ok((command, stats, times)),
+            Self::V2 {
+                command,
+                summary,
+                measurements,
+            } => {
+                let stats = summary.time_wall_clock;
+                if !seconds(stats.unit.as_deref())
+                    || measurements
+                        .iter()
+                        .any(|run| !seconds(Some(&run.time_wall_clock.unit)))
+                {
+                    bail!(
+                        "hyperfine reported wall-clock time in {:?}, not seconds",
+                        stats.unit
+                    );
+                }
+                let times = measurements
+                    .into_iter()
+                    .map(|run| run.time_wall_clock.value)
+                    .collect();
+                Ok((command, stats, times))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,12 +501,14 @@ fn run_one(
     let raw = fs::read_to_string(&json_path)?;
     let parsed: HfOutput =
         serde_json::from_str(&raw).context("parsing hyperfine --export-json output")?;
-    let r = parsed
+    let (command, r, times) = parsed
         .results
         .into_iter()
         .next()
-        .context("hyperfine produced no results")?;
-    let times_ms = r.times.iter().map(|seconds| seconds * 1000.0).collect();
+        .context("hyperfine produced no results")?
+        .wall_clock()?;
+    let times_ms = times.iter().map(|seconds| seconds * 1000.0).collect();
+    let peak_rss_kb = measure_peak_rss_kb(&cmd_str, ignored_codes);
 
     Ok(Row {
         tool: tool.name().into(),
@@ -445,9 +521,75 @@ fn run_one(
         median_ms: r.median * 1000.0,
         min_ms: r.min * 1000.0,
         max_ms: r.max * 1000.0,
-        samples: r.times.len(),
+        samples: times.len(),
         times_ms,
-        command: r.command,
+        peak_rss_kb,
+        command,
+    })
+}
+
+/// Measure peak resident set size (max RSS in KiB) of `command` on a single
+/// post-hyperfine probe run using `/usr/bin/time`, so timed wall-clock runs
+/// incur zero wrapper overhead. Returns `None` if `/usr/bin/time` is absent,
+/// unsupported on this OS, or the output cannot be parsed.
+fn measure_peak_rss_kb(command: &str, allowed_nonzero: &[i32]) -> Option<u64> {
+    if !Path::new("/usr/bin/time").is_file() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                eprintln!(
+                    "[bench] /usr/bin/time not found; omitting peak_rss_kb (install GNU `time` to record peak RSS)"
+                );
+            }
+        });
+        return None;
+    }
+    if cfg!(target_os = "linux") {
+        let rss_file = tempfile::NamedTempFile::new().ok()?;
+        let output = Command::new("/usr/bin/time")
+            .args(["-f", "%M", "-o"])
+            .arg(rss_file.path())
+            .args(["--", "sh", "-c", command])
+            .output()
+            .ok()?;
+        let code = output.status.code()?;
+        if code != 0 && !allowed_nonzero.contains(&code) {
+            return None;
+        }
+        let raw = fs::read_to_string(rss_file.path()).ok()?;
+        parse_time_rss_kb(&raw, false)
+    } else if cfg!(target_os = "macos") {
+        let output = Command::new("/usr/bin/time")
+            .args(["-l", "sh", "-c", command])
+            .output()
+            .ok()?;
+        let code = output.status.code()?;
+        if code != 0 && !allowed_nonzero.contains(&code) {
+            return None;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_time_rss_kb(&stderr, true)
+    } else {
+        None
+    }
+}
+
+/// Parse max RSS in KiB from `/usr/bin/time` output: when `bytes_unit` is
+/// false (Linux GNU `time -f '%M'`), parses a single KiB integer; when true
+/// (macOS `time -l`), parses `<bytes>  maximum resident set size` and converts
+/// to KiB.
+fn parse_time_rss_kb(text: &str, bytes_unit: bool) -> Option<u64> {
+    if !bytes_unit {
+        return text
+            .lines()
+            .rev()
+            .find_map(|line| line.trim().parse::<u64>().ok());
+    }
+    text.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let bytes_str = trimmed.strip_suffix("maximum resident set size")?.trim();
+        let bytes = bytes_str.parse::<u64>().ok()?;
+        Some(bytes.div_ceil(1024))
     })
 }
 
@@ -563,6 +705,12 @@ fn readiness_probe(tool: Tool, scenario: Scenario, mode: Mode) -> Option<Readine
             path: "alint_bench_probe.rs",
             contents: "// TODO: benchmark readiness probe\n",
             needle: "no-todo-rust",
+            expected_exit: 1,
+        }),
+        (Tool::Alint, Scenario::Syaml) => Some(ReadinessProbe {
+            path: "yaml_mid/alint_bench_probe.yml",
+            contents: "openapi: \"2.0.0\"\ninfo:\n  title: probe\n",
+            needle: "openapi-version-equals",
             expected_exit: 1,
         }),
         _ => None,
@@ -735,6 +883,7 @@ mod tests {
             max_ms: mean_ms,
             samples: 1,
             times_ms: vec![mean_ms],
+            peak_rss_kb: None,
             command: String::new(),
         }
     }
@@ -772,6 +921,7 @@ mod tests {
             (Tool::Alint, Scenario::S2, 1, "ts-no-debugger"),
             (Tool::GrepPipeline, Scenario::S2, 0, "alint_bench_probe.rs"),
             (Tool::Repolinter, Scenario::S2, 1, "no-todo-rust"),
+            (Tool::Alint, Scenario::Syaml, 1, "openapi-version-equals"),
         ];
         for (tool, scenario, expected_exit, needle) in cases {
             let probe = readiness_probe(tool, scenario, Mode::Full).unwrap();
@@ -779,6 +929,67 @@ mod tests {
             assert_eq!(probe.needle, needle);
         }
         assert!(readiness_probe(Tool::Alint, Scenario::S1, Mode::Changed).is_none());
+    }
+
+    /// Both export schemas yield the same statistics: 1.x (top-level fields)
+    /// and 2.x (`summary.time_wall_clock` and `measurements`, as hyperfine
+    /// 2.0.0 writes them), including 2.x's `null` stddev for one run.
+    #[test]
+    fn hyperfine_exports_parse_in_either_schema() {
+        let v1 = r#"{"results":[{"command":"alint check","mean":0.0108,"stddev":0.0003,
+            "median":0.0107,"user":0.0,"system":0.0,"min":0.0105,"max":0.0112,
+            "times":[0.0105,0.0107,0.0112],"exit_codes":[0,0,0]}]}"#;
+        let v2 = r#"{"schema_version":2,"metadata":{"hyperfine_version":"2.0.0"},
+            "primary_metric":"time_wall_clock","results":[{"command":"alint check",
+            "measurements":[
+              {"time_wall_clock":{"value":0.0105,"unit":"second"},"exit_code":0},
+              {"time_wall_clock":{"value":0.0107,"unit":"second"},"exit_code":0},
+              {"time_wall_clock":{"value":0.0112,"unit":"second"},"exit_code":0}],
+            "summary":{"time_wall_clock":{"unit":"second","count":3,"mean":0.0108,
+              "stddev":0.0003,"median":0.0107,"min":0.0105,"max":0.0112},
+              "cpu_cycles":{"count":3,"mean":1.0,"stddev":0.0,"median":1.0,"min":1.0,"max":1.0}}}]}"#;
+        for raw in [v1, v2] {
+            let parsed: HfOutput = serde_json::from_str(raw).unwrap();
+            let (command, stats, times) = parsed
+                .results
+                .into_iter()
+                .next()
+                .unwrap()
+                .wall_clock()
+                .unwrap();
+            assert_eq!(command, "alint check");
+            assert!((stats.mean - 0.0108).abs() < 1e-12);
+            assert_eq!(stats.stddev, Some(0.0003));
+            assert!((stats.median - 0.0107).abs() < 1e-12);
+            assert_eq!((stats.min, stats.max), (0.0105, 0.0112));
+            assert_eq!(times, [0.0105, 0.0107, 0.0112]);
+        }
+
+        let one_run = r#"{"schema_version":2,"results":[{"command":"c",
+            "measurements":[{"time_wall_clock":{"value":0.5,"unit":"second"}}],
+            "summary":{"time_wall_clock":{"unit":"second","count":1,"mean":0.5,
+              "stddev":null,"median":0.5,"min":0.5,"max":0.5}}}]}"#;
+        let parsed: HfOutput = serde_json::from_str(one_run).unwrap();
+        let (_, stats, _) = parsed
+            .results
+            .into_iter()
+            .next()
+            .unwrap()
+            .wall_clock()
+            .unwrap();
+        assert_eq!(stats.stddev, None);
+
+        let millis = one_run.replace("\"second\"", "\"millisecond\"");
+        let parsed: HfOutput = serde_json::from_str(&millis).unwrap();
+        assert!(
+            parsed
+                .results
+                .into_iter()
+                .next()
+                .unwrap()
+                .wall_clock()
+                .is_err()
+        );
     }
 
     #[test]
@@ -803,5 +1014,43 @@ mod tests {
             &[Scenario::Sfix],
             &[Mode::Fix]
         ));
+        assert!(tool_supports_any_cell(
+            Tool::Alint,
+            &[Scenario::Syaml],
+            &[Mode::Full]
+        ));
+        assert!(!tool_supports_any_cell(
+            Tool::LsLint,
+            &[Scenario::Syaml],
+            &[Mode::Full]
+        ));
+    }
+
+    #[test]
+    fn peak_rss_parsing_handles_linux_and_macos_time_output() {
+        assert_eq!(parse_time_rss_kb("18432\n", false), Some(18_432));
+        assert_eq!(
+            parse_time_rss_kb("Command exited with non-zero status 1\n24576\n", false),
+            Some(24_576)
+        );
+        assert_eq!(parse_time_rss_kb("not-a-number\n", false), None);
+
+        let macos = "\
+        0.12 real         0.08 user         0.02 sys
+          16777216  maximum resident set size
+                 0  average shared memory size
+";
+        assert_eq!(parse_time_rss_kb(macos, true), Some(16_384));
+        assert_eq!(parse_time_rss_kb("no rss line\n", true), None);
+
+        if Path::new("/usr/bin/time").is_file()
+            && (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
+        {
+            let rss = measure_peak_rss_kb("true", &[]);
+            assert!(
+                rss.is_some_and(|kb| kb > 0),
+                "expected positive RSS, got {rss:?}"
+            );
+        }
     }
 }

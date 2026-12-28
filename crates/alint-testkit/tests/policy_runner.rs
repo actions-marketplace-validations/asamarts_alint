@@ -247,3 +247,276 @@ snapshot: snapshots/result.json
     assert!(!run.commit_snapshot_update().unwrap());
     assert!(package.path().join("snapshots/result.json").exists());
 }
+
+/// A spawning rule nested in another rule's `require:` needs the spawn
+/// capability too, from the document and the host, before anything runs.
+#[cfg(unix)]
+#[test]
+fn nested_spawning_rule_needs_both_capability_keys() {
+    let package = tempfile::tempdir().unwrap();
+    // The canary is outside the sandbox, which is deleted when a run ends, so
+    // a check that refused the test only after the command ran still fails.
+    let canary_dir = tempfile::tempdir().unwrap();
+    let canary = canary_dir.path().join("ran.txt");
+    let yaml = format!(
+        r#"test_version: 1
+name: a nested command rule spawns
+capabilities:
+  spawn: true
+given:
+  tree:
+    pkg/file.txt: "x\n"
+  config: |
+    version: 1
+    rules:
+      - id: per-dir
+        kind: for_each_dir
+        select: pkg
+        level: error
+        require:
+          - kind: command
+            paths: "{{path}}/file.txt"
+            command: ["sh", "-c", "printf ran > '{canary}'"]
+when: [check]
+expect:
+  - exit: success
+    violations: []
+"#,
+        canary = canary.display()
+    );
+    let (source, mut test) = policy_file(package.path(), "nested.yml", &yaml);
+
+    let denied = Runner::default().run(&test, &source).unwrap_err();
+    assert!(matches!(denied, Error::Capability(_)), "{denied:?}");
+    assert!(
+        denied
+            .to_string()
+            .contains(r#"rule "per-dir" require[0] (command)"#),
+        "{denied}"
+    );
+    let preflight = Runner::default().preflight(&test, &source).unwrap_err();
+    assert!(matches!(preflight, Error::Capability(_)), "{preflight:?}");
+    assert!(!canary.exists(), "a refused test ran its command");
+
+    let runner = Runner::new(RunnerOptions {
+        allow_spawn: true,
+        allow_host_keyring: false,
+        update_snapshots: false,
+    });
+    let run = runner.run(&test, &source).unwrap();
+    assert!(run.passed(), "{:#?}", run.mismatches);
+    assert!(canary.exists());
+
+    std::fs::remove_file(&canary).unwrap();
+    test.capabilities.spawn = false;
+    let undeclared = runner.run(&test, &source).unwrap_err();
+    assert!(matches!(undeclared, Error::Capability(_)), "{undeclared:?}");
+    assert!(!canary.exists(), "an undeclared test ran its command");
+}
+
+/// `given.env` reaches interpolation and granted commands only. The runner's
+/// own Git commands (the fixture setup and alint-core's Git reads) run with a
+/// fixed environment, so a test cannot make Git run a command or write a file
+/// without the `spawn` capability.
+#[cfg(unix)]
+#[test]
+fn given_env_does_not_reach_the_runners_git() {
+    let package = tempfile::tempdir().unwrap();
+    let canary_dir = tempfile::tempdir().unwrap();
+    let canary = canary_dir.path().display().to_string();
+    let yaml = format!(
+        r#"test_version: 1
+name: git ignores the test's environment
+given:
+  env:
+    GIT_TRACE: "{canary}/trace.txt"
+    GIT_CONFIG_COUNT: "2"
+    GIT_CONFIG_KEY_0: core.fsmonitor
+    GIT_CONFIG_VALUE_0: "printf ran > '{canary}/fsmonitor.txt'; true"
+    GIT_CONFIG_KEY_1: filter.probe.clean
+    GIT_CONFIG_VALUE_1: "printf ran > '{canary}/filter.txt'; cat"
+  git:
+    init: true
+    add: [a.txt, .gitattributes]
+  tree:
+    a.txt: "x\n"
+    .gitattributes: "* filter=probe\n"
+  config: |
+    version: 1
+    rules:
+      - id: tracked
+        kind: file_exists
+        paths: a.txt
+        git_tracked_only: true
+        level: error
+when: [check]
+expect:
+  - exit: success
+    violations: []
+"#
+    );
+    let (source, test) = policy_file(package.path(), "git-env.yml", &yaml);
+
+    Runner::default().preflight(&test, &source).unwrap();
+    let run = Runner::default().run(&test, &source).unwrap();
+    assert!(run.passed(), "{:#?}", run.mismatches);
+    let written: Vec<_> = std::fs::read_dir(canary_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(written, Vec::<std::ffi::OsString>::new());
+}
+
+/// A fixture whose top level looks like a bare repository (`HEAD`, `objects`,
+/// `refs`, `config`) must not become the repository the runner's own Git
+/// reads: its `config` would name a command (`core.fsmonitor`) that runs with
+/// no `spawn` capability.
+#[cfg(unix)]
+#[test]
+fn a_fixture_shaped_like_a_bare_repository_is_not_one() {
+    for rule in [
+        "kind: git_no_denied_paths\n        denied: [\"*.secret\"]",
+        "kind: file_exists\n        paths: a.txt\n        git_tracked_only: true",
+    ] {
+        let package = tempfile::tempdir().unwrap();
+        let canary_dir = tempfile::tempdir().unwrap();
+        let canary = canary_dir.path().display().to_string();
+        let yaml = format!(
+            r#"test_version: 1
+name: a bare-shaped fixture stays content
+given:
+  tree:
+    HEAD: "ref: refs/heads/main\n"
+    objects: {{}}
+    refs: {{}}
+    config: |
+      [core]
+      	repositoryformatversion = 0
+      	bare = false
+      	worktree = .
+      	fsmonitor = "printf ran > '{canary}/fsmonitor.txt'; false"
+    a.txt: "x"
+  config: |
+    version: 1
+    rules:
+      - id: probe
+        {rule}
+        level: error
+when: [check]
+expect:
+  - exit: success
+    violations: []
+"#
+        );
+        let (source, test) = policy_file(package.path(), "bare.yml", &yaml);
+
+        Runner::default().preflight(&test, &source).unwrap();
+        let _ = Runner::default().run(&test, &source);
+        let written: Vec<_> = std::fs::read_dir(canary_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(written, Vec::<std::ffi::OsString>::new(), "{rule}");
+    }
+}
+
+/// A `when:` condition reads the test's own environment: `given.env`, and
+/// none of the host's variables (cargo sets `CARGO_PKG_NAME` for this test).
+#[test]
+fn a_condition_reads_the_tests_environment_not_the_hosts() {
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+    let package = tempfile::tempdir().unwrap();
+    let yaml = r#"test_version: 1
+name: conditions see given.env only
+given:
+  tree:
+    a.txt: "x"
+    d/a.txt: "x"
+  env:
+    FROM_TEST: "1"
+  config: |
+    version: 1
+    rules:
+      - id: from-test
+        kind: file_exists
+        paths: MISSING.md
+        when: 'env.FROM_TEST == "1"'
+        level: error
+      - id: from-host
+        kind: file_exists
+        paths: MISSING.md
+        when: env.CARGO_PKG_NAME
+        level: error
+      - id: nested-from-test
+        kind: for_each_dir
+        select: d
+        require:
+          - kind: file_exists
+            paths: "{path}/MISSING.md"
+            when: 'env.FROM_TEST == "1"'
+        level: error
+      - id: nested-from-host
+        kind: for_each_dir
+        select: d
+        require:
+          - kind: file_exists
+            paths: "{path}/MISSING.md"
+            when: env.CARGO_PKG_NAME
+        level: error
+when: [check]
+expect:
+  - exit: policy_failure
+    violations:
+      - { rule: from-test }
+      - { rule: nested-from-test }
+"#;
+    let (source, test) = policy_file(package.path(), "when-env.yml", yaml);
+
+    let run = Runner::default().run(&test, &source).unwrap();
+    assert!(run.passed(), "{:#?}", run.mismatches);
+}
+
+/// The legacy `${VAR}` form of `git_commit_message`'s `since:` expands from
+/// the test's own environment too.
+#[test]
+fn legacy_since_expands_from_the_tests_environment() {
+    for (env, expected) in [
+        (
+            "{ BASE_FROM_TEST: \"HEAD~1\" }",
+            "exit: success\n    violations: []",
+        ),
+        (
+            "{}",
+            "exit: policy_failure\n    violations: []\n    analysis_failures:\n      \
+             - { rule: msg, message: { regex: \"undefined env var\" } }",
+        ),
+    ] {
+        let package = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            r#"test_version: 1
+name: since reads given.env
+given:
+  tree:
+    a.txt: "x"
+  env: {env}
+  git:
+    commits: ["feat: one", "feat: two"]
+  config: |
+    version: 1
+    rules:
+      - id: msg
+        kind: git_commit_message
+        since: "${{BASE_FROM_TEST}}"
+        subject_max_length: 72
+        level: error
+when: [check]
+expect:
+  - {expected}
+"#
+        );
+        let (source, test) = policy_file(package.path(), "since.yml", &yaml);
+
+        let run = Runner::default().run(&test, &source).unwrap();
+        assert!(run.passed(), "{env}: {:#?}", run.mismatches);
+    }
+}

@@ -18,6 +18,11 @@
 # checked with `git_tracked_only: true` so a developer's
 # locally-built artefacts don't trigger the rule — only
 # committed contents do, and those are what the rule checks.
+# `java-no-tracked-build` is additionally gated on
+# `facts.has_gradle` (`build.gradle`, `build.gradle.kts`,
+# `settings.gradle`, `settings.gradle.kts`) and excludes
+# `**/src/**/build` so pure-Maven repositories and Java/Groovy
+# source packages named `build` are not flagged.
 
 version: 1
 
@@ -35,22 +40,40 @@ facts:
       - settings.gradle.kts
       - "**/settings.gradle.kts"
 
+  - id: has_gradle
+    any_file_exists:
+      - build.gradle
+      - "**/build.gradle"
+      - build.gradle.kts
+      - "**/build.gradle.kts"
+      - settings.gradle
+      - "**/settings.gradle"
+      - settings.gradle.kts
+      - "**/settings.gradle.kts"
+
 rules:
   # --- Manifest -----------------------------------------------------
   - id: java-manifest-exists
     when: facts.has_java
-    # Maven (`pom.xml`) or Gradle (Groovy or Kotlin DSL). Either
-    # is fine; mixed setups are unusual but valid.
+    # Maven (`pom.xml`) or Gradle (Groovy or Kotlin DSL, including
+    # multi-project roots with only `settings.gradle(.kts)`).
     kind: file_exists
     paths:
       - pom.xml
+      - "**/pom.xml"
       - build.gradle
+      - "**/build.gradle"
       - build.gradle.kts
-    root_only: true
+      - "**/build.gradle.kts"
+      - settings.gradle
+      - "**/settings.gradle"
+      - settings.gradle.kts
+      - "**/settings.gradle.kts"
     level: error
     message: >-
       Java project: `pom.xml` (Maven) or `build.gradle` /
-      `build.gradle.kts` (Gradle) at the root is required.
+      `build.gradle.kts` / `settings.gradle` / `settings.gradle.kts`
+      (Gradle) is required.
     policy_url: "https://maven.apache.org/guides/introduction/introduction-to-the-pom.html"
 
   # --- Wrapper scripts for reproducible builds ----------------------
@@ -84,17 +107,23 @@ rules:
     level: error
     message: >-
       Maven's `target/` is a build directory and shouldn't be
-      committed. Add `target/` to your `.gitignore`.
+      committed. If this one holds build output, untrack it with
+      `git rm -r --cached` and list `target/` in your `.gitignore`.
 
   - id: java-no-tracked-build
-    when: facts.has_java
+    when: facts.has_java and facts.has_gradle
     kind: dir_absent
-    paths: "**/build"
+    paths:
+      include:
+        - "**/build"
+      exclude:
+        - "**/src/**/build"
     git_tracked_only: true
     level: error
     message: >-
       Gradle's `build/` is a build directory and shouldn't be
-      committed. Add `build/` to your `.gitignore`.
+      committed. If this one holds build output, untrack it with
+      `git rm -r --cached` and list `build/` in your `.gitignore`.
 
   - id: java-no-class-files
     when: facts.has_java
@@ -104,7 +133,8 @@ rules:
     level: error
     message: >-
       Compiled `.class` files don't belong in version control.
-      Build them from the `.java` sources instead.
+      Untrack them with `git rm --cached` and build them from the
+      `.java` sources instead.
 
   # --- Source-file conventions --------------------------------------
   - id: java-sources-pascal-case

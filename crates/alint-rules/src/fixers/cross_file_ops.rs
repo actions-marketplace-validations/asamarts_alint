@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 use alint_core::located_fix::{LocatedEdit, LocatedOutcome, apply_file_edits};
 use alint_core::{
     Applicability, Error, Extract, FixContext, FixEdit, FixOutcome, Fixer, Format, ReadForFix,
-    Result, Violation, extract_values_bounded, is_non_literal, read_for_fix,
+    Result, Violation, extract_values_bounded, is_non_literal, read_for_fix, read_source_for_fix,
 };
 
 use crate::cross_file::{Normalize, apply_normalize};
 use crate::fixers::StructuredFixer;
-use crate::fixers::creators::confine_fix_path;
+use crate::fixers::creators::{confine_fix_path, confine_fix_read, confine_fix_write};
 
 /// Overwrites the violating (drifted) target with the bytes of the host rule's
 /// canonical `source:`, making the two byte-identical. A *content-injecting*
@@ -52,15 +52,24 @@ impl SyncFromFixer {
         &self,
         target_rel: &Path,
         root: &Path,
-        allow: bool,
+        ctx: Option<&FixContext<'_>>,
     ) -> std::result::Result<(PathBuf, PathBuf), String> {
         // Both the READ (source) and the WRITE (target) must stay in the tree: an
         // absolute path discards `root` on join, and a symlinked parent escapes
         // `create`/`read` -- without confinement an untrusted ruleset could
         // exfiltrate (`source: /etc/passwd`) or overwrite (`target: ../x`)
-        // out-of-tree. Same gate the same-file content fixers use.
-        let source_abs = confine_fix_path(&self.source, root, allow)?;
-        let target_abs = confine_fix_path(target_rel, root, allow)?;
+        // out-of-tree. Same gate the same-file content fixers use. The editor
+        // (`ctx` is `None`) confines strictly.
+        let (source_abs, target_abs) = match ctx {
+            Some(ctx) => (
+                confine_fix_read(&self.source, ctx)?,
+                confine_fix_write(target_rel, ctx)?,
+            ),
+            None => (
+                confine_fix_path(&self.source, root, false)?,
+                confine_fix_path(target_rel, root, false)?,
+            ),
+        };
         // A file is trivially identical to itself: never overwrite a target with
         // its own bytes (a no-op that would still churn the diff). Not reachable
         // from a real violation (`check` finds a self-referential target already
@@ -91,16 +100,16 @@ impl Fixer for SyncFromFixer {
             ));
         };
         let target_rel: &Path = target;
-        let (source_abs, target_abs) =
-            match self.resolve_endpoints(target_rel, ctx.root, ctx.allow_out_of_root) {
-                Ok(pair) => pair,
-                Err(reason) => return Ok(FixOutcome::Skipped(reason)),
-            };
+        let (source_abs, target_abs) = match self.resolve_endpoints(target_rel, ctx.root, Some(ctx))
+        {
+            Ok(pair) => pair,
+            Err(reason) => return Ok(FixOutcome::Skipped(reason)),
+        };
         // Source read is compose-aware (an earlier fixer in this pass may have
         // rewritten the canonical file) and size-capped. A missing / unreadable
         // source is a clean Skip, not a hard error: `check` already reports it as a
         // source-side violation, and the fix genuinely cannot proceed.
-        let source_bytes = match read_for_fix(&source_abs, &self.source, ctx) {
+        let source_bytes = match read_source_for_fix(&source_abs, &self.source, ctx) {
             Ok(ReadForFix::Bytes(b)) => b,
             Ok(ReadForFix::Skipped(outcome)) => return Ok(outcome),
             Err(_) => {
@@ -150,7 +159,7 @@ impl Fixer for SyncFromFixer {
         // strictly, so the editor / SARIF / agent surfaces never propose an
         // out-of-root read or write. An `allow_out_of_root` sync is still applied
         // by `apply`; only the proposed-edit form declines it.
-        let (source_abs, _target_abs) = self.resolve_endpoints(target_rel, root, false).ok()?;
+        let (source_abs, _target_abs) = self.resolve_endpoints(target_rel, root, None).ok()?;
         // Read the source from disk (capped). `_bytes` (the target's current
         // content) is deliberately ignored: the two suggestion sites call
         // `fix_edit(.., &[], root)` with EMPTY bytes, so a `bytes`-equality
@@ -184,6 +193,8 @@ pub(crate) enum ValueTargetMatches {
 }
 /// Hard ceilings remain active when users disable `fix_size_limit`: a bounded
 /// checker must not expand one small target into unbounded edit metadata/output.
+/// The messages name the limit without its value, which `fix_size_limit` can
+/// take from the environment.
 const MAX_PROPAGATED_FIX_BYTES: usize = 32 * 1024 * 1024;
 
 fn propagated_output_limit(configured: Option<u64>) -> usize {
@@ -278,8 +289,8 @@ impl CrossFileValueFixer {
     /// values, then require exactly one -- else there is nothing to propagate and
     /// the fixer Skips (consistent with what `check` already reported).
     fn source_scalar(&self, ctx: &FixContext<'_>) -> std::result::Result<String, String> {
-        let source_abs = confine_fix_path(&self.source_file, ctx.root, ctx.allow_out_of_root)?;
-        let source_bytes = match read_for_fix(&source_abs, &self.source_file, ctx) {
+        let source_abs = confine_fix_read(&self.source_file, ctx)?;
+        let source_bytes = match read_source_for_fix(&source_abs, &self.source_file, ctx) {
             Ok(ReadForFix::Bytes(b)) => b,
             Ok(ReadForFix::Skipped(FixOutcome::Skipped(r) | FixOutcome::Applied(r))) => {
                 return Err(r);
@@ -291,7 +302,19 @@ impl CrossFileValueFixer {
                 ));
             }
         };
-        let text = String::from_utf8_lossy(&source_bytes);
+        let strict_source = matches!(
+            &self.source_extract,
+            Extract::Structured(s) if s.format == Format::Json && s.strict
+        );
+        let text: std::borrow::Cow<'_, str> = if strict_source {
+            std::str::from_utf8(&source_bytes)
+                .map(std::borrow::Cow::Borrowed)
+                .map_err(|e| {
+                    format!("source extract failed: strict JSON requires valid UTF-8 ({e})")
+                })?
+        } else {
+            String::from_utf8_lossy(&source_bytes)
+        };
         let values = extract_values_bounded(
             &self.source_extract,
             &text,
@@ -336,7 +359,9 @@ impl CrossFileValueFixer {
     ) -> std::result::Result<Vec<u8>, String> {
         if target_bytes.len() > output_limit || source_value.len() > output_limit {
             return Err(format!(
-                "value propagation would exceed the {output_limit}-byte output safety limit"
+                "value propagation would exceed the output safety limit (`fix_size_limit`, \
+                 at most {} MiB)",
+                MAX_PROPAGATED_FIX_BYTES >> 20
             ));
         }
         if let Some(matches) = matches
@@ -369,8 +394,10 @@ impl CrossFileValueFixer {
         };
         if new_bytes.len() > output_limit {
             return Err(format!(
-                "value propagation would produce {} bytes; safety limit is {output_limit}",
-                new_bytes.len()
+                "value propagation would produce {} bytes, over the output safety limit \
+                 (`fix_size_limit`, at most {} MiB)",
+                new_bytes.len(),
+                MAX_PROPAGATED_FIX_BYTES >> 20
             ));
         }
         Ok(new_bytes)
@@ -492,7 +519,9 @@ impl CrossFileValueFixer {
             .ok_or_else(|| "regex propagation output size overflowed".to_string())?;
         if source_value.len() > output_limit || projected_bytes > output_limit {
             return Err(format!(
-                "regex propagation would exceed the {output_limit}-byte output safety limit"
+                "regex propagation would exceed the output safety limit (`fix_size_limit`, \
+                 at most {} MiB)",
+                MAX_PROPAGATED_FIX_BYTES >> 20
             ));
         }
         let ranges = vec![capture];
@@ -566,13 +595,25 @@ impl CrossFileValueFixer {
         let format = extract.format;
         let query = extract.query.as_str();
         let path_expr = &extract.path;
-        let target_text = String::from_utf8_lossy(target_bytes);
-        let parsed = format.parse(&target_text).map_err(|error| {
-            format!(
-                "could not parse {} as {format:?} for `{query}`: {error}",
-                target_rel.display()
-            )
-        })?;
+        let strict_json = extract.strict && format == Format::Json;
+        let target_text = if strict_json {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(target_bytes).map_err(|_| {
+                format!(
+                    "{} is not valid UTF-8 for strict JSON",
+                    target_rel.display()
+                )
+            })?)
+        } else {
+            String::from_utf8_lossy(target_bytes)
+        };
+        let parsed = format
+            .parse_with_strict_json(&target_text, extract.strict)
+            .map_err(|error| {
+                format!(
+                    "could not parse {} as {format:?} for `{query}`: {error}",
+                    target_rel.display()
+                )
+            })?;
         let source_norm = apply_normalize(&self.normalize, source_value);
         let queried = path_expr.query(&parsed);
         if queried.len() == 1
@@ -636,7 +677,8 @@ impl CrossFileValueFixer {
             target_value.to_string(),
             selected,
             self.applicability,
-        );
+        )
+        .with_strict(extract.strict);
         let collected = delegate.collect_edits(
             std::slice::from_ref(violation),
             target_rel,
@@ -679,9 +721,16 @@ impl CrossFileValueFixer {
         let expected_source_values = source_equal_before
             .checked_add(1)
             .ok_or_else(|| "structured propagation match count overflowed".to_string())?;
-        let updated_text = String::from_utf8_lossy(&new_bytes);
+        let updated_text = if strict_json {
+            std::borrow::Cow::Borrowed(
+                std::str::from_utf8(&new_bytes)
+                    .map_err(|_| "post-edit JSON bytes are not valid UTF-8".to_string())?,
+            )
+        } else {
+            String::from_utf8_lossy(&new_bytes)
+        };
         let updated = format
-            .parse(&updated_text)
+            .parse_with_strict_json(&updated_text, extract.strict)
             .map_err(|error| format!("post-edit {format:?} parse failed: {error}"))?;
         let source_values_after = path_expr
             .query(&updated)
@@ -728,7 +777,7 @@ impl Fixer for CrossFileValueFixer {
                 target_rel.display()
             )));
         };
-        let target_abs = match confine_fix_path(target_rel, ctx.root, ctx.allow_out_of_root) {
+        let target_abs = match confine_fix_write(target_rel, ctx) {
             Ok(p) => p,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
@@ -786,9 +835,16 @@ impl Fixer for CrossFileValueFixer {
         let target_rel = violation.path.as_deref()?;
         let (extract, matches) = self.target_config(target_rel)?;
         let source_abs = confine_fix_path(&self.source_file, root, false).ok()?;
-        let source_text = crate::io::read_capped(&source_abs)
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())?;
+        let source_bytes = crate::io::read_capped(&source_abs).ok()?;
+        let strict_source = matches!(
+            &self.source_extract,
+            Extract::Structured(s) if s.format == Format::Json && s.strict
+        );
+        let source_text: std::borrow::Cow<'_, str> = if strict_source {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(&source_bytes).ok()?)
+        } else {
+            String::from_utf8_lossy(&source_bytes)
+        };
         let values = extract_values_bounded(
             &self.source_extract,
             &source_text,
@@ -871,6 +927,22 @@ impl CreateAndRegisterFixer {
             .then(|| PathBuf::from(parts[2]))
     }
 
+    /// Why the create half declines `member`: the key writes it with `/`, so a
+    /// finding whose own path differs (a backslash, which is part of a name on
+    /// Unix, or a name that is not UTF-8) would get a file the rule never
+    /// checks, and registering that would name a directory that is not there.
+    fn written_elsewhere(violation: &Violation, member: &Path) -> Option<String> {
+        let written = violation.path.as_deref()?;
+        (written != member).then(|| {
+            format!(
+                "{} names a different path than {} here (a backslash is not a path \
+                 separator on this platform); write the member path with `/`",
+                written.display(),
+                member.display()
+            )
+        })
+    }
+
     /// Create a MISSING named member's file from `content` (the create half of the
     /// two-postcondition model). Mirrors `FileCreateFixer`'s confinement + no-clobber
     /// + symlink-refusal guards; creates parent dirs (a new crate needs its dir).
@@ -882,19 +954,21 @@ impl CreateAndRegisterFixer {
                 member.display()
             )));
         };
-        let abs = match confine_fix_path(member, ctx.root, ctx.allow_out_of_root) {
+        let abs = match confine_fix_write(member, ctx) {
             Ok(p) => p,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
         // Never clobber an existing file/dir, and never create THROUGH a (possibly
-        // broken) symlink at the target -- exactly `FileCreateFixer`'s guards.
-        if abs.exists() {
+        // broken) symlink at the target -- exactly `FileCreateFixer`'s guards,
+        // looking where the write lands (`alint_core::create_landing`).
+        let landing = alint_core::create_landing(&abs);
+        if landing.exists() {
             return Ok(FixOutcome::Skipped(format!(
                 "{} already exists",
                 member.display()
             )));
         }
-        if abs
+        if landing
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
         {
@@ -903,11 +977,17 @@ impl CreateAndRegisterFixer {
                 member.display()
             )));
         }
-        let content = match crate::fixers::creators::resolve_source_bytes(
-            source,
-            ctx.root,
-            ctx.allow_out_of_root,
-        ) {
+        if abs
+            .parent()
+            .and_then(crate::fixers::creators::blocking_ancestor)
+            .is_some()
+        {
+            return Ok(FixOutcome::Skipped(format!(
+                "{} is under a file, not a directory",
+                member.display()
+            )));
+        }
+        let content = match crate::fixers::creators::resolve_fix_source_bytes(source, ctx) {
             Ok(bytes) => bytes,
             Err(skip) => return Ok(FixOutcome::Skipped(skip)),
         };
@@ -957,8 +1037,15 @@ impl CreateAndRegisterFixer {
         let Extract::Structured(extract) = extract else {
             return None;
         };
-        let text = String::from_utf8_lossy(target_bytes);
-        let value = extract.format.parse(&text).ok()?;
+        let text = if extract.strict && extract.format == Format::Json {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(target_bytes).ok()?)
+        } else {
+            String::from_utf8_lossy(target_bytes)
+        };
+        let value = extract
+            .format
+            .parse_with_strict_json(&text, extract.strict)
+            .ok()?;
         let located = extract.path.query_located(&value);
         let node = located.iter().next()?;
         Some((
@@ -1034,10 +1121,16 @@ impl CreateAndRegisterFixer {
         let Extract::Structured(extract) = extract else {
             return Ok(());
         };
-        let text = String::from_utf8_lossy(bytes);
+        let text = if extract.strict && extract.format == Format::Json {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(bytes).map_err(|_| {
+                "re-verify: the appended JSON document is not valid UTF-8".to_string()
+            })?)
+        } else {
+            String::from_utf8_lossy(bytes)
+        };
         let value = extract
             .format
-            .parse(&text)
+            .parse_with_strict_json(&text, extract.strict)
             .map_err(|e| format!("re-verify: the appended document did not parse: {e}"))?;
         let arrays = extract.path.query(&value);
         let Some(array) = arrays.iter().next().and_then(|value| value.as_array()) else {
@@ -1092,6 +1185,9 @@ impl Fixer for CreateAndRegisterFixer {
         // `content`/`content_from` (the create half of the two-postcondition model;
         // the registration finding, handled below, appends its path independently).
         if let Some(member) = Self::existence_member(violation) {
+            if let Some(reason) = Self::written_elsewhere(violation, &member) {
+                return Ok(FixOutcome::Skipped(reason));
+            }
             return self.create_member(&member, ctx);
         }
         let Some(target) = &violation.path else {
@@ -1106,7 +1202,7 @@ impl Fixer for CreateAndRegisterFixer {
                 target_rel.display()
             )));
         };
-        let target_abs = match confine_fix_path(target_rel, ctx.root, ctx.allow_out_of_root) {
+        let target_abs = match confine_fix_write(target_rel, ctx) {
             Ok(p) => p,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
@@ -1143,6 +1239,9 @@ impl Fixer for CreateAndRegisterFixer {
     fn fix_edit(&self, violation: &Violation, bytes: &[u8], root: &Path) -> Option<FixEdit> {
         // An existence finding -> a CreateFile (mirrors `create_member`'s guards).
         if let Some(member) = Self::existence_member(violation) {
+            if Self::written_elsewhere(violation, &member).is_some() {
+                return None;
+            }
             let source = self.content.as_ref()?;
             let abs = confine_fix_path(&member, root, false).ok()?;
             if abs.exists()
@@ -1166,6 +1265,28 @@ impl Fixer for CreateAndRegisterFixer {
             path: target_rel.to_path_buf(),
             content,
         })
+    }
+
+    /// The missing member an existence finding creates, under the rule's
+    /// `allow_out_of_root` as `create_member` reads it (`fix_edit` declines a
+    /// member outside the root).
+    fn created_file(
+        &self,
+        violation: &Violation,
+        root: &Path,
+        allow_out_of_root: bool,
+    ) -> Option<(PathBuf, Vec<u8>)> {
+        let member = Self::existence_member(violation)?;
+        if Self::written_elsewhere(violation, &member).is_some() {
+            return None;
+        }
+        let content = crate::fixers::creators::resolve_source_bytes(
+            self.content.as_ref()?,
+            root,
+            allow_out_of_root,
+        )
+        .ok()?;
+        Some((member, content))
     }
 }
 

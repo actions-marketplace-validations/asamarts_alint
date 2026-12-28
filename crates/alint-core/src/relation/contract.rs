@@ -1,12 +1,17 @@
 //! Bridge between the internal relation traits and the std-only plugin
 //! contract. The contract types live in `crate::plugin_api`; this module is
 //! the only place allowed to know both layouts.
+//!
+//! The bridge trusts nothing a contract implementation returns about where
+//! things are: an adapter's rows must belong to the resource it was given, and
+//! an analyzer's findings and related locations must name one of its input
+//! resources by its normalized path. Anything else is refused.
 
 use crate::extract::NonStringValueKind;
 use crate::plugin_api::{
     Adapter as ContractAdapterTrait, AdapterError as ContractError, AdapterInput as ContractInput,
-    AdapterOutput as ContractOutput, Limits as ContractLimits, PointerSegment,
-    Resource as ContractResource, Row as ContractRow, RowState as ContractRowState,
+    AdapterOutput as ContractOutput, PointerSegment, Resource as ContractResource,
+    Row as ContractRow, RowState as ContractRowState,
 };
 
 use super::adapter::{Adapter, AdapterError, AdapterNote, AdapterOutput};
@@ -20,7 +25,19 @@ use crate::plugin_api::{
     AnalyzerInput as ContractAnalyzerInput, Finding as ContractFinding,
 };
 use crate::{AnalysisFailureKind, RelatedLocation, SourceRange, Violation};
+use std::collections::BTreeSet;
 use std::path::Path;
+
+/// Why [`ContractAnalyzer::analyze`] returned no findings.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AnalyzeError {
+    /// The analyzer reported an error, or exceeded its finding limit.
+    #[error("{0}")]
+    Analyzer(ContractAnalyzerError),
+    /// The analyzer's findings do not belong to its input.
+    #[error("analyzer `{analyzer}` returned {problem}")]
+    Rejected { analyzer: String, problem: String },
+}
 
 /// Wraps a contract adapter so the engine sees an internal [`Adapter`].
 pub struct ContractAdapter<A> {
@@ -57,25 +74,20 @@ impl<A: ContractAdapterTrait> Adapter for ContractAdapter<A> {
         bytes: &[u8],
         limits: &super::limits::Limits,
     ) -> Result<AdapterOutput, AdapterError> {
-        let resource = contract_resource(resource);
+        let contract = contract_resource(resource);
         let max_rows = limits.get(LimitKind::RowsPerExtractor);
         let output = self
             .inner
             .extract(ContractInput {
-                resource: &resource,
+                resource: &contract,
                 bytes,
-                limits: ContractLimits { max_rows },
+                max_rows,
             })
-            .map_err(from_contract_error)?;
-        let output = from_contract_output(output)?;
-        if output.rows.len() > max_rows {
-            return Err(AdapterError::Limit(super::limits::LimitExceeded {
-                kind: LimitKind::RowsPerExtractor,
-                limit: max_rows,
-                reached: output.rows.len(),
-            }));
-        }
-        Ok(output)
+            .map_err(|err| from_contract_error(err, limits))?;
+        limits
+            .check(LimitKind::RowsPerExtractor, output.rows.len())
+            .map_err(AdapterError::Limit)?;
+        from_contract_output(output, resource, &contract, bytes.len())
     }
 }
 
@@ -118,9 +130,9 @@ impl<A: Adapter> ContractAdapterTrait for InternalContractAdapter<A> {
             ))
         })?;
         let limits = super::limits::Limits::default()
-            .with(LimitKind::RowsPerExtractor, input.limits.max_rows)
+            .with(LimitKind::RowsPerExtractor, input.max_rows)
             .map_err(|error| ContractError::Limit {
-                limit: input.limits.max_rows,
+                limit: input.max_rows,
                 reached: error.value,
             })?;
         let output = self
@@ -175,24 +187,70 @@ impl<A: ContractAnalyzerTrait> ContractAnalyzer<A> {
     }
 
     /// Run the analyzer over internal rows and convert its findings back.
+    ///
+    /// `resources` are the analysis's input resources, including any that
+    /// produced no rows (an empty file); a row's resource always counts. A
+    /// finding or related location must name one of them by its normalized
+    /// path, and an analysis failure must use a contract failure kind;
+    /// otherwise the whole result is refused.
     pub fn analyze(
         &self,
         rule_id: &str,
+        resources: &[&super::RelPath],
         rows: &[Row],
         limits: &super::limits::Limits,
-    ) -> Result<Vec<Violation>, ContractAnalyzerError> {
+    ) -> Result<Vec<Violation>, AnalyzeError> {
+        let inputs: BTreeSet<&str> = resources
+            .iter()
+            .map(|path| path.as_str())
+            .chain(rows.iter().map(|row| row.resource.path().as_str()))
+            .collect();
         let rows: Vec<ContractRow> = rows.iter().cloned().map(to_contract_row).collect();
-        let max_rows = limits.get(LimitKind::RowsPerExtractor);
-        let findings = self.inner.analyze(ContractAnalyzerInput {
-            rule_id,
-            rows: &rows,
-            limits: ContractLimits { max_rows },
-        })?;
-        if findings.len() > max_rows {
-            return Err(ContractAnalyzerError::Limit {
-                limit: max_rows,
+        // Bound analyzer findings by `FindingsPerRule` (+1 for a truncation
+        // summary finding emitted when the cap is breached).
+        let max_findings = limits.get(LimitKind::FindingsPerRule);
+        let findings = self
+            .inner
+            .analyze(ContractAnalyzerInput {
+                rule_id,
+                rows: &rows,
+                max_findings,
+            })
+            .map_err(AnalyzeError::Analyzer)?;
+        if findings.len() > max_findings.saturating_add(1) {
+            return Err(AnalyzeError::Analyzer(ContractAnalyzerError::Limit {
+                limit: max_findings,
                 reached: findings.len(),
-            });
+            }));
+        }
+        let rejected = |problem: String| AnalyzeError::Rejected {
+            analyzer: self.inner.id().to_string(),
+            problem,
+        };
+        let input_path = |path: &str, what: &str| {
+            if inputs.contains(path) {
+                Ok(())
+            } else {
+                Err(rejected(format!(
+                    "{what} at {path:?}, which is not one of its input resources"
+                )))
+            }
+        };
+        for finding in &findings {
+            if let Some(path) = &finding.path {
+                input_path(path, "a finding")?;
+            }
+            for related in &finding.related {
+                input_path(&related.path, "a related location")?;
+            }
+            if finding.analysis_failure.is_some() {
+                failure_kind(finding.failure_kind.as_deref()).ok_or_else(|| {
+                    rejected(format!(
+                        "an analysis failure of unknown kind {:?}",
+                        finding.failure_kind.as_deref().unwrap_or_default()
+                    ))
+                })?;
+            }
         }
         Ok(findings
             .into_iter()
@@ -201,6 +259,26 @@ impl<A: ContractAnalyzerTrait> ContractAnalyzer<A> {
     }
 }
 
+/// The engine's kind for a contract failure kind, or `None` for a kind the
+/// contract does not define. The limit and unavailable kinds have no engine
+/// counterpart yet and count as parse failures.
+fn failure_kind(kind: Option<&str>) -> Option<AnalysisFailureKind> {
+    match kind {
+        Some("resource-read" | "resource_read") => Some(AnalysisFailureKind::ResourceRead),
+        None
+        | Some(
+            "resource-parse"
+            | "resource_parse"
+            | "resource-limit"
+            | "resource_limit"
+            | "resource-unavailable"
+            | "resource_unavailable",
+        ) => Some(AnalysisFailureKind::ResourceParse),
+        Some(_) => None,
+    }
+}
+
+/// A finding the bridge has validated: its paths are input resource paths.
 fn to_violation(finding: ContractFinding, rule_id: &str) -> Violation {
     let mut violation = Violation::new(finding.message);
     if let Some(path) = finding.path {
@@ -211,10 +289,11 @@ fn to_violation(finding: ContractFinding, rule_id: &str) -> Violation {
     if !finding.related.is_empty() {
         violation.set_related_locations(finding.related.into_iter().map(|related| {
             let mut location = RelatedLocation::new(related.path, related.label);
-            if let (Some(line), Some(column)) = (related.line, related.column)
-                && let Some(range) = SourceRange::new(line, column, line, column)
-            {
-                location = location.with_range(range);
+            if let Some(line) = related.line {
+                let column = related.column.unwrap_or(1);
+                if let Some(range) = SourceRange::new(line, column, line, column) {
+                    location = location.with_range(range);
+                }
             }
             location
         }));
@@ -224,10 +303,10 @@ fn to_violation(finding: ContractFinding, rule_id: &str) -> Violation {
     }
     violation.not_fixable = finding.not_fixable;
     if let Some(message) = finding.analysis_failure {
-        violation = violation.as_analysis_failure(match finding.failure_kind.as_deref() {
-            Some("resource-read" | "resource_read") => AnalysisFailureKind::ResourceRead,
-            _ => AnalysisFailureKind::ResourceParse,
-        });
+        violation = violation.as_analysis_failure(
+            failure_kind(finding.failure_kind.as_deref())
+                .expect("`analyze` refuses unknown failure kinds"),
+        );
         violation.message = message.into();
     }
     if finding.sensitive {
@@ -237,7 +316,7 @@ fn to_violation(finding: ContractFinding, rule_id: &str) -> Violation {
     violation
 }
 
-fn from_contract_error(error: ContractError) -> AdapterError {
+fn from_contract_error(error: ContractError, limits: &super::limits::Limits) -> AdapterError {
     match error {
         ContractError::Parse(message) => AdapterError::Parse(message),
         ContractError::Limit { limit, reached } => {
@@ -245,6 +324,7 @@ fn from_contract_error(error: ContractError) -> AdapterError {
                 kind: LimitKind::RowsPerExtractor,
                 limit,
                 reached,
+                redacted: limits.is_redacted(LimitKind::RowsPerExtractor),
             })
         }
     }
@@ -260,10 +340,25 @@ fn to_contract_error(error: AdapterError) -> ContractError {
     }
 }
 
-fn from_contract_output(output: ContractOutput) -> Result<AdapterOutput, AdapterError> {
+/// The internal form of a contract adapter's output for `resource`, which the
+/// adapter received as `contract`. Every row must name that resource exactly
+/// (path, origin, and index position) and carry valid byte spans within
+/// `0..=bytes_len`.
+fn from_contract_output(
+    output: ContractOutput,
+    resource: &Resource,
+    contract: &ContractResource,
+    bytes_len: usize,
+) -> Result<AdapterOutput, AdapterError> {
     let mut rows = Vec::with_capacity(output.rows.len());
     for row in output.rows {
-        rows.push(from_contract_row(row)?);
+        if row.resource != *contract {
+            return Err(AdapterError::Parse(format!(
+                "the adapter returned a row for resource {:?}, not the resource {:?} it was given",
+                row.resource.path, contract.path
+            )));
+        }
+        rows.push(from_contract_row(row, resource, bytes_len)?);
     }
     let mut non_strings = Vec::with_capacity(output.non_strings.len());
     for kind in &output.non_strings {
@@ -292,13 +387,12 @@ fn from_contract_output(output: ContractOutput) -> Result<AdapterOutput, Adapter
     })
 }
 
-fn from_contract_row(row: ContractRow) -> Result<Row, AdapterError> {
-    let resource = internal_resource(&row.resource).ok_or_else(|| {
-        AdapterError::Parse(format!(
-            "resource path {:?} is not a normalized repository path",
-            row.resource.path
-        ))
-    })?;
+fn from_contract_row(
+    row: ContractRow,
+    resource: &Resource,
+    bytes_len: usize,
+) -> Result<Row, AdapterError> {
+    let resource = resource.clone();
     let pointer = match row.pointer {
         Some(segments) => {
             let mut converted = Vec::with_capacity(segments.len());
@@ -334,13 +428,24 @@ fn from_contract_row(row: ContractRow) -> Result<Row, AdapterError> {
     let mut converted = Row::new(resource, pointer, row.ordinal, state);
     converted.label = row.label.map(Into::into);
     converted.span = match (row.start, row.end) {
-        (Some(start), Some(end)) => Some(crate::extract::ByteSpan::new(
-            usize::try_from(start)
-                .map_err(|_| AdapterError::Parse("span start is too large".into()))?,
-            usize::try_from(end)
-                .map_err(|_| AdapterError::Parse("span end is too large".into()))?,
-        )),
-        _ => None,
+        (Some(start), Some(end)) => {
+            let start = usize::try_from(start)
+                .map_err(|_| AdapterError::Parse("span start is too large".into()))?;
+            let end = usize::try_from(end)
+                .map_err(|_| AdapterError::Parse("span end is too large".into()))?;
+            if start > end || end > bytes_len {
+                return Err(AdapterError::Parse(format!(
+                    "invalid contract span {start}..{end} for {bytes_len}-byte input"
+                )));
+            }
+            Some(crate::extract::ByteSpan::new(start, end))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(AdapterError::Parse(
+                "contract row has only one of span start/end".into(),
+            ));
+        }
     };
     converted.original = original;
     Ok(converted)
@@ -435,11 +540,209 @@ mod tests {
             RowState::Missing,
         )];
         let findings = ContractAnalyzer::new(OneFinding)
-            .analyze("test-rule", &rows, &super::super::limits::Limits::default())
+            .analyze(
+                "test-rule",
+                &[],
+                &rows,
+                &super::super::limits::Limits::default(),
+            )
             .unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].line, Some(3));
         assert_eq!(findings[0].baseline_key.as_deref(), Some("row"));
+    }
+
+    /// An analyzer that returns the given findings whatever its input.
+    struct Fixed(Vec<crate::plugin_api::Finding>);
+
+    impl crate::plugin_api::Analyzer for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+
+        fn analyze(
+            &self,
+            _: crate::plugin_api::AnalyzerInput<'_>,
+        ) -> Result<Vec<crate::plugin_api::Finding>, crate::plugin_api::AnalyzerError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn finding(path: Option<&str>) -> crate::plugin_api::Finding {
+        crate::plugin_api::Finding {
+            path: path.map(str::to_string),
+            message: "m".into(),
+            line: None,
+            column: None,
+            related: Vec::new(),
+            baseline_key: None,
+            sensitive: false,
+            analysis_failure: None,
+            failure_kind: None,
+            not_fixable: false,
+        }
+    }
+
+    fn analyze(findings: Vec<crate::plugin_api::Finding>) -> Result<Vec<Violation>, AnalyzeError> {
+        let rows = vec![
+            Row::new(Resource::for_test(0, "a.json"), None, 0, RowState::Missing),
+            Row::new(
+                Resource::literal(crate::relation::RelPath::parse("dir/b.json").unwrap()),
+                None,
+                0,
+                RowState::Missing,
+            ),
+        ];
+        let empty = crate::relation::RelPath::parse("empty.json").unwrap();
+        ContractAnalyzer::new(Fixed(findings)).analyze(
+            "test-rule",
+            &[&empty],
+            &rows,
+            &super::super::limits::Limits::default(),
+        )
+    }
+
+    #[test]
+    fn findings_must_name_an_input_resource() {
+        let mut related = finding(Some("a.json"));
+        related.related.push(crate::plugin_api::RelatedLocation {
+            path: "dir/b.json".into(),
+            label: "peer".into(),
+            line: None,
+            column: None,
+        });
+        let accepted = analyze(vec![
+            finding(None),
+            finding(Some("dir/b.json")),
+            finding(Some("empty.json")),
+            related,
+        ])
+        .unwrap();
+        assert_eq!(accepted.len(), 4, "a row-less input resource counts");
+        assert_eq!(accepted[1].path.as_deref(), Some(Path::new("dir/b.json")));
+
+        for path in [
+            "c.json",
+            "./a.json",
+            "dir/../a.json",
+            "/etc/passwd",
+            "../a.json",
+            "dir\\b.json",
+            "",
+        ] {
+            let error = analyze(vec![finding(Some("a.json")), finding(Some(path))]).unwrap_err();
+            assert!(
+                matches!(&error, AnalyzeError::Rejected { problem, .. } if problem.starts_with("a finding at")),
+                "{path:?}: {error}"
+            );
+            let mut outside = finding(Some("a.json"));
+            outside.related.push(crate::plugin_api::RelatedLocation {
+                path: path.into(),
+                label: "x".into(),
+                line: None,
+                column: None,
+            });
+            let error = analyze(vec![outside]).unwrap_err();
+            assert!(
+                matches!(&error, AnalyzeError::Rejected { problem, .. } if problem.starts_with("a related location at")),
+                "{path:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn analysis_failures_must_use_a_contract_failure_kind() {
+        let failure = |kind: Option<&str>| {
+            let mut finding = finding(Some("a.json"));
+            finding.analysis_failure = Some("broken".into());
+            finding.failure_kind = kind.map(str::to_string);
+            finding
+        };
+        for (kind, expected) in [
+            (None, AnalysisFailureKind::ResourceParse),
+            (Some("resource-read"), AnalysisFailureKind::ResourceRead),
+            (Some("resource-parse"), AnalysisFailureKind::ResourceParse),
+            (Some("resource-limit"), AnalysisFailureKind::ResourceParse),
+            (
+                Some("resource-unavailable"),
+                AnalysisFailureKind::ResourceParse,
+            ),
+        ] {
+            let violations = analyze(vec![failure(kind)]).unwrap();
+            assert_eq!(
+                violations[0].disposition,
+                crate::FindingDisposition::AnalysisFailure(expected),
+                "{kind:?}"
+            );
+        }
+        assert!(matches!(
+            analyze(vec![failure(Some("evaluation"))]),
+            Err(AnalyzeError::Rejected { .. })
+        ));
+    }
+
+    /// A contract adapter that returns one row for the given resource,
+    /// whatever it was asked to read.
+    struct Elsewhere(crate::plugin_api::Resource);
+
+    impl crate::plugin_api::Adapter for Elsewhere {
+        fn id(&self) -> &'static str {
+            "elsewhere"
+        }
+
+        fn extract(
+            &self,
+            _: crate::plugin_api::AdapterInput<'_>,
+        ) -> Result<crate::plugin_api::AdapterOutput, crate::plugin_api::AdapterError> {
+            Ok(crate::plugin_api::AdapterOutput {
+                rows: vec![crate::plugin_api::Row {
+                    resource: self.0.clone(),
+                    pointer: None,
+                    label: None,
+                    ordinal: 0,
+                    start: None,
+                    end: None,
+                    state: crate::plugin_api::RowState::Missing,
+                    original: None,
+                }],
+                non_strings: Vec::new(),
+                notes: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn adapter_rows_must_belong_to_the_resource_it_was_given() {
+        let resource = Resource::for_test(3, "a.json");
+        let limits = super::super::limits::Limits::default();
+        let given = contract_resource(&resource);
+        let rows = ContractAdapter::new(Elsewhere(given.clone()))
+            .extract(&resource, b"", &limits)
+            .unwrap();
+        assert_eq!(rows.rows[0].resource, resource);
+        for other in [
+            crate::plugin_api::Resource {
+                path: "b.json".into(),
+                ..given.clone()
+            },
+            crate::plugin_api::Resource {
+                index: Some(4),
+                ..given.clone()
+            },
+            crate::plugin_api::Resource {
+                indexed: false,
+                index: None,
+                ..given.clone()
+            },
+        ] {
+            let error = ContractAdapter::new(Elsewhere(other.clone()))
+                .extract(&resource, b"", &limits)
+                .unwrap_err();
+            assert!(
+                matches!(&error, AdapterError::Parse(message) if message.contains("not the resource")),
+                "{other:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -454,5 +757,91 @@ mod tests {
         let expected = direct.extract(&resource, bytes, &limits).unwrap();
         let actual = bridged.extract(&resource, bytes, &limits).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn contract_validates_row_spans_enforces_limits_and_keeps_line_only_related_locations() {
+        struct BadSpan(Option<u64>, Option<u64>);
+        impl crate::plugin_api::Adapter for BadSpan {
+            fn id(&self) -> &'static str {
+                "bad-span"
+            }
+            fn extract(
+                &self,
+                input: crate::plugin_api::AdapterInput<'_>,
+            ) -> Result<crate::plugin_api::AdapterOutput, crate::plugin_api::AdapterError>
+            {
+                Ok(crate::plugin_api::AdapterOutput {
+                    rows: vec![crate::plugin_api::Row {
+                        resource: input.resource.clone(),
+                        pointer: None,
+                        label: None,
+                        ordinal: 0,
+                        start: self.0,
+                        end: self.1,
+                        state: crate::plugin_api::RowState::Missing,
+                        original: None,
+                    }],
+                    non_strings: Vec::new(),
+                    notes: Vec::new(),
+                })
+            }
+        }
+        struct LimitErr;
+        impl crate::plugin_api::Adapter for LimitErr {
+            fn id(&self) -> &'static str {
+                "limit-err"
+            }
+            fn extract(
+                &self,
+                _: crate::plugin_api::AdapterInput<'_>,
+            ) -> Result<crate::plugin_api::AdapterOutput, crate::plugin_api::AdapterError>
+            {
+                Err(crate::plugin_api::AdapterError::Limit {
+                    limit: 2,
+                    reached: 3,
+                })
+            }
+        }
+        let resource = Resource::for_test(0, "a.json");
+        let limits = super::super::limits::Limits::default();
+        for (start, end) in [(Some(4), Some(2)), (Some(0), Some(99)), (Some(0), None)] {
+            let err = ContractAdapter::new(BadSpan(start, end))
+                .extract(&resource, b"abc", &limits)
+                .unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Parse(_)),
+                "bad span ({start:?}, {end:?}) must be rejected: {err}"
+            );
+        }
+
+        // Row limit exceeded and redacted error respects `limits.is_redacted(RowsPerExtractor)`.
+        let redacted_limits = super::super::limits::Limits::default()
+            .with_redacted(super::super::limits::LimitKind::RowsPerExtractor, 2, true)
+            .unwrap();
+        let err = ContractAdapter::new(LimitErr)
+            .extract(&resource, b"", &redacted_limits)
+            .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Limit(ref e) if e.redacted),
+            "redacted flag must propagate into contract Limit error: {err:?}"
+        );
+
+        // Line-only related location preserves line number (column defaults to 1).
+        let mut with_rel = finding(Some("a.json"));
+        with_rel.related.push(crate::plugin_api::RelatedLocation {
+            path: "dir/b.json".into(),
+            label: "line-only".into(),
+            line: Some(7),
+            column: None,
+        });
+        let accepted = analyze(vec![with_rel]).unwrap();
+        assert_eq!(accepted[0].related_locations.len(), 1);
+        let rel_range = accepted[0].related_locations[0]
+            .range
+            .as_ref()
+            .expect("line-only related location keeps a SourceRange");
+        assert_eq!(rel_range.start_line(), 7);
+        assert_eq!(rel_range.start_column(), 1);
     }
 }

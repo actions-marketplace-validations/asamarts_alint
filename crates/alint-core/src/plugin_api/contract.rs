@@ -1,4 +1,5 @@
-//! Contract-side rows, findings, limits, and the `Adapter`/`Analyzer` traits.
+//! Contract-side resources, rows, findings, inputs, errors, and the
+//! `Adapter`/`Analyzer` traits.
 //!
 //! These types are deliberately independent of the engine's relation layer:
 //! the bridge in `crate::relation::contract` converts between them. That keeps
@@ -78,26 +79,13 @@ pub struct Finding {
     pub not_fixable: bool,
 }
 
-/// Resource and adapter limits pushed by the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub max_rows: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            max_rows: 1_000_000,
-        }
-    }
-}
-
 /// The input to one adapter extraction.
 #[derive(Debug)]
 pub struct AdapterInput<'a> {
     pub resource: &'a Resource,
     pub bytes: &'a [u8],
-    pub limits: Limits,
+    /// The most rows the adapter may return for this resource.
+    pub max_rows: usize,
 }
 
 /// What one adapter produced for one resource.
@@ -146,7 +134,8 @@ pub trait Adapter: Send + Sync {
 pub struct AnalyzerInput<'a> {
     pub rule_id: &'a str,
     pub rows: &'a [Row],
-    pub limits: Limits,
+    /// The most findings the analyzer may return.
+    pub max_findings: usize,
 }
 
 /// Why an analyzer could not produce findings.
@@ -175,10 +164,12 @@ pub trait Analyzer: Send + Sync {
     fn analyze(&self, input: AnalyzerInput<'_>) -> Result<Vec<Finding>, AnalyzerError>;
 }
 
-/// Capabilities a host advertises for a plugin.
+/// Capabilities a plugin may request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
+    /// May spawn a user command.
     pub spawn_user_command: bool,
+    /// May read the host keyring.
     pub host_keyring: bool,
 }
 
@@ -236,7 +227,7 @@ mod tests {
             .analyze(AnalyzerInput {
                 rule_id: "test",
                 rows: &rows,
-                limits: Limits::default(),
+                max_findings: 10,
             })
             .unwrap();
         assert_eq!(findings.len(), 1);

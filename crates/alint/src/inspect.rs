@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
+use alint_core::relation::plan::Plan;
 use alint_core::{Engine, WalkOptions, walk};
 use alint_output::{
     Format, sanitize_terminal as term, sanitize_terminal_multiline as term_multiline,
@@ -11,7 +12,9 @@ use alint_output::{
 use anyhow::{Context, Result, bail};
 
 use super::check::{ChangedMode, exclude_baseline_from_walk};
-use super::config_cmd::{LoadedConfig, load_rules, load_rules_for_explain, render_env};
+use super::config_cmd::{
+    LoadedConfig, engine_environment, load_rules, load_rules_for_explain, render_env,
+};
 use super::{Cli, rules};
 
 #[derive(Debug)]
@@ -37,6 +40,14 @@ pub(super) fn cmd_list(category: Option<&str>, cli: &Cli) -> Result<ExitCode> {
         );
     }
 
+    let format = match Format::parse_for(&cli.format, &[Format::Human, Format::Json]) {
+        Ok(Ok(fmt)) => fmt,
+        Ok(Err(_)) => bail!(
+            "`alint list` supports only `--format human` or `--format json` (got {:?})",
+            cli.format
+        ),
+        Err(msg) => bail!("{msg}"),
+    };
     let mut loaded = load_rules(Path::new("."), cli)?;
     let loaded_any = !loaded.entries.is_empty();
 
@@ -50,18 +61,15 @@ pub(super) fn cmd_list(category: Option<&str>, cli: &Cli) -> Result<ExitCode> {
             .retain(|e| rules::categories_for_kind(e.kind()).contains(&slug));
     }
 
-    // `list` honours --format for machine consumers: `json` emits a
-    // stable rule-inventory envelope (the effective rule set, post
-    // extends/overrides). Any other machine format is an explicit
-    // error rather than a silent fall-through to human output.
-    let format: Format = cli.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-    match format {
-        Format::Human => {}
-        Format::Json => return list_json(&loaded),
-        _ => bail!(
-            "`alint list` supports only `--format human` or `--format json` (got {:?})",
-            cli.format
-        ),
+    // A version 2 config's named selectors and relations follow its rules.
+    // They have no kind, so no category: `--category` lists rules only.
+    let objects = match category {
+        None => loaded.relation_plan.as_deref(),
+        Some(_) => None,
+    };
+
+    if format == Format::Json {
+        return list_json(&loaded, objects);
     }
 
     let (mut out, opts) = render_env(cli)?;
@@ -72,6 +80,9 @@ pub(super) fn cmd_list(category: Option<&str>, cli: &Cli) -> Result<ExitCode> {
                 writeln!(out, "(no loaded rules are in category '{slug}')")?;
             }
             _ => writeln!(out, "(no rules loaded from config)")?,
+        }
+        if let Some(plan) = objects {
+            write_named_objects(&mut out, plan)?;
         }
         out.flush().ok();
         return Ok(ExitCode::SUCCESS);
@@ -110,13 +121,217 @@ pub(super) fn cmd_list(category: Option<&str>, cli: &Cli) -> Result<ExitCode> {
         if opts.show_docs
             && let Some(url) = rule.policy_url()
         {
+            let url = if explain_field_is_sensitive(entry, "policy_url") {
+                "<redacted>"
+            } else {
+                url
+            };
             let url = term(url);
             write!(out, "  {dim}({dim:#}{docs}{url}{docs:#}{dim}){dim:#}")?;
         }
         writeln!(out)?;
     }
+    if let Some(plan) = objects {
+        write_named_objects(&mut out, plan)?;
+    }
     out.flush().ok();
     Ok(ExitCode::SUCCESS)
+}
+
+/// A version 2 config's named selectors and relations, as `list` and
+/// `export-agents-md` show them: every version 2 source with the aliases
+/// (`as:`) a consumer reaches it through, and each object with the source that
+/// declares it. A source's aliases are held once, not once per object it
+/// declares, so what is shown grows with the objects plus the aliases, never
+/// with their product. A source's display can be an `extends:` path read from
+/// the environment, or a file reached through one, so each is shown as
+/// `redact` leaves it: without the environment values of the config.
+pub(super) struct NamedObjects<'p> {
+    /// Every version 2 source, indexed as [`Plan::sources`] is.
+    pub(super) sources: Vec<NamedSource<'p>>,
+    /// The selectors, then the relations, each in load order.
+    pub(super) objects: Vec<NamedObject<'p>>,
+}
+
+/// A version 2 source, as [`NamedObjects`] shows it.
+pub(super) struct NamedSource<'p> {
+    /// The display of the config file.
+    pub(super) display: std::borrow::Cow<'p, str>,
+    /// Each alias another source gives it, with that source's index.
+    pub(super) aliases: Vec<(&'p str, usize)>,
+    /// Whether it declares a selector or a relation.
+    pub(super) declares: bool,
+}
+
+pub(super) struct NamedObject<'p> {
+    /// `selector` or `relation`.
+    pub(super) what: &'static str,
+    pub(super) name: &'p str,
+    /// The index of the source that declares it.
+    pub(super) source: usize,
+}
+
+impl<'p> NamedObjects<'p> {
+    pub(super) fn of(plan: &'p Plan, redact: Redact<'_>) -> Self {
+        let mut sources: Vec<NamedSource<'p>> = plan
+            .sources
+            .iter()
+            .zip(plan.aliases_by_source())
+            .map(|(source, aliases)| {
+                // When multiple aliases target the same source (for example a
+                // literal `extends:` and an env-chosen `extends:` in a diamond,
+                // or two env-chosen aliases resolving to the same target), omit
+                // env-chosen aliases (`url == <redacted>`) from the shared
+                // alias list so listings cannot correlate which target an
+                // environment variable resolved to.
+                let multiple = aliases.len() > 1;
+                NamedSource {
+                    display: redact(&source.display),
+                    aliases: aliases
+                        .into_iter()
+                        .filter(|(_, alias)| {
+                            !multiple || alias.url != alint_core::CONFIGURATION_MASK
+                        })
+                        .map(|(consumer, alias)| (alias.name.as_str(), consumer.0))
+                        .collect(),
+                    declares: false,
+                }
+            })
+            .collect();
+        let objects: Vec<NamedObject<'p>> = plan
+            .selectors
+            .iter()
+            .map(|named| ("selector", named.name.as_str(), named.source))
+            // A rule's inline `input:` relation is part of the rule, which
+            // `explain` shows as written; only declared relations are listed.
+            .chain(
+                plan.relations
+                    .iter()
+                    .filter(|named| !named.is_inline())
+                    .map(|named| ("relation", named.name.as_str(), named.source)),
+            )
+            .map(|(what, name, source)| NamedObject {
+                what,
+                name,
+                source: source.0,
+            })
+            .collect();
+        for object in &objects {
+            if let Some(source) = sources.get_mut(object.source) {
+                source.declares = true;
+            }
+        }
+        Self { sources, objects }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
+    /// The display of source `index`.
+    pub(super) fn display(&self, index: usize) -> &str {
+        self.sources
+            .get(index)
+            .map_or("<unknown>", |source| &source.display)
+    }
+
+    /// The sources that declare an object and that an alias reaches, each
+    /// with its aliases as `(alias, display of the source that gives it)`:
+    /// the one line per source after the objects.
+    pub(super) fn aliased(&self) -> impl Iterator<Item = (&str, Vec<(&str, &str)>)> + '_ {
+        self.sources
+            .iter()
+            .filter(|source| source.declares && !source.aliases.is_empty())
+            .map(|source| {
+                let aliases = source
+                    .aliases
+                    .iter()
+                    .map(|&(alias, consumer)| (alias, self.display(consumer)))
+                    .collect();
+                (&*source.display, aliases)
+            })
+    }
+}
+
+/// Text without the environment values of a config.
+pub(super) type Redact<'r> = &'r dyn for<'t> Fn(&'t str) -> std::borrow::Cow<'t, str>;
+
+/// The human `list` lines of a version 2 config's named selectors and
+/// relations, after a blank line: `selector manifests  rules/base.yml`, then
+/// one line for each declaring source an alias reaches, `aliases
+/// rules/base.yml  as base in .alint.yml`.
+fn write_named_objects(out: &mut impl Write, plan: &Plan) -> Result<()> {
+    use alint_output::style;
+
+    let named = NamedObjects::of(plan, &super::redact_environment_values);
+    if named.is_empty() {
+        return Ok(());
+    }
+    let dim = style::DIM;
+    writeln!(out)?;
+    for object in &named.objects {
+        writeln!(
+            out,
+            "{} {}  {dim}{}{dim:#}",
+            object.what,
+            term(object.name),
+            term(named.display(object.source))
+        )?;
+    }
+    for (source, aliases) in named.aliased() {
+        let aliases: Vec<String> = aliases
+            .iter()
+            .map(|(alias, consumer)| format!("as {} in {}", term(alias), term(consumer)))
+            .collect();
+        writeln!(
+            out,
+            "aliases {}  {dim}{}{dim:#}",
+            term(source),
+            aliases.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
+/// The `list --format json` members of `plan` (`sources`, `selectors` and
+/// `relations`), which `export-agents-md --format json` shares. Each object
+/// names its source by its index in `sources`, and each alias the source that
+/// gives it the same way.
+pub(super) fn named_objects_json(plan: &Plan, redact: Redact<'_>) -> NamedObjectsJson {
+    let named = NamedObjects::of(plan, redact);
+    let sources = named
+        .sources
+        .iter()
+        .map(|source| {
+            let aliases: Vec<serde_json::Value> = source
+                .aliases
+                .iter()
+                .map(|(alias, consumer)| serde_json::json!({ "alias": alias, "in": consumer }))
+                .collect();
+            serde_json::json!({ "path": source.display, "aliases": aliases })
+        })
+        .collect();
+    let of = |what: &str| -> Vec<serde_json::Value> {
+        named
+            .objects
+            .iter()
+            .filter(|object| object.what == what)
+            .map(|object| serde_json::json!({ "name": object.name, "source": object.source }))
+            .collect()
+    };
+    NamedObjectsJson {
+        selectors: of("selector"),
+        relations: of("relation"),
+        sources,
+    }
+}
+
+/// [`named_objects_json`]'s members.
+#[derive(serde::Serialize)]
+pub(super) struct NamedObjectsJson {
+    pub(super) sources: Vec<serde_json::Value>,
+    pub(super) selectors: Vec<serde_json::Value>,
+    pub(super) relations: Vec<serde_json::Value>,
 }
 
 /// Stable machine-readable rule inventory for `alint list --format json`.
@@ -125,7 +340,11 @@ pub(super) fn cmd_list(category: Option<&str>, cli: &Cli) -> Result<ExitCode> {
 /// Shares the integer `schema_version: 1` with the other JSON envelopes but is
 /// a DISTINCT shape — the `kind` field discriminates so a consumer can tell a
 /// rule inventory from a rule definition or a check report.
-fn list_json(loaded: &LoadedConfig) -> Result<ExitCode> {
+///
+/// A version 2 config adds its version 2 `sources`, each with the aliases that
+/// reach it, and its named `selectors` and `relations` (`objects`), each with
+/// the index of its source; a version 1 config's document is unchanged.
+fn list_json(loaded: &LoadedConfig, objects: Option<&Plan>) -> Result<ExitCode> {
     let rules: Vec<serde_json::Value> = loaded
         .entries
         .iter()
@@ -135,14 +354,27 @@ fn list_json(loaded: &LoadedConfig) -> Result<ExitCode> {
                 "kind": entry.kind(),
                 "categories": rules::categories_for_kind(entry.kind()),
                 "level": entry.rule.level().as_str(),
-                "policy_url": entry.rule.policy_url(),
+                "policy_url": entry.rule.policy_url().map(|url| {
+                    if explain_field_is_sensitive(entry, "policy_url") {
+                        "<redacted>"
+                    } else {
+                        url
+                    }
+                }),
                 "conditional": entry.when.is_some(),
                 "expect_matches": entry.expect_matches(),
                 "fixable": entry.rule.fixer().is_some(),
             })
         })
         .collect();
-    let doc = serde_json::json!({ "schema_version": 1, "kind": "rule-inventory", "rules": rules });
+    let mut doc =
+        serde_json::json!({ "schema_version": 1, "kind": "rule-inventory", "rules": rules });
+    if let Some(plan) = objects {
+        let named = named_objects_json(plan, &super::redact_environment_values);
+        doc["sources"] = serde_json::Value::Array(named.sources);
+        doc["selectors"] = serde_json::Value::Array(named.selectors);
+        doc["relations"] = serde_json::Value::Array(named.relations);
+    }
     let mut out = std::io::stdout().lock();
     writeln!(out, "{}", serde_json::to_string_pretty(&doc)?)?;
     out.flush().ok();
@@ -150,6 +382,15 @@ fn list_json(loaded: &LoadedConfig) -> Result<ExitCode> {
 }
 
 pub(super) fn cmd_facts(path: &Path, cli: &Cli) -> Result<ExitCode> {
+    crate::check::require_directory(path)?;
+    let format = match Format::parse_for(&cli.format, &[Format::Human, Format::Json]) {
+        Ok(Ok(fmt)) => fmt,
+        Ok(Err(_)) => bail!(
+            "`alint facts` supports only `--format human` or `--format json` (got {:?})",
+            cli.format
+        ),
+        Err(msg) => bail!("{msg}"),
+    };
     let loaded = load_rules(path, cli)?;
     let root = loaded.root.clone();
     let effective_gitignore = if cli.no_gitignore {
@@ -157,24 +398,14 @@ pub(super) fn cmd_facts(path: &Path, cli: &Cli) -> Result<ExitCode> {
     } else {
         loaded.respect_gitignore
     };
-    let walk_opts = WalkOptions {
-        respect_gitignore: effective_gitignore,
-        extra_ignores: loaded.extra_ignores,
-    };
+    let walk_opts = WalkOptions::default()
+        .with_respect_gitignore(effective_gitignore)
+        .with_extra_ignores(loaded.extra_ignores);
     let index = walk(&root, &walk_opts).context("walking repository")?;
+    crate::config_cmd::report_walk_warnings(&index);
     let values =
         alint_core::evaluate_facts(&loaded.facts, &root, &index).context("evaluating facts")?;
 
-    let format: Format = cli.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-    // `facts` has only a human and a json shape; reject other formats rather
-    // than silently degrading them to human (matching `list`/`explain`).
-    match format {
-        Format::Human | Format::Json => {}
-        _ => bail!(
-            "`alint facts` supports only `--format human` or `--format json` (got {:?})",
-            cli.format
-        ),
-    }
     let (mut out, _opts) = render_env(cli)?;
     render_facts(&loaded.facts, &values, format, &mut out)?;
     out.flush().ok();
@@ -210,13 +441,25 @@ pub(super) fn render_facts_human(
         writeln!(out, "(no facts declared in config)")?;
         return Ok(());
     }
-    let id_width = facts.iter().map(|f| f.id.len()).max().unwrap_or(0);
+    // A fact id can come from the environment.
+    let ids: Vec<_> = facts
+        .iter()
+        .map(|f| super::redact_environment_values(&f.id))
+        .collect();
+    let id_width = ids.iter().map(|id| id.len()).max().unwrap_or(0);
     let kind_width = facts.iter().map(|f| f.kind.name().len()).max().unwrap_or(0);
     let dim = style::DIM;
-    for spec in facts {
-        let value_str = values
-            .get(&spec.id)
-            .map_or_else(|| "(unresolved)".to_string(), fact_value_display);
+    for (spec, id) in facts.iter().zip(&ids) {
+        let value_str = match values.get(&spec.id) {
+            // Redact raw string values BEFORE Debug-quoting so secrets with
+            // quotes/backslashes/newlines cannot evade literal matching.
+            Some(alint_core::FactValue::String(s)) => {
+                let redacted = super::redact_environment_values(s);
+                format!("{:?}", redacted.as_ref())
+            }
+            Some(v) => fact_value_display(v),
+            None => "(unresolved)".to_string(),
+        };
         // The kind column is the schema/type label (always
         // dimmed); value gets a tonal cue too — `true` reads
         // as success, `false` / `(unresolved)` as muted.
@@ -230,9 +473,9 @@ pub(super) fn render_facts_human(
         writeln!(
             out,
             "{:<id_width$}  {dim}{kind_name}{dim:#}{kind_pad}  {value_style}{}{value_style:#}",
-            term(&spec.id),
-            // A fact value can come from repo content or a `custom:` command.
-            term(&value_str),
+            term(id),
+            // Non-string values stay covered by the pass here too.
+            term(&super::redact_environment_values(&value_str)),
         )?;
     }
     Ok(())
@@ -246,11 +489,18 @@ pub(super) fn render_facts_json(
     let entries: Vec<serde_json::Value> = facts
         .iter()
         .map(|spec| {
-            let value = values
-                .get(&spec.id)
-                .map_or(serde_json::Value::Null, fact_value_json);
+            let value = match values.get(&spec.id) {
+                // As in the human form, a value read from the environment
+                // stays out of a string value.
+                Some(alint_core::FactValue::String(text)) => {
+                    serde_json::Value::String(super::redact_environment_values(text).into_owned())
+                }
+                Some(value) => fact_value_json(value),
+                None => serde_json::Value::Null,
+            };
             serde_json::json!({
-                "id": spec.id,
+                // A fact id can come from the environment.
+                "id": super::redact_environment_values(&spec.id),
                 "kind": spec.kind.name(),
                 "value": value,
             })
@@ -287,6 +537,19 @@ fn explain_field_is_sensitive(entry: &alint_core::RuleEntry, field: &str) -> boo
         .spec
         .as_deref()
         .is_some_and(|spec| spec.field_is_sensitive(field))
+}
+
+/// Whether the `fix:` description must be hidden. A fixer describes itself
+/// from its rule's fields, not only from `fix:` (`file_create` and
+/// `dir_create` name a `paths:` entry, `replace` quotes `pattern:`,
+/// `set_value` the rule's `path:`), so the description is hidden whenever the
+/// rule's evidence is: it sets `sensitive: true` or reads a field other than
+/// `policy_url` from the environment.
+fn explain_fix_is_sensitive(entry: &alint_core::RuleEntry) -> bool {
+    entry
+        .spec
+        .as_deref()
+        .is_some_and(alint_core::RuleSpec::has_sensitive_evidence)
 }
 
 fn explain_repository_path(root: &Path, path: &Path) -> String {
@@ -326,43 +589,7 @@ fn write_scope_filter_explain(
             return Ok(());
         }
         writeln!(out, "{dim}scope_filter:{dim:#}")?;
-        if let Some(ha) = &sf.has_ancestor {
-            writeln!(out, "  {dim}has_ancestor: {dim:#} {}", term(&ha.join(", ")))?;
-        }
-        if let Some(cs) = &sf.changed_since {
-            writeln!(out, "  {dim}changed_since:{dim:#} {}", term(cs))?;
-        }
-        if (sf.include_manifest_paths.is_some() || sf.exclude_manifest_paths.is_some())
-            && let Ok(filter) = alint_core::ScopeFilter::from_spec(entry.rule.id(), sf.clone())
-        {
-            for res in filter.resolved_manifest_sets(root) {
-                let key = if res.include {
-                    "include_manifest_paths"
-                } else {
-                    "exclude_manifest_paths"
-                };
-                // Forward-slash every path so `explain` reads identically on
-                // Windows and Unix (matching violation paths / SARIF), not the
-                // OS-native separator a bare `PathBuf` Display would emit.
-                let paths = if res.paths.is_empty() {
-                    "(no paths resolved)".to_string()
-                } else {
-                    res.paths
-                        .iter()
-                        .map(|p| explain_repository_path(root, p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                // Both the manifest's own path and the paths it lists (read
-                // from repo content, e.g. package.json) are untrusted.
-                writeln!(
-                    out,
-                    "  {dim}{key}:{dim:#} {} -> {}",
-                    term(&explain_repository_path(root, &res.source)),
-                    term(&paths)
-                )?;
-            }
-        }
+        plan::ScopeFilterView::of(entry.rule.id(), sf, root).write_human(out, "  ")?;
     }
     Ok(())
 }
@@ -393,7 +620,7 @@ fn write_kind_explain(
         )?;
         writeln!(
             out,
-            "{dim}selectors:  {dim:#} {}",
+            "{dim}selector fields:{dim:#} {}",
             rules::selector_summary(kind_meta)
         )?;
         writeln!(
@@ -443,7 +670,11 @@ fn write_analysis_time_explain(
             )?;
         }
         Some(AnalysisTimeResolution::Unavailable(error)) => {
-            writeln!(out, "{dim}analysis_time:{dim:#} unavailable ({error})")?;
+            writeln!(
+                out,
+                "{dim}analysis_time:{dim:#} unavailable ({})",
+                term(&error.to_string())
+            )?;
         }
         None => {}
     }
@@ -479,12 +710,14 @@ fn run_explain_trace(
     let mut engine = Engine::from_entries(loaded.entries.clone(), loaded.registry.clone())
         .with_facts(loaded.facts.clone())
         .with_vars(loaded.vars.clone())
+        .with_limits(&loaded.limits)?
         .with_fix_size_limit(loaded.fix_size_limit);
     if let Some(resolution) = analysis_time.copied() {
         engine = engine.with_analysis_time_resolution(resolution);
     }
-    if let Some(changed_paths) = options.changed.resolve(&loaded.root)? {
-        engine = engine.with_changed_paths(changed_paths);
+    engine = engine_environment(engine, loaded.untrusted);
+    if let Some(changed) = options.changed.resolve(&loaded.root)? {
+        engine = engine.with_changed_set(changed);
     }
 
     let mut extra_ignores = loaded.extra_ignores.clone();
@@ -496,12 +729,12 @@ fn run_explain_trace(
     );
     let index = walk(
         &loaded.root,
-        &WalkOptions {
-            respect_gitignore: use_gitignore && loaded.respect_gitignore,
-            extra_ignores,
-        },
+        &WalkOptions::default()
+            .with_respect_gitignore(use_gitignore && loaded.respect_gitignore)
+            .with_extra_ignores(extra_ignores),
     )
     .context("walking repository for rule trace")?;
+    crate::config_cmd::report_walk_warnings(&index);
     let trace_options = match options.preview_limit {
         Some(limit) => alint_core::TraceOptions::with_preview(limit)?,
         None => alint_core::TraceOptions::counts_only(),
@@ -702,12 +935,12 @@ fn build_explain_trace_document(
     kind_meta: &alint_core::KindMeta,
     analysis_time: Option<&alint_core::AnalysisTimeResolution>,
     options: &ExplainOptions,
-    no_gitignore: bool,
+    use_gitignore: bool,
 ) -> Result<Option<alint_core::RuleTraceDocument>> {
     if !options.trace {
         return Ok(None);
     }
-    let trace = run_explain_trace(loaded, entry, options, analysis_time, no_gitignore)?;
+    let trace = run_explain_trace(loaded, entry, options, analysis_time, use_gitignore)?;
     let rule = serde_json::to_value(explain_rule_json_document(
         entry,
         kind_meta,
@@ -731,6 +964,14 @@ pub(super) fn cmd_explain(rule_id: &str, options: &ExplainOptions, cli: &Cli) ->
     use alint_core::Level;
     use alint_output::style;
 
+    let format = match Format::parse_for(&cli.format, &[Format::Human, Format::Json]) {
+        Ok(Ok(fmt)) => fmt,
+        Ok(Err(_)) => bail!(
+            "`alint explain` supports only `--format human` or `--format json` (got {:?})",
+            cli.format
+        ),
+        Err(msg) => bail!("{msg}"),
+    };
     let loaded = load_rules_for_explain(Path::new("."), cli, options.trace.then_some(rule_id))?;
     let Some(entry) = loaded.entries.iter().find(|e| e.rule.id() == rule_id) else {
         bail!("no rule with id {rule_id:?} found in the effective config");
@@ -743,17 +984,6 @@ pub(super) fn cmd_explain(rule_id: &str, options: &ExplainOptions, cli: &Cli) ->
     let analysis_time =
         analysis_time_for_explain(&loaded.root, entry, &loaded.registry, cli.as_of)?;
 
-    // `explain` honours --format for machine consumers, matching `list`:
-    // `json` emits the rule's wire-shape; any other machine format is an
-    // explicit error rather than silently printing the human block.
-    let format: Format = cli.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-    match format {
-        Format::Human | Format::Json => {}
-        _ => bail!(
-            "`alint explain` supports only `--format human` or `--format json` (got {:?})",
-            cli.format
-        ),
-    }
     let trace_document = build_explain_trace_document(
         &loaded,
         entry,
@@ -798,6 +1028,13 @@ pub(super) fn cmd_explain(rule_id: &str, options: &ExplainOptions, cli: &Cli) ->
     }
     write_scope_filter_explain(&mut out, entry, &loaded.root)?;
     write_explain_rule_evidence(&mut out, entry, opts.show_docs)?;
+    if let Some(plan) = plan::plan_of(entry, &loaded.root, &super::redact_environment_values) {
+        plan::write_human(
+            &mut out,
+            &plan,
+            !cli.no_gitignore && loaded.respect_gitignore,
+        )?;
+    }
     if let Some(document) = trace_document.as_ref() {
         write_explain_trace_human(&mut out, document, opts.effective_width())?;
     }
@@ -826,7 +1063,8 @@ fn write_explain_rule_evidence(
         let value = if explain_field_is_sensitive(entry, field) {
             "<redacted>".to_string()
         } else {
-            match serde_json::to_value(value) {
+            match serde_json::to_value(value).map(|value| plan::redact_option(entry, field, value))
+            {
                 Ok(serde_json::Value::String(value)) if !value.contains(['\n', '\r']) => value,
                 Ok(value) => value.to_string(),
                 Err(_) => String::new(),
@@ -868,7 +1106,7 @@ fn write_explain_rule_evidence(
         writeln!(out, "{dim}when:      {dim:#} {}", term(condition))?;
     }
     if let Some(fixer) = entry.rule.fixer() {
-        let description = if explain_field_is_sensitive(entry, "fix") {
+        let description = if explain_fix_is_sensitive(entry) {
             std::borrow::Cow::Borrowed("<redacted>")
         } else {
             std::borrow::Cow::Owned(alint_core::Fixer::describe(fixer))
@@ -893,31 +1131,8 @@ fn explain_scope_filter_json(
             .map(|_| serde_json::Value::String("<redacted>".to_string()));
     }
     entry.scope_filter().map(|scope| {
-        let manifest_scopes: Vec<_> =
-            alint_core::ScopeFilter::from_spec(entry.rule.id(), scope.clone())
-                .map(|filter| filter.resolved_manifest_sets(root))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|resolved| {
-                    serde_json::json!({
-                        "predicate": if resolved.include {
-                            "include_manifest_paths"
-                        } else {
-                            "exclude_manifest_paths"
-                        },
-                        "source": explain_repository_path(root, &resolved.source),
-                        "paths": resolved.paths
-                            .iter()
-                            .map(|path| explain_repository_path(root, path))
-                            .collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-        serde_json::json!({
-            "has_ancestor": scope.has_ancestor,
-            "changed_since": scope.changed_since,
-            "manifest_scopes": manifest_scopes,
-        })
+        serde_json::to_value(plan::ScopeFilterView::of(entry.rule.id(), scope, root))
+            .unwrap_or(serde_json::Value::Null)
     })
 }
 
@@ -943,6 +1158,9 @@ struct ExplainRuleDocument<'a> {
     message: Option<serde_json::Value>,
     options: serde_json::Value,
     paths: Option<serde_json::Value>,
+    /// A rule that reads relations: its resolved plan (`inspect_plan.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<serde_json::Value>,
     policy_url: Option<serde_json::Value>,
     rule_kind: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1016,7 +1234,9 @@ fn explain_rule_json_document<'a>(
                 let value = if sensitive(&key) {
                     redacted()
                 } else {
-                    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+                    serde_json::to_value(value).map_or(serde_json::Value::Null, |value| {
+                        plan::redact_option(entry, &key, value)
+                    })
                 };
                 options.insert(key, value);
             }
@@ -1034,7 +1254,7 @@ fn explain_rule_json_document<'a>(
         })
     };
     let fix = entry.rule.fixer().map(|fixer| {
-        if sensitive("fix") {
+        if explain_fix_is_sensitive(entry) {
             redacted()
         } else {
             serde_json::Value::String(alint_core::Fixer::describe(fixer))
@@ -1067,6 +1287,8 @@ fn explain_rule_json_document<'a>(
         ),
         options,
         paths,
+        plan: plan::plan_of(entry, root, &super::redact_environment_values)
+            .and_then(|plan| serde_json::to_value(plan).ok()),
         policy_url: evidence("policy_url", entry.rule.policy_url()),
         rule_kind: entry.kind(),
         schema_version: stable_envelope.then_some(1),
@@ -1092,3 +1314,10 @@ fn explain_json(
     out.flush().ok();
     Ok(ExitCode::SUCCESS)
 }
+
+#[path = "inspect_plan.rs"]
+mod plan;
+
+#[cfg(test)]
+#[path = "inspect_tests.rs"]
+mod tests;

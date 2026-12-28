@@ -74,10 +74,10 @@ jobs:
           git checkout --detach "${LATEST_TAG}"
           echo "BUNDLE_SOURCE=${LATEST_TAG}" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: docs-bundle
 
@@ -92,8 +92,7 @@ jobs:
           # behaviour so this can't surface anything unreleased. The whole
           # docs/site/concepts/ tree is overlaid from main (the Phase 6 redesign
           # restructured concepts into grouped subdirs and renamed/folded the old
-          # flat pages), so the concepts ship without a release; getting-started/
-          # installation is overlaid for the same presentation-fix reason. The
+          # flat pages), so the concepts ship without a release. The
           # GitHub Actions guide is also main-tracked because its immutable
           # release-commit pin can only be written after the tag exists. Like
           # reference docs these are release-gated below (strip-since). The one
@@ -124,7 +123,7 @@ jobs:
           # they stay overlaid for released-doc fixes.
           git fetch --quiet origin main
           git checkout origin/main -- docs/site/reference docs/design/ARCHITECTURE.md docs/design/ROADMAP.md roadmap.json \
-            docs/site/about/architecture-diagrams.md docs/site/getting-started/installation.md \
+            docs/site/about/architecture-diagrams.md \
             docs/site/integrations/github-actions.md
           # Concepts: overlay the whole tree from main. `git checkout` adds and
           # overwrites but never DELETES, so remove the tag's obsolete flat
@@ -164,6 +163,11 @@ jobs:
         # the overlaid docs and is gated mechanically. Idempotent once the tag's
         # own docs-export gains the stripper. (ADR-0007; documentation-drift.md
         # P-REF. The rule-page bridge below gates separately via MAIN's xtask.)
+        # The stripper only drops what is marked, so ci.yml's Docs job runs
+        # ci/scripts/check-docs-overlay-since.py, which reads the path list of
+        # the strip-since.mjs command below and fails when a line added since
+        # the latest release tag in those pages (or in a released kind's
+        # docs/rules.md section) sits outside a since-block.
         run: |
           set -euo pipefail
           # strip-since.mjs is main-tracked tooling absent from the release tag
@@ -181,7 +185,6 @@ jobs:
             docs/site/configuration/variable-interpolation.md \
             docs/site/configuration/patterns.md \
             docs/site/cookbook/suggest.md \
-            docs/site/getting-started/installation.md \
             docs/site/integrations/github-actions.md \
             docs/design/ARCHITECTURE.md \
             docs/design/ROADMAP.md
@@ -191,6 +194,8 @@ jobs:
           # on main cannot make the published release look larger than it is.
           python3 ci/scripts/pin-docs-counts.py facts.json \
             docs/site/concepts/start-here/kinds-families-categories.md
+          python3 ci/scripts/pin-docs-counts.py facts.json \
+            docs/site/concepts/composition/bundled-rulesets.md
 
       - name: Generate docs-bundle/
         # This runs the RELEASE TAG's docs-export, so it must NOT pass a flag the
@@ -216,13 +221,13 @@ jobs:
           # shellcheck disable=SC1090
           source "$pin_file"
           doc=target/docs-bundle/integrations/github-actions.md
-          expected="asamarts/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}"
-          uses_count="$(grep -cE 'uses:[[:space:]]*asamarts/alint@' "$doc" || true)"
+          expected="zeropier/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}"
+          uses_count="$(grep -cE 'uses:[[:space:]]*zeropier/alint@' "$doc" || true)"
           if [[ "$uses_count" -eq 0 ]]; then
             echo "::error file=$doc::No alint Action examples found in the generated guide."
             exit 1
           fi
-          mismatched="$(grep -nE 'uses:[[:space:]]*asamarts/alint@' "$doc" |
+          mismatched="$(grep -nE 'uses:[[:space:]]*zeropier/alint@' "$doc" |
             grep -vF "$expected" || true)"
           if [[ -n "$mismatched" ]]; then
             echo "::error file=$doc::Generated Action examples do not match $expected"
@@ -399,7 +404,7 @@ jobs:
       - name: Trigger alint.org rebuild
         # Cloudflare Pages exposes a deploy-hook URL per project
         # (Settings → Builds & deployments → Deploy Hooks). Stored
-        # as a repo secret on asamarts/alint so the docs-bundle
+        # as a repo secret on zeropier/alint so the docs-bundle
         # update propagates to alint.org within seconds. If the
         # secret isn't set yet, the step is a no-op.
         #

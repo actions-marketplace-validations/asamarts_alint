@@ -36,9 +36,58 @@ fn in_crate_rule_trace_schema_path() -> Result<PathBuf> {
     Ok(crate::workspace_root()?.join("crates/alint/schemas/experimental/rule-trace.json"))
 }
 
+/// The draft version 2 config schema (`gen_schema_v2`). No crate embeds it.
+fn v2_schema_path() -> Result<PathBuf> {
+    Ok(crate::workspace_root()?.join("schemas/v2/config.json"))
+}
+
 /// Build the generated schema in memory: the committed descriptive base with
-/// every canonical rule branch replaced by its schemars-derived equivalent.
+/// every canonical rule branch replaced by its schemars-derived equivalent,
+/// without the kinds only a later config version may use
+/// ([`version_two_kinds`]), which the draft version 2 schema holds.
 pub fn build_generated_schema() -> Result<Value> {
+    let mut schema = build_full_schema()?;
+    let only_later = version_two_kinds();
+    let defs = schema
+        .get_mut("$defs")
+        .and_then(Value::as_object_mut)
+        .context("schema has no `$defs` object")?;
+    for kind in &only_later {
+        defs.remove(&format!("rule_{kind}"));
+    }
+    defs.get_mut("rule_kind_dispatch")
+        .and_then(|dispatch| dispatch.get_mut("oneOf"))
+        .and_then(Value::as_array_mut)
+        .context("rule_kind_dispatch has no `oneOf` array")?
+        .retain(|branch| {
+            branch
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("#/$defs/rule_"))
+                .is_none_or(|kind| !only_later.contains(kind))
+        });
+    prune_unreferenced_defs(&mut schema)?;
+    Ok(schema)
+}
+
+/// The canonical kinds a config of version 1 may not use (the `constraint`
+/// kind needs version 2): the version 1 schema leaves them out, and the draft
+/// version 2 schema has them.
+pub(crate) fn version_two_kinds() -> BTreeSet<String> {
+    let registry = alint_rules::builtin_registry();
+    registry
+        .canonical_kinds()
+        .filter(|kind| registry.min_config_version(kind) > 1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`build_generated_schema`] with every canonical kind, those of
+/// [`version_two_kinds`] included: what the draft version 2 schema is derived
+/// from (`gen_schema_v2::build`). A kind of version 2 has no branch in the
+/// committed version 1 base, so its branch starts from its `kind` and the
+/// opening sentence of its `docs/rules.md` entry.
+pub(crate) fn build_full_schema() -> Result<Value> {
     let base_src = std::fs::read_to_string(root_schema_path()?)
         .context("read base schema schemas/v1/config.json")?;
     let mut schema: Value = serde_json::from_str(&base_src).context("parse base schema as JSON")?;
@@ -49,6 +98,7 @@ pub fn build_generated_schema() -> Result<Value> {
         .context("base schema has no `$defs` object")?;
 
     add_sensitive_common_field(defs)?;
+    add_version_two_bases(defs)?;
 
     let mut option_schemas = alint_rules::rule_option_schemas();
     let generated_defs: BTreeSet<String> = option_schemas
@@ -85,8 +135,42 @@ pub fn build_generated_schema() -> Result<Value> {
     apply_kind_meta_restrictions(defs)?;
 
     normalize_descriptions(&mut schema);
-    prune_unreferenced_defs(&mut schema)?;
+    // A kind of version 2 may refer to a definition only the draft version 2
+    // schema adds (the `constraint` options name fields and relations by
+    // `$defs/v2_name` and `$defs/v2_reference`), so those may dangle here.
+    prune_unreferenced_defs_except(&mut schema, crate::gen_schema_v2::KIND_REFERENCED_DEFS)?;
     Ok(schema)
+}
+
+/// A base branch, and a dispatch entry, for each kind of
+/// [`version_two_kinds`], which the committed version 1 base does not have.
+fn add_version_two_bases(defs: &mut serde_json::Map<String, Value>) -> Result<()> {
+    for kind in version_two_kinds() {
+        let description = alint_rules::kind_docs::KIND_DESCRIPTIONS
+            .iter()
+            .find(|(described, _)| *described == kind)
+            .map(|(_, description)| *description)
+            .with_context(|| format!("`{kind}` has no description in docs/rules.md"))?;
+        let name = format!("rule_{kind}");
+        anyhow::ensure!(
+            !defs.contains_key(&name),
+            "the version 1 base already has `$defs/{name}`, a kind of version 2"
+        );
+        defs.insert(
+            name.clone(),
+            serde_json::json!({
+                "description": description,
+                "properties": { "kind": { "const": kind } },
+                "type": "object",
+            }),
+        );
+        defs.get_mut("rule_kind_dispatch")
+            .and_then(|dispatch| dispatch.get_mut("oneOf"))
+            .and_then(Value::as_array_mut)
+            .context("rule_kind_dispatch has no `oneOf` array")?
+            .push(serde_json::json!({ "$ref": format!("#/$defs/{name}") }));
+    }
+    Ok(())
 }
 
 fn add_sensitive_common_field(defs: &mut serde_json::Map<String, Value>) -> Result<()> {
@@ -140,6 +224,12 @@ fn merge_fresh_option_defs(
 /// type that is renamed or removed would otherwise leave its old `$defs` entry
 /// in every future schema even though no branch references it.
 fn prune_unreferenced_defs(schema: &mut Value) -> Result<()> {
+    prune_unreferenced_defs_except(schema, &[])
+}
+
+/// [`prune_unreferenced_defs`], where a reference to one of `later` (a
+/// definition a later stage adds) is neither followed nor an error.
+fn prune_unreferenced_defs_except(schema: &mut Value, later: &[&str]) -> Result<()> {
     fn collect_refs(value: &Value, out: &mut std::collections::BTreeSet<String>) {
         match value {
             Value::Object(map) => {
@@ -168,8 +258,12 @@ fn prune_unreferenced_defs(schema: &mut Value) -> Result<()> {
         .clone();
     let mut reachable = std::collections::BTreeSet::new();
     collect_refs(schema, &mut reachable);
+    reachable.retain(|name| !later.contains(&name.as_str()));
     let mut pending: Vec<String> = reachable.iter().cloned().collect();
     while let Some(name) = pending.pop() {
+        if later.contains(&name.as_str()) {
+            continue;
+        }
         let def = all_defs
             .get(&name)
             .with_context(|| format!("schema references missing `$defs/{name}`"))?;
@@ -270,6 +364,21 @@ fn compose_branch(base: &Value, options: &Value) -> Result<Value> {
         obj.remove("required");
     } else {
         obj.insert("required".to_string(), Value::Array(required));
+    }
+    // Forward branch-level `allOf` constraints derived from schemars (for
+    // example `strict` -> `format: json` guards on multi-format rules).
+    if let Some(opt_all_of) = options.get("allOf").and_then(Value::as_array) {
+        let mut merged = obj
+            .get("allOf")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in opt_all_of {
+            if !merged.contains(item) {
+                merged.push(item.clone());
+            }
+        }
+        obj.insert("allOf".to_string(), Value::Array(merged));
     }
     assert_branch_combinators_resolve(&branch)?;
     Ok(branch)
@@ -929,11 +1038,12 @@ fn render(schema: &Value) -> Result<String> {
     Ok(rendered)
 }
 
-/// Write the generated schema to the root and in-crate copies, or (with `check`)
-/// fail if either is stale.
+/// Write the generated schema to the root and in-crate copies, and the draft
+/// version 2 schema derived from it, or (with `check`) fail if any is stale.
 pub fn run(check: bool) -> Result<()> {
     let generated = build_generated_schema()?;
     let rendered = render(&generated)?;
+    let v2_rendered = render(&crate::gen_schema_v2::build(&build_full_schema()?)?)?;
     let policy_test_rendered =
         alint_testkit::policy_test_schema_json().context("render policy-test schema")?;
     let policy_test_report_rendered = alint_testkit::policy_test_report_schema_json()
@@ -960,6 +1070,9 @@ pub fn run(check: bool) -> Result<()> {
             .with_context(|| format!("read {}", rule_trace_path.display()))?;
         let in_crate_rule_trace = std::fs::read_to_string(&in_crate_rule_trace_path)
             .with_context(|| format!("read {}", in_crate_rule_trace_path.display()))?;
+        let v2_path = v2_schema_path()?;
+        let v2 = std::fs::read_to_string(&v2_path)
+            .with_context(|| format!("read {}", v2_path.display()))?;
         let stale: Vec<&str> = [
             (root != rendered).then_some("schemas/v1/config.json"),
             (in_crate != rendered).then_some("crates/alint-dsl/schemas/v1/config.json"),
@@ -969,6 +1082,7 @@ pub fn run(check: bool) -> Result<()> {
             (rule_trace != rule_trace_rendered).then_some("schemas/experimental/rule-trace.json"),
             (in_crate_rule_trace != rule_trace_rendered)
                 .then_some("crates/alint/schemas/experimental/rule-trace.json"),
+            (v2 != v2_rendered).then_some("schemas/v2/config.json"),
         ]
         .into_iter()
         .flatten()
@@ -990,6 +1104,9 @@ pub fn run(check: bool) -> Result<()> {
     if let Some(parent) = in_crate_rule_trace_schema_path()?.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if let Some(parent) = v2_schema_path()?.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(root_schema_path()?, &rendered)?;
     std::fs::write(in_crate_schema_path()?, &rendered)?;
     std::fs::write(policy_test_schema_path()?, &policy_test_rendered)?;
@@ -999,9 +1116,10 @@ pub fn run(check: bool) -> Result<()> {
     )?;
     std::fs::write(rule_trace_schema_path()?, &rule_trace_rendered)?;
     std::fs::write(in_crate_rule_trace_schema_path()?, &rule_trace_rendered)?;
+    std::fs::write(v2_schema_path()?, &v2_rendered)?;
     println!(
-        "wrote config schema copies, schemas/v1 policy-test schemas, and \
-         experimental rule-trace schema copies"
+        "wrote config schema copies, schemas/v1 policy-test schemas, experimental \
+         rule-trace schema copies, and the draft schemas/v2/config.json"
     );
     Ok(())
 }
@@ -1014,7 +1132,7 @@ mod tests {
         let path = crate::workspace_root().unwrap().join(rel_path);
         let yaml = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let value: yaml_serde::Value = yaml_serde::from_str(&yaml).unwrap();
+        let value: ayaml::Value = alint_core::yaml::from_str(&yaml).unwrap();
         serde_json::to_value(value).unwrap()
     }
 

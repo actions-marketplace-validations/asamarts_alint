@@ -14,7 +14,7 @@ fn compile_schema() -> jsonschema::Validator {
 }
 
 fn yaml_to_json(yaml: &str) -> serde_json::Value {
-    let value: yaml_serde::Value = yaml_serde::from_str(yaml).expect("yaml should parse");
+    let value: ayaml::Value = alint_core::yaml::from_str(yaml).expect("yaml should parse");
     serde_json::to_value(value).expect("yaml → json should round-trip")
 }
 
@@ -117,7 +117,7 @@ fn requirement_schema_matches_the_runtime_literal_grammar() {
         let yaml = format!("version: 1\nrequires:\n  alint: '{accepted}'\nrules: []\n");
         let instance = yaml_to_json(&yaml);
         assert_valid(&validator, &instance, accepted);
-        yaml_serde::from_str::<alint_core::Config>(&yaml).unwrap_or_else(|error| {
+        alint_core::yaml::from_str::<alint_core::Config>(&yaml).unwrap_or_else(|error| {
             panic!("runtime rejected schema-valid requirement {accepted:?}: {error}")
         });
     }
@@ -134,7 +134,7 @@ fn requirement_schema_matches_the_runtime_literal_grammar() {
         let instance = yaml_to_json(&yaml);
         assert_invalid(&validator, &instance, rejected);
         assert!(
-            yaml_serde::from_str::<alint_core::Config>(&yaml).is_err(),
+            alint_core::yaml::from_str::<alint_core::Config>(&yaml).is_err(),
             "runtime accepted schema-invalid requirement {rejected:?}"
         );
     }
@@ -147,7 +147,7 @@ fn requirement_schema_matches_the_runtime_literal_grammar() {
         let instance = yaml_to_json(yaml);
         assert_invalid(&validator, &instance, yaml);
         assert!(
-            yaml_serde::from_str::<alint_core::Config>(yaml).is_err(),
+            alint_core::yaml::from_str::<alint_core::Config>(yaml).is_err(),
             "runtime accepted {yaml:?}"
         );
     }
@@ -218,71 +218,108 @@ fn sensitive_rejects_non_boolean_values() {
     );
 }
 
-/// Rot-prevention guard. Asserts the `all_kinds.yaml` fixture
-/// covers every rule kind registered in `alint-rules`. Without
-/// this gate, a newly-added rule kind ships with schema
-/// validation only if the author manually remembers to update
-/// the fixture — the v0.8 coverage audit found 18 of 66 names
-/// covered, with no test catching new gaps.
-///
-/// Failure prints the missing kinds so the fix is to add a
-/// minimal entry per kind to `tests/fixtures/all_kinds.yaml`.
-#[test]
-fn fixture_covers_every_registered_rule_kind() {
-    let yaml = include_str!("fixtures/all_kinds.yaml");
-    let parsed: yaml_serde::Value = yaml_serde::from_str(yaml).expect("fixture parses");
-    let fixture_kinds: std::collections::HashSet<String> = parsed
+/// The `kind:` of each rule of a fixture.
+fn fixture_kinds(yaml: &str) -> std::collections::BTreeSet<String> {
+    let parsed: ayaml::Value = alint_core::yaml::from_str(yaml).expect("fixture parses");
+    parsed
         .as_mapping()
-        .and_then(|m| m.get(yaml_serde::Value::String("rules".into())))
+        .and_then(|m| m.get(ayaml::Value::String("rules".into())))
         .and_then(|v| v.as_sequence())
         .map(|seq| {
             seq.iter()
                 .filter_map(|rule| {
                     rule.as_mapping()
-                        .and_then(|m| m.get(yaml_serde::Value::String("kind".into())))
+                        .and_then(|m| m.get(ayaml::Value::String("kind".into())))
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
+const ALL_KINDS: &str = include_str!("fixtures/all_kinds.yaml");
+/// The kinds only a `version: 2` config may use (design
+/// `v0.23/selectors-and-constraints.md` section 11).
+const ALL_KINDS_V2: &str = include_str!("fixtures/all_kinds_v2.yaml");
+
+/// Rot-prevention guard. Asserts the `all_kinds.yaml` fixture
+/// covers every rule kind registered in `alint-rules` that a
+/// version 1 config may use, and `all_kinds_v2.yaml` the others.
+/// Without this gate, a newly-added rule kind ships with schema
+/// validation only if the author manually remembers to update
+/// the fixture; the v0.8 coverage audit found 18 of 66 names
+/// covered, with no test catching new gaps.
+///
+/// Failure prints the missing kinds so the fix is to add a
+/// minimal entry per kind to the fixture of its version.
+#[test]
+fn fixture_covers_every_registered_rule_kind() {
     let registry = alint_rules::builtin_registry();
-    let registered: std::collections::HashSet<String> =
+    let registered: std::collections::BTreeSet<String> =
         registry.known_kinds().map(str::to_string).collect();
-
-    let missing: Vec<&String> = registered.difference(&fixture_kinds).collect();
-    if !missing.is_empty() {
-        let mut sorted: Vec<&&String> = missing.iter().collect();
-        sorted.sort();
+    // Each fixture holds the kinds of its version: `all_kinds.yaml` every
+    // kind a version 1 config may use, `all_kinds_v2.yaml` the others.
+    let needs_two = |kind: &String| registry.min_config_version(kind) > 1;
+    let (two, one): (std::collections::BTreeSet<String>, _) =
+        registered.iter().cloned().partition(needs_two);
+    for (fixture, yaml, expected) in [
+        ("all_kinds.yaml", ALL_KINDS, &one),
+        ("all_kinds_v2.yaml", ALL_KINDS_V2, &two),
+    ] {
+        let fixture_kinds = fixture_kinds(yaml);
+        let missing: Vec<&String> = expected.difference(&fixture_kinds).collect();
         let mut bullets = String::new();
-        for k in &sorted {
+        for k in &missing {
             let _ = writeln!(bullets, "  - {k}");
         }
-        panic!(
-            "fixture `all_kinds.yaml` is missing {} of {} registered rule kinds. \
-             Add a minimal entry per kind so schema validation has full coverage:\n{}",
+        assert!(
+            missing.is_empty(),
+            "fixture `{fixture}` is missing {} of {} registered rule kinds. Add a minimal \
+             entry per kind so schema validation has full coverage:\n{bullets}",
             missing.len(),
-            registered.len(),
-            bullets,
+            expected.len(),
         );
-    }
-
-    let stale: Vec<&String> = fixture_kinds.difference(&registered).collect();
-    if !stale.is_empty() {
-        let mut sorted: Vec<&&String> = stale.iter().collect();
-        sorted.sort();
+        let stale: Vec<&String> = fixture_kinds.difference(expected).collect();
         let mut bullets = String::new();
-        for k in &sorted {
+        for k in &stale {
             let _ = writeln!(bullets, "  - {k}");
         }
-        panic!(
-            "fixture `all_kinds.yaml` references {} kind(s) that are NOT registered. \
-             Either remove the stale entries or register the kinds:\n{}",
+        assert!(
+            stale.is_empty(),
+            "fixture `{fixture}` references {} kind(s) that are NOT registered for its \
+             config version. Either remove the stale entries, register the kinds, or move \
+             them to the other fixture:\n{bullets}",
             stale.len(),
-            bullets,
         );
     }
+}
+
+/// The version 2 fixture validates against the draft version 2 schema, which
+/// holds the kinds only version 2 has, and not against the version 1 schema.
+#[test]
+fn the_version_two_schema_accepts_every_version_two_kind() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/v2/config.json");
+    // Outside the workspace (the published crate) the draft is absent.
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("the draft is JSON");
+    let draft = jsonschema::validator_for(&schema).expect("the draft compiles");
+    let instance = yaml_to_json(ALL_KINDS_V2);
+    assert_valid(&draft, &instance, "all_kinds_v2.yaml fixture");
+    assert_invalid(
+        &compile_schema(),
+        &instance,
+        "all_kinds_v2.yaml under version 1",
+    );
+    // A version 1 config cannot use a kind of version 2.
+    let one = yaml_to_json(
+        "version: 1\nrules:\n  - id: c\n    kind: constraint\n    input: r\n    \
+         assert: { unique: { key: [k] } }\n    level: error\n",
+    );
+    assert_invalid(&compile_schema(), &one, "a constraint rule under version 1");
 }
 
 /// Every registered rule kind — **including aliases** — must reject an
@@ -295,28 +332,30 @@ fn fixture_covers_every_registered_rule_kind() {
 /// example uses them, so only a registry-driven probe catches the divergence.
 #[test]
 fn every_registered_kind_rejects_an_unknown_option() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/all_kinds.yaml");
     let registry = alint_rules::builtin_registry();
-    let config = alint_dsl::load_with(
-        &path,
-        &alint_dsl::LoadOptions::with_catalog(registry.catalog()),
-    )
-    .expect("all_kinds.yaml loads");
+    let mut specs = Vec::new();
+    for fixture in ["all_kinds.yaml", "all_kinds_v2.yaml"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let config = alint_dsl::load_with(
+            &path,
+            &alint_dsl::LoadOptions::with_catalog(registry.catalog()),
+        )
+        .unwrap_or_else(|error| panic!("{fixture} loads: {error}"));
+        specs.extend(config.rules);
+    }
 
     let mut swallowers: Vec<String> = Vec::new();
     let mut probed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for spec in &config.rules {
+    for spec in &specs {
         // Only probe specs that build cleanly, so a build failure under the
         // probe is attributable to the injected option, not a terse entry.
         if registry.build(spec).is_err() {
             continue;
         }
         let mut bogus = spec.clone();
-        bogus.extra.insert(
-            yaml_serde::Value::String("__alint_unknown_option_probe__".into()),
-            yaml_serde::Value::Bool(true),
-        );
+        bogus.extra.insert("__alint_unknown_option_probe__", true);
         probed.insert(spec.kind.clone());
         if registry.build(&bogus).is_ok() {
             swallowers.push(spec.kind.clone());
@@ -492,7 +531,7 @@ fn fix_schema_matches_every_fix_op() {
         let base = match *op {
             "replace" => "replacement: x\n",
             "command" => "run: [x]\n",
-            "file_create" | "file_prepend" | "file_append" => "content: x\n",
+            "file_create" | "file_prepend" | "file_append" | "insert_header" => "content: x\n",
             _ => "",
         };
         for (extra, label) in [
@@ -501,7 +540,7 @@ fn fix_schema_matches_every_fix_op() {
         ] {
             let body = format!("{base}{extra}");
             let fix_yaml = format!("{op}:\n{}", indent(&body));
-            let serde_ok = yaml_serde::from_str::<alint_core::FixSpec>(&fix_yaml).is_ok();
+            let serde_ok = alint_core::yaml::from_str::<alint_core::FixSpec>(&fix_yaml).is_ok();
             let fix = yaml_to_json(&fix_yaml);
             assert_eq!(
                 validator.is_valid(&fix),
@@ -517,4 +556,92 @@ fn indent(s: &str) -> String {
         let _ = writeln!(out, "  {l}");
         out
     })
+}
+
+#[test]
+fn extends_rule_overrides_and_schema_parity_constraints() {
+    let validator = compile_schema();
+
+    // Valid partial overrides when `extends:` is non-empty (including clearing
+    // `fix: null` / `scope_filter: null` and overriding kind-specific options).
+    assert_valid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nextends:\n  - alint://bundled/rust@v1\nrules:\n  - id: rust-max-lines\n    level: off\n  - id: oss-no-trailing-whitespace\n    fix: null\n    scope_filter: null\n  - id: rust-max-lines\n    max_lines: 600\n",
+        ),
+        "extends with partial rule overrides",
+    );
+
+    // Without `extends:`, partial overrides without `kind:` remain rejected.
+    assert_invalid(
+        &validator,
+        &yaml_to_json("version: 1\nrules:\n  - id: rust-max-lines\n    level: off\n"),
+        "standalone partial rule without kind",
+    );
+
+    // Full rules inside an `extends:` config still reject unknown options.
+    assert_invalid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nextends:\n  - alint://bundled/rust@v1\nrules:\n  - id: bad\n    kind: file_exists\n    paths: a\n    level: error\n    bogus_opt: true\n",
+        ),
+        "extends with full rule carrying unknown option",
+    );
+
+    // Fact IDs match `when:` lexer grammar (`[A-Za-z_][A-Za-z0-9_]*`, no hyphens).
+    assert_valid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nfacts:\n  - id: _hasRust_1\n    any_file_exists: Cargo.toml\nrules: []\n",
+        ),
+        "valid fact id with leading underscore and uppercase",
+    );
+    assert_invalid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nfacts:\n  - id: has-rust\n    any_file_exists: Cargo.toml\nrules: []\n",
+        ),
+        "hyphenated fact id rejected by schema",
+    );
+
+    // `insert_header` requires exactly one of `content` / `content_from`.
+    assert_invalid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nrules:\n  - id: h\n    kind: file_header\n    paths: '*.rs'\n    pattern: '//'\n    level: error\n    fix: { insert_header: {} }\n",
+        ),
+        "insert_header empty body",
+    );
+    assert_invalid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nrules:\n  - id: h\n    kind: file_header\n    paths: '*.rs'\n    pattern: '//'\n    level: error\n    fix: { insert_header: { content: '//', content_from: h.txt } }\n",
+        ),
+        "insert_header both content and content_from",
+    );
+
+    // `create_and_register` forbids setting both `content` and `content_from`.
+    assert_invalid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nrules:\n  - id: reg\n    kind: cross_file\n    source: { files: 'a.txt' }\n    targets: [{ file: Cargo.toml, extract: { toml: '$.workspace.members[*]' } }]\n    relation: registered\n    level: error\n    fix: { create_and_register: { content: x, content_from: y } }\n",
+        ),
+        "create_and_register both content and content_from",
+    );
+
+    // `command` fix `timeout: 0` is rejected (matches runtime `timeout >= 1`).
+    assert_invalid(
+        &validator,
+        &yaml_to_json(
+            "version: 1\nrules:\n  - id: cmd\n    kind: command\n    paths: '*.rs'\n    command: ['true']\n    level: error\n    fix: { command: { run: ['true'], timeout: 0 } }\n",
+        ),
+        "command fix timeout 0",
+    );
+
+    // Empty `allow_out_of_root: {}` is rejected (matches runtime `AllowOutOfRoot`).
+    assert_invalid(
+        &validator,
+        &yaml_to_json("version: 1\nallow_out_of_root: {}\nrules: []\n"),
+        "empty allow_out_of_root map",
+    );
 }

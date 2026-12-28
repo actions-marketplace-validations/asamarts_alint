@@ -20,11 +20,15 @@ that `ci/scripts/detect-changes.sh` classifies as relation-layer changes, and on
   regression is gungraun's "Regressed" verdict, and any other failure is a tooling failure. The
   numbers below are not a baseline the gate reads: it measures both sides in the same job, so
   neither the host nor the toolchain can drift the comparison.
-- **Syscalls.** Four families (read, stat, open, directory listing; `ci/scripts/syscall-counts.py`
-  holds the list) for the alint process and its threads, spawned children excluded, on the 10k
-  trees. A family more than 32 calls over v0.18.2 fails. A trace that is empty, lacks the
-  program's `execve`, or has a family with no calls, and a traced run that exited above 1, are
-  tooling failures, never a count of zero.
+- **Syscalls.** Five families (read, stat, open, directory listing, and probes: stats of `.git`,
+  `.jj`, `.gitignore` and `.ignore`; `ci/scripts/syscall-counts.py` holds the list) for the alint
+  process and its threads, spawned children excluded, on the 10k trees. Any family more than 32
+  calls over v0.18.2 fails (the temporary per-directory probe allowance from
+  [ADR-0045](../adr/0045-count-the-walks-per-directory-probes-in-the-reference-gate.md) was retired
+  when the owned parallel walker in #573 eliminated per-directory ignore-file `stat` probes).
+  A trace that is empty, lacks the program's `execve`, or has a family other than the probes
+  with no calls, and a traced run that exited above 1, are tooling failures, never a count of
+  zero.
 - **Not S4.** S4 extends the `versioning@v1` and `toolchain-pins@v1` bundles, which arrived in
   v0.19, so the v0.18.2 binary cannot load it. The per-PR deterministic gate excludes S4 too; it
   is checked at release time by `bench-gate` against the previous release and `ANCHOR`.
@@ -132,10 +136,9 @@ run-scoped read cache instead of adding 441 calls.
 
 ## Noise
 
-Instruction counts are not perfectly repeatable for the multi-threaded binary: rayon and walker
+Instruction counts are not perfectly repeatable for the multi-threaded binary: rayon worker
 threads that spin while idle are counted too. Re-running the unchanged `main` binary moved S3 10k
 by 0.73% (22,374,765,762 then 22,211,411,264) and S3 1k by 0.17%; S1 and S2 moved by less. Both
 sides of a comparison are single runs, so on S3 10k their noise can add up to about 1.5%, and the
 +3% limit leaves about 1.5% of reliable room there. If that produces false failures, the fix is
-to pin the thread counts in `det_check`, which needs a walker thread knob as well as
-`RAYON_NUM_THREADS`.
+to pin `RAYON_NUM_THREADS` in `det_check` (which now controls both the owned walker and the engine).

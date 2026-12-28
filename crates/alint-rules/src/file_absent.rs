@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::fixers::{FileRemoveFixer, GitUntrackFixer, RelocateFixer};
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Options {
     /// If true, only a file matching `paths` directly at the repository root is
@@ -15,7 +15,8 @@ struct Options {
     #[serde(default)]
     root_only: bool,
     /// Restrict matches to files tracked in git's index: entries present in the
-    /// walked tree but not in `git ls-files` are skipped. Repository
+    /// walked tree but not in `git ls-files` are skipped, and a tracked file
+    /// that only an ignore file hides from the walk is seen. Repository
     /// unavailability is an analysis failure when enabled. Default `false`.
     #[serde(default)]
     git_tracked_only: bool,
@@ -91,7 +92,7 @@ impl Rule for FileAbsentRule {
         // hands us a pre-filtered `ctx.index` (file_only mode);
         // the per-entry `is_git_tracked` check that lived here
         // is now subsumed by the engine-side narrowing.
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -119,7 +120,7 @@ impl Rule for FileAbsentRule {
                 format!(
                     "file is forbidden (matches [{}]{tracked}): {}",
                     self.patterns.join(", "),
-                    entry.path.display()
+                    crate::slash(&entry.path)
                 )
             });
             violations.push(Violation::new(msg).with_path(entry.path.clone()));
@@ -208,7 +209,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "file_absent requires a `paths` field",
         ));
     };
-    let opts: Options = spec.deserialize_options()?;
+    let opts: Options = spec.deserialize_options_or_default()?;
     let content_prefixes = opts
         .content_prefix_hex
         .iter()

@@ -11,14 +11,17 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use alint_core::{Engine, Level, RuleEntry, WalkOptions, walk};
+use alint_core::{Engine, Level, RuleEntry, walk};
 use alint_rules::builtin_registry;
+
+use crate::support;
 
 /// Initialise a git repo at `root` with a stable identity that
 /// `git commit` can use without consulting the user's global
 /// config.
 fn git_init(root: &Path) {
     run_git(root, &["init", "-q", "-b", "main"], &[]);
+    support::ignore_global_excludes(root);
     run_git(root, &["config", "user.name", "alint test"], &[]);
     run_git(root, &["config", "user.email", "test@alint.test"], &[]);
 }
@@ -36,7 +39,7 @@ fn commit_with_date(root: &Path, path: &str, msg: &str, date: &str) {
 }
 
 fn run_git(root: &Path, args: &[&str], envs: &[(&str, &str)]) {
-    let mut cmd = Command::new("git");
+    let mut cmd = support::git();
     cmd.arg("-C").arg(root).args(args);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -60,7 +63,7 @@ fn build_engine(pattern: &str, max_age_days: u64) -> Engine {
          max_age_days: {max_age_days}\n\
          level: warning\n",
     );
-    let spec: Arc<alint_core::RuleSpec> = Arc::new(yaml_serde::from_str(&yaml).unwrap());
+    let spec: Arc<alint_core::RuleSpec> = Arc::new(alint_core::yaml::from_str(&yaml).unwrap());
     let registry = builtin_registry();
     let rule = registry.build(&spec).unwrap();
     Engine::from_entries(vec![RuleEntry::new(rule).with_spec(spec)], registry)
@@ -96,10 +99,7 @@ fn fires_on_old_line_silent_on_recent_line() {
     commit_with_date(root, "a.rs", "fresh", "2026-10-16T12:00:00Z");
 
     let engine = build_engine(r"\bTODO\b", 180);
-    let walk_opts = WalkOptions {
-        respect_gitignore: true,
-        extra_ignores: Vec::new(),
-    };
+    let walk_opts = support::walk_options();
     let index = walk(root, &walk_opts).unwrap();
     let report = engine.run(root, &index).unwrap();
 
@@ -153,14 +153,7 @@ fn strict_boundary_young_future_and_uncommitted_lines_do_not_fire() {
     .unwrap();
 
     let engine = build_engine(r"\bTODO\b", 10).with_analysis_time("2026-10-16".parse().unwrap());
-    let index = walk(
-        root,
-        &WalkOptions {
-            respect_gitignore: true,
-            extra_ignores: Vec::new(),
-        },
-    )
-    .unwrap();
+    let index = walk(root, &support::walk_options()).unwrap();
     let report = engine.run(root, &index).unwrap();
     let violations: Vec<_> = report
         .results
@@ -200,16 +193,13 @@ max_age_days: 180
 level: warning
 message: \"`{{ctx.match}}` marker is ancient — resolve or remove\"
 ";
-    let spec: alint_core::RuleSpec = yaml_serde::from_str(yaml).unwrap();
+    let spec: alint_core::RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
     let registry = builtin_registry();
     let rule = registry.build(&spec).unwrap();
     let engine = Engine::from_entries(vec![RuleEntry::new(rule)], registry)
         .with_analysis_time("2026-10-16".parse().unwrap());
 
-    let walk_opts = WalkOptions {
-        respect_gitignore: true,
-        extra_ignores: Vec::new(),
-    };
+    let walk_opts = support::walk_options();
     let index = walk(root, &walk_opts).unwrap();
     let report = engine.run(root, &index).unwrap();
 
@@ -249,7 +239,7 @@ fn nested_parent_message_preserves_analysis_date() {
     std::fs::write(root.join("pkg/src/a.rs"), "// TODO old marker\n").unwrap();
     commit_with_date(root, "pkg/src/a.rs", "ancient", "2000-01-01T00:00:00Z");
 
-    let spec: alint_core::RuleSpec = yaml_serde::from_str(
+    let spec: alint_core::RuleSpec = alint_core::yaml::from_str(
         "id: per-package\n\
          kind: for_each_dir\n\
          select: pkg\n\
@@ -266,14 +256,7 @@ fn nested_parent_message_preserves_analysis_date() {
     let rule = registry.build(&spec).unwrap();
     let engine = Engine::from_entries(vec![RuleEntry::new(rule)], registry)
         .with_analysis_time("2026-10-16".parse().unwrap());
-    let index = walk(
-        root,
-        &WalkOptions {
-            respect_gitignore: true,
-            extra_ignores: Vec::new(),
-        },
-    )
-    .unwrap();
+    let index = walk(root, &support::walk_options()).unwrap();
 
     let report = engine.run(root, &index).unwrap();
     let violations = &report.results[0].violations;
@@ -292,10 +275,7 @@ fn reports_resource_read_failure_outside_git() {
     std::fs::write(root.join("a.rs"), "// TODO old marker\n").unwrap();
 
     let engine = build_engine(r"\bTODO\b", 180);
-    let walk_opts = WalkOptions {
-        respect_gitignore: true,
-        extra_ignores: Vec::new(),
-    };
+    let walk_opts = support::walk_options();
     let index = walk(root, &walk_opts).unwrap();
     let report = engine.run(root, &index).unwrap();
 
@@ -334,16 +314,13 @@ pattern: 'TODO'
 max_age_days: 180
 level: error
 ";
-    let spec: alint_core::RuleSpec = yaml_serde::from_str(yaml).unwrap();
+    let spec: alint_core::RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
     let registry = builtin_registry();
     let rule = registry.build(&spec).unwrap();
     let engine = Engine::from_entries(vec![RuleEntry::new(rule)], registry)
         .with_analysis_time("2026-10-16".parse().unwrap());
 
-    let walk_opts = WalkOptions {
-        respect_gitignore: true,
-        extra_ignores: Vec::new(),
-    };
+    let walk_opts = support::walk_options();
     let index = walk(root, &walk_opts).unwrap();
     let report = engine.run(root, &index).unwrap();
     let levels: Vec<Level> = report

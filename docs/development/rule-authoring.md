@@ -14,12 +14,10 @@ Two independent layers keep the rule surface honest, and both run in CI.
 
 | Layer | Tool | Catches |
 |---|---|---|
-| 1. File presence | `alint check .` (the root `.alint.yml`, run by the `action-selftest.yml` workflow on every push) | Missing source files, missing scenario YAMLs, missing bundled-ruleset coverage. Fast feedback while you develop locally. |
-| 2. Semantic | `cargo test -p alint-e2e` (the `coverage_audit_*.rs` integration tests) | Pass/fail symmetry, alias-aware kind coverage, bundled-ruleset symmetry, git-mode symmetry, and registry-to-schema-to-docs consistency. |
+| 1. Dogfood lint | `alint check .` (the root `.alint.yml`, run by `ci.yml`'s `dogfood` job and `ci/scripts/preflight.sh`) | Bundled-ruleset header shape, ADR numbering/MADR compliance, repo hygiene, and version-pin drift. Fast feedback while you develop locally. |
+| 2. Semantic & coverage audits | `cargo test -p alint-e2e` (the `coverage_audit_*.rs` integration tests) + `xtask gen-* --check` | Missing rule source files, missing E2E pass/fail scenarios, bundled-ruleset parity, git-mode symmetry, and registry-to-schema-to-docs consistency. |
 
-A PR that adds a rule kind with no e2e scenario fails layer 1 at lint time. A PR
-that adds only a passing scenario, with no firing counterpart, fails layer 2 at
-test time.
+A PR that adds a rule kind with no e2e scenario, or only a passing scenario with no firing counterpart, fails layer 2 at test time.
 
 ## Adding a new rule kind
 
@@ -33,9 +31,10 @@ test time.
    guard in `crates/alint-dsl/tests/schema.rs` fails and prints the missing kind
    name until the entry exists.
 4. Document the kind in `docs/rules.md`, under its family (an `##` heading) as an
-   `###` section that contains at least one fenced ` ```yaml ` usage example.
-   The reference page at `alint.org/docs/rules/<family>/<kind>/` is sliced from
-   this section, and the docs build fails if the example is missing. Directly
+   `###` section. The reference page at `alint.org/docs/rules/<family>/<kind>/`
+   is sliced from this section, while its runnable usage examples are rendered
+   automatically from policy-test scenarios tagged with `docs:` (ADR-0014) — do
+   not duplicate hand-written YAML blocks inside the `###` section. Directly
    under the `###` heading add a `**Categories:**` line listing the kind's
    categories, PRIMARY FIRST — the primary is the family it sits under. Most kinds
    are single-category (just the family); give a cross-cutting kind its
@@ -120,15 +119,15 @@ intra-workspace dependency. It refreshes the crate dependency graph
 
 General rule tests live under `crates/alint-e2e/scenarios/check/<family>/`.
 Bundled-ruleset tests live under
-`crates/alint-dsl/ruleset-tests/v1/<bundle>/`. Audits walk both trees recursively.
+`crates/alint-dsl/ruleset-tests/<rev>/<bundle>/` (`v1` or `v2`). Audits walk both trees recursively.
 
 Downstream rulesets use the same public contract under `alint-tests/`. Run `alint test` from the
 package root, pass files/directories explicitly for another layout, and use
 `alint test --update-snapshots` only after reviewing inline expectation changes. Recursive
 discovery requires a top-level `test_version` discriminator, so YAML owned by `given.fixture` or a
 local config chain is not mistaken for another test; explicitly named files are always validated.
-Command-spawning tests require both `capabilities: { spawn: true }` and the explicit
-`--allow-spawn` host grant.
+Tests whose rules spawn commands, at any `require:` depth, or that use custom facts require both
+`capabilities: { spawn: true }` and the explicit `--allow-spawn` host grant.
 
 - `content/` content scanning (`file_content_matches`, `file_content_forbidden`,
   `file_header`, `file_footer`, `no_trailing_whitespace`, `final_newline`,
@@ -184,8 +183,8 @@ expect:
 
 Each `when` entry has one `expect` entry. Present channels are exact; omitted channels are
 unasserted. A firing check normally uses `exit: policy_failure` and a non-empty `violations`
-list. See the [policy-test contract](../design/v0.20/policy-tests.md) and generated
-[`schemas/v1/policy-test.json`](../../schemas/v1/policy-test.json) for fixtures, capabilities,
+list. See the [policy-test contract](https://github.com/zeropier/alint/blob/main/docs/design/v0.20/policy-tests.md) and generated
+[`schemas/v1/policy-test.json`](https://github.com/zeropier/alint/blob/main/schemas/v1/policy-test.json) for fixtures, capabilities,
 matchers, fixes, final-tree assertions, and snapshots.
 
 For git-aware rules, add `given.git: { init: true, add: [<paths>], commit: true }`.
@@ -207,7 +206,7 @@ test name, or anchor it with nextest: `cargo nextest run -p <crate> -E 'test(/^<
 
 ## Adding a new bundled ruleset
 
-1. Add `crates/alint-dsl/rulesets/v1/<name>.yml`. Its first three lines must be:
+1. Add `crates/alint-dsl/rulesets/<rev>/<name>.yml` (`v1` for `version: 1`, `v2` for `version: 2`). Its first three lines must be:
    ```text
    # alint://bundled/<name>@v<rev>
    #
@@ -215,7 +214,7 @@ test name, or anchor it with nextest: `cargo nextest run -p <crate> -E 'test(/^<
    ```
    The `bundled-ruleset-has-uri-header` rule in the root `.alint.yml` enforces
    this shape, so `alint check .` catches a malformed header.
-2. Add policy tests under `crates/alint-dsl/ruleset-tests/v1/<name>/`:
+2. Add policy tests under `crates/alint-dsl/ruleset-tests/<rev>/<name>/`:
    - at least one passing document with `expect.violations: []`
    - at least one firing document with concrete expected violations
 3. Document the ruleset in `docs/rules.md`. The rule IDs in its markdown table
@@ -273,25 +272,20 @@ Constraints:
   `has_ancestor: [pom.xml, build.gradle, build.gradle.kts]` are valid; the upward
   walk stops at the first match.
 
-The directory mirrors the complete ruleset path. For example,
+The directory mirrors the complete ruleset revision and path. For example,
 `rulesets/v1/monorepo/cargo-workspace.yml` is tested under
-`ruleset-tests/v1/monorepo/cargo-workspace/`. The parity audit rejects untested bundles,
+`ruleset-tests/v1/monorepo/cargo-workspace/`, and `rulesets/v2/js/workspace-deps.yml`
+is tested under `ruleset-tests/v2/js/workspace-deps/`. The parity audit rejects untested bundles,
 orphaned test directories, and documents extending a bundle other than their owner.
 
 ## Adding a rule-kind alias
 
 An alias registers the same builder under a second name (for example, `max_size`
-for `file_max_size`). Aliases need no new scenarios. Add the pair to every alias
-table in the coverage audits, so each audit treats both spellings as one
-canonical kind:
-
-- the inline `aliased` table in `coverage_audit.rs`
-- `ALIASES` in `coverage_audit_pass_fail.rs`
-- `ALIASES` in `coverage_audit_bench_listing.rs`
-- `ALIASES` in `coverage_audit_baseline_safety.rs`
-
-These tables are kept identical. A missing entry in any one of them fails that
-audit.
+for `file_max_size`). Declare the alias in `RuleRegistry` / `crates/alint-rules/src/lib.rs`,
+add it to the parent kind's `###` heading in `docs/rules.md`, and regenerate
+`facts.json` via `cargo run -p xtask -- gen-facts`. All coverage audits derive
+the alias map automatically from the live registry and `facts.json` — there are
+no hand-coded alias tables left in `coverage_audit_*.rs`.
 
 ## Bench-scale coverage (soft)
 
@@ -301,9 +295,11 @@ test always passes and only prints a summary of the rule kinds absent from every
 to see the listing.
 
 If your rule's dispatch shape is genuinely new (for example, a cross-file
-aggregation that the existing S6, S7, and S8 scenarios do not exercise), consider
-extending one of those scenarios so `xtask bench-compare` gates regressions of
-its performance shape. This is opt-in; most rule additions do not need it.
+aggregation that the existing `s1_layout`, `s2_content`, `s3_relational`,
+`s4_workspace`, `sfix_all`, `syaml_mid`, and `relation_coalescing` scenarios do
+not exercise), consider extending one of those scenarios so `xtask bench-compare`
+gates regressions of its performance shape. This is opt-in; most rule additions
+do not need it.
 
 ## Common failures
 

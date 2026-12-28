@@ -1,6 +1,9 @@
 # Plugin architecture: one contract, three hosts
 
-Status: Accepted direction (2026-10-14), not yet implemented. The decisions are DEC-10 and
+Status: Accepted direction (2026-10-14). Slice P1 shipped in v0.21: the contract `0.x` traits
+and the relation bridge in the doc-hidden `alint_core::plugin_api` module (no semver promise),
+registry injection, and the `alint:plugin@0.1.0` WIT draft, checked against witforge in CI. No
+plugin host exists yet; slices P2 onward are not implemented. The decisions are DEC-10 and
 DEC-14 in [`general-linter.md`](general-linter.md) section 13.1, recorded in
 [ADR-0019](../adr/0019-general-linter-program-and-plugin-architecture.md). This is an arc
 document: each slice in section 10 graduates to its own `docs/design/vX.Y/` design document
@@ -340,11 +343,20 @@ WIT has no field numbers, so the compiler keeps a committed, append-only `wire.l
 - the lockfile is designed to be replaced by in-source numbers if the WIT annotations proposal
   (component-model issue 695) lands with a suitable annotation.
 
+As built for v0.21 with witforge 0.1, `witforge check` validates the lockfile and `--check`
+regenerates the committed output, both in default CI through audit item W2-7. The rules above
+apply once a version is released. Contract 0.1 is still a draft (ADR-0027), developed with
+`witforge lock --first`, which treats every entry as a draft: a member removed from the draft
+loses its entry, and its number can be given to a later member. The merge-base comparison and
+`buf breaking` are P2 work, and witforge has no rename marker, since its names are identity, so
+a rename is a removal plus an addition
+([`v0.21/witforge-adoption.md`](v0.21/witforge-adoption.md) section 6).
+
 ### 8.3 Evolution policy
 
 1. A published contract version is frozen.
 2. Changes ship as a new minor version (`0.x` while unstable), with the previous WIT kept in the
-   tree (`wit/v0.1/`, `wit/v0.2/`, and so on).
+   tree (`wit/alint-plugin/v0.1/`, `wit/alint-plugin/v0.2/`, and so on).
 3. New members must be defaulted (`option<T>` or `list<T>`), so the compiler can generate the
    old-to-new conversions; enum values and variant cases are append-only; reorders, renames, and
    type changes are forbidden.
@@ -426,8 +438,8 @@ slice that runs a first real external plugin is **about 12 to 18**.
 |---|---|---|---|
 | P0 | now, parallel | contract-compiler repository: subset checker, Rust and protobuf emitters, lockfile, gates | it generates a sample contract's Rust and protobuf bindings with all gates green |
 | P1 | v0.21, with Phase 2 | contract `0.x` in WIT; the plugin traits in a doc-hidden `alint-core` module (ADR-0023); registry injection; the built-in row adapters and the `key_parity` pilot on the same traits | a built-in adapter and analyzer run through the plugin traits with no behaviour change |
-| P2 | about v0.22 | native Rust plugins and `alint build` | an external crate adds a kind and an adapter to a custom binary, with scenarios |
-| P3 | about v0.23 | process host (Linux and macOS, then Windows), Rust process SDK, trust and `alint.lock` | the same plugin crate runs as a process with identical findings |
+| P2 | v0.26 ([ADR-0051](../adr/0051-v025-owner-decisions.md) decision 1, #688; moved from v0.25) | native Rust plugins, `alint-plugin-api`, `fixer` world, `alint build`, and `alint:plugin@0.1.0` freeze | an external crate adds a kind and an adapter to a custom binary, with scenarios |
+| P3 | after P2 | process host (Linux and macOS, then Windows), Rust process SDK, trust and `alint.lock` | the same plugin crate runs as a process with identical findings |
 | P4 | after P3 | WASM host and glue | the same plugin runs as a component with identical findings |
 | P5 | after P4 | Python, Go, TypeScript SDKs; conformance kit; docs | one example plugin per language passes the conformance kit |
 | P6 | v1.0 | contract 1.0 freeze with the DSL | ADR, published supported-version policy |
@@ -439,7 +451,11 @@ Facts from the 2026-10-14 code map, each a work item for P1 to P3:
 - Every runtime build site uses `alint_rules::builtin_registry()` directly (the CLI's check, fix,
   and validate-config paths, the LSP, `alint test`'s runner, `rules`, `init`, `suggest`, and
   `export-agents-md`); there is no injection hook, though `Engine::new` already accepts any
-  `RuleRegistry`.
+  `RuleRegistry`. Done in P1 (v0.21): the CLI's runtime paths (check, fix, validate-config,
+  `alint test`, `rules`, `export-agents-md`, `lsp`), the LSP's config and sessions, and the
+  testkit (`Runner::with_registry`) take an injected registry, and tests register a custom kind
+  and observe it through the CLI, the LSP, and the testkit; `init` and `suggest` never consult a
+  registry at run time.
 - `RuleBuilder` is a plain function pointer; plugin kinds need closures or trait objects carrying
   plugin state.
 - `Format` is a closed enum with exhaustive matches and parity gates over `Format::ALL`;

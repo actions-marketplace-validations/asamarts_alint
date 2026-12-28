@@ -13,12 +13,13 @@
 //! `Structured` arm is first exercised in production by the Phase-2
 //! `set_value` / `remove_value` ops.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use serde_json_path::JsonPath;
+use serde_json_path::{JsonPath, PathElement};
 
 use crate::rule::{Applicability, CollectedEdit, EditVerifier, ExpectedValue, FixEdit, GroupId};
+use crate::structured_fix::{self, Intent, PathSeg};
 use crate::structured_format::Format;
 
 /// One located edit plus the provenance the total-order sort needs. The
@@ -83,7 +84,10 @@ fn edit_range(edit: &FixEdit) -> Option<Range<usize>> {
 /// with an already-accepted edit is a `SkippedConflict` even when
 /// byte-disjoint); splice; then verify — each accepted `Structured` edit
 /// is checked against the spliced bytes and demoted to `Suggested` on
-/// failure, after which the survivors are re-spliced.
+/// failure, after which the survivors are re-spliced. Where the edits of
+/// more than one rule change a document checked as a whole (see
+/// [`structured_fix::checks_whole_document`]), the survivors must together
+/// leave it changed at their targets only, or the later rules are demoted.
 #[must_use]
 pub fn apply_file_edits(
     original: &[u8],
@@ -188,25 +192,38 @@ pub fn apply_file_edits(
     // deferred to a FUTURE op that actually uses isolation groups (a structured
     // op with isolation groups is not yet shipped), when it can be designed +
     // tested against a real grouped op.
+    //
+    // Each pass parses the spliced bytes once per format and answers a check the
+    // batch repeats once (see `Verifier`), so a pass over N edits costs one parse,
+    // not N: a `remove_value` over thousands of matches was quadratic.
     let mut result = splice(original, &accepted, &batch);
     loop {
-        let mut newly_demoted = false;
-        for &i in &accepted {
-            if outcome[i] != LocatedOutcome::Applied {
-                continue;
+        let newly_demoted = {
+            let mut verifier = Verifier::new(&result);
+            let mut demoted = false;
+            for &i in &accepted {
+                if outcome[i] != LocatedOutcome::Applied {
+                    continue;
+                }
+                if let EditVerifier::Structured {
+                    format,
+                    strict,
+                    query,
+                    expect,
+                } = &batch[i].collected.verify
+                    && !verifier.check(*format, *strict, query, expect)
+                {
+                    outcome[i] = LocatedOutcome::Suggested;
+                    demoted = true;
+                }
             }
-            if let EditVerifier::Structured {
-                format,
-                query,
-                expect,
-            } = &batch[i].collected.verify
-                && !verify_structured(&result, *format, query, expect)
-            {
-                outcome[i] = LocatedOutcome::Suggested;
-                newly_demoted = true;
-            }
-        }
-        if !newly_demoted {
+            demoted
+        };
+        // Once each edit verifies on its own, the whole document: a removal
+        // that is right alone can change a neighbour beside another rule's
+        // (the two last entries of a block mapping, each removed by a rule of
+        // its own, leave the mapping empty, which reads as null).
+        if !newly_demoted && !demote_collateral(original, &accepted, &batch, &mut outcome) {
             break;
         }
         let survivors: Vec<usize> = accepted
@@ -228,58 +245,326 @@ pub fn apply_file_edits(
 /// Splice the `ReplaceRange` edits named by `which` into `original`.
 /// `which` is in ascending total order (`(start, end, rule, violation)`)
 /// and its ranges are pairwise disjoint by construction (overlap-skip
-/// already ran). Applying them back-to-front (highest start first) keeps
-/// every earlier offset valid; iterating `which` in reverse also lands
-/// zero-width inserts that share a start in total order (the
-/// earliest-ordered insert ends up first in the file, because a later
-/// splice at the same offset pushes ahead of an earlier one).
+/// already ran), so one front-to-back pass copies each gap of `original`
+/// and then each edit's content: every byte is copied once, where a splice
+/// per edit moved the whole tail each time. Zero-width inserts that share a
+/// start land in total order (the earliest-ordered insert first in the
+/// file), and an insert at a replaced range's start or end lands before or
+/// after it, as the sort orders them.
 fn splice(original: &[u8], which: &[usize], batch: &[LocatedEdit]) -> Vec<u8> {
-    let mut out = original.to_vec();
-    for &i in which.iter().rev() {
+    let mut out = Vec::with_capacity(original.len());
+    let mut copied = 0;
+    for &i in which {
         if let FixEdit::ReplaceRange { range, content, .. } = &batch[i].collected.edit {
-            out.splice(range.clone(), content.iter().copied());
+            debug_assert!(
+                copied <= range.start,
+                "accepted ranges are disjoint and sorted"
+            );
+            out.extend_from_slice(&original[copied.min(range.start)..range.start]);
+            out.extend_from_slice(content);
+            copied = copied.max(range.end);
         }
     }
+    out.extend_from_slice(&original[copied..]);
     out
 }
 
-/// The localized-equivalence (`PutGet`) check: re-parse `bytes` in `format`
-/// (syntactic validity) and re-run the `JSONPath` source `query`, asserting
-/// the result matches `expect`. Any failure (invalid UTF-8, parse error,
-/// bad query, wrong or missing node) returns `false` so the engine demotes
-/// the edit rather than writing bytes that don't achieve the rule's goal.
-fn verify_structured(bytes: &[u8], format: Format, query: &str, expect: &ExpectedValue) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
+/// Demote the edits [`collateral`] names among the applied ones of
+/// `accepted`; whether there was any.
+fn demote_collateral(
+    original: &[u8],
+    accepted: &[usize],
+    batch: &[LocatedEdit],
+    outcome: &mut [LocatedOutcome],
+) -> bool {
+    let applied: Vec<usize> = accepted
+        .iter()
+        .copied()
+        .filter(|&i| outcome[i] == LocatedOutcome::Applied)
+        .collect();
+    let culprits = collateral(original, &applied, batch);
+    for &i in &culprits {
+        outcome[i] = LocatedOutcome::Suggested;
+    }
+    !culprits.is_empty()
+}
+
+/// The edits among `applied` (in total order) to demote so that each document
+/// checked as a whole changes at the applied edits' targets only. Each
+/// fixer checks its own edits together (`structured_fix::checked_value_edits`
+/// and its siblings), so this looks only where edits of more than one rule
+/// meet in one format. A free-form edit (a `replace` fix's, a TOML
+/// `sync_from`'s) names no target, so the check leaves it out and splices the
+/// structured edits alone onto the original, which the accepted edits being
+/// disjoint allows: a free-form edit beside them neither hides their
+/// collateral change nor is demoted for it. The
+/// edits' targets are what their queries select in the original, with the
+/// change their expectation names: removed for `Absent`, the value for
+/// `Scalar`, and for `Matches` what the edited document holds there, which
+/// the per-edit verify checked. When the edits together change more, the
+/// rules are added one at a time in their order, and a rule whose edits
+/// would make the result change more is demoted whole.
+fn collateral(original: &[u8], applied: &[usize], batch: &[LocatedEdit]) -> Vec<usize> {
+    let structured = |i: usize| match &batch[i].collected.verify {
+        EditVerifier::Structured { format, .. } => Some(*format),
+        EditVerifier::None => None,
     };
-    let Ok(value) = format.parse(text) else {
-        return false;
+    let Some(format) = applied.iter().find_map(|&i| structured(i)) else {
+        return Vec::new();
     };
-    let Ok(path) = JsonPath::parse(query) else {
-        return false;
+    let applied: Vec<usize> = applied
+        .iter()
+        .copied()
+        .filter(|&i| structured(i).is_some())
+        .collect();
+    let applied = applied.as_slice();
+    let one_format = applied.iter().all(|&i| structured(i) == Some(format));
+    let rules = applied
+        .iter()
+        .any(|&i| batch[i].rule_index != batch[applied[0]].rule_index);
+    if !structured_fix::checks_whole_document(format) || !one_format || !rules {
+        return Vec::new();
+    }
+    let strict_json = format == Format::Json
+        && applied.iter().any(|&i| {
+            matches!(
+                &batch[i].collected.verify,
+                EditVerifier::Structured { strict: true, .. }
+            )
+        });
+    let read = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| format.parse_with_strict_json(text, strict_json).ok())
     };
-    let nodes = path.query(&value);
-    match expect {
-        ExpectedValue::Absent => nodes.is_empty(),
-        ExpectedValue::Scalar(want) => nodes.at_most_one().ok().flatten() == Some(want),
-        ExpectedValue::Matches(re_src) => {
-            let Ok(re) = regex::Regex::new(re_src) else {
-                return false;
-            };
-            // EVERY node the query selects must now be a string matching the regex
-            // (a wildcard `path:` selects many; `*_path_matches` fires unless ALL of
-            // them satisfy `matches:`, so the fix's goal is all-match -- NOT
-            // `at_most_one`, which would demote every multi-match replace). Require
-            // at least one node: a query that now resolves to nothing did not
-            // achieve the rule's goal.
-            let mut any = false;
-            for v in nodes.iter() {
-                any = true;
-                if !v.as_str().is_some_and(|s| re.is_match(s)) {
-                    return false;
+    let Some(before) = read(original) else {
+        return Vec::new();
+    };
+    let exact = |edits: &[usize]| {
+        let bytes = splice(original, edits, batch);
+        read(&bytes).is_some_and(|after| {
+            // One query's targets once, however many edits share it (a
+            // removal batch shares the rule's query).
+            let mut seen: HashMap<&str, Vec<&ExpectedValue>> = HashMap::new();
+            let mut intents = Vec::new();
+            for &i in edits {
+                let EditVerifier::Structured { query, expect, .. } = &batch[i].collected.verify
+                else {
+                    continue;
+                };
+                let expects = seen.entry(query.as_str()).or_default();
+                if expects.contains(&expect) {
+                    continue;
                 }
+                expects.push(expect);
+                let Some(found) = targets(&before, &after, query, expect) else {
+                    return false;
+                };
+                intents.extend(found);
             }
-            any
+            structured_fix::intended(&before, &intents).as_ref() == Some(&after)
+        })
+    };
+    if exact(applied) {
+        return Vec::new();
+    }
+    let mut rules: Vec<usize> = applied.iter().map(|&i| batch[i].rule_index).collect();
+    rules.sort_unstable();
+    rules.dedup();
+    let mut kept = vec![false; batch.len()];
+    let mut culprits = Vec::new();
+    for rule in rules {
+        let candidate: Vec<usize> = applied
+            .iter()
+            .copied()
+            .filter(|&i| kept[i] || batch[i].rule_index == rule)
+            .collect();
+        if exact(&candidate) {
+            for i in candidate {
+                kept[i] = true;
+            }
+        } else {
+            culprits.extend(
+                applied
+                    .iter()
+                    .copied()
+                    .filter(|&i| batch[i].rule_index == rule),
+            );
+        }
+    }
+    culprits
+}
+
+/// The targets of an edit's verifier, `query` and `expect`, in `before`, each
+/// with its intended change (see [`collateral`]); `None` when the query does
+/// not parse or a `Matches` target is gone from `after`.
+fn targets(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    query: &str,
+    expect: &ExpectedValue,
+) -> Option<Vec<(Vec<PathSeg>, Intent)>> {
+    let path = JsonPath::parse(query).ok()?;
+    path.query_located(before)
+        .iter()
+        .map(|node| {
+            let segs: Vec<PathSeg> = node
+                .location()
+                .iter()
+                .map(|element| match element {
+                    PathElement::Name(name) => PathSeg::Key((*name).to_string()),
+                    PathElement::Index(i) => PathSeg::Index(*i),
+                })
+                .collect();
+            let intent = match expect {
+                ExpectedValue::Absent => Intent::Remove,
+                ExpectedValue::Scalar(value) => Intent::Set(value.clone()),
+                ExpectedValue::Matches(_) => {
+                    let mut node = after;
+                    for seg in &segs {
+                        node = match seg {
+                            PathSeg::Key(key) => node.get(key.as_str())?,
+                            PathSeg::Index(i) => node.get(*i)?,
+                        };
+                    }
+                    Intent::Set(node.clone())
+                }
+            };
+            Some((segs, intent))
+        })
+        .collect()
+}
+
+std::thread_local! {
+    /// How many times [`Verifier`] has parsed spliced bytes on this thread.
+    static VERIFY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`apply_file_edits`] has parsed spliced bytes to verify
+/// edits on this thread. Test and diagnostic only: the located fixers' tests
+/// count with it that a batch is verified with one parse however many edits
+/// it holds.
+#[doc(hidden)]
+#[must_use]
+pub fn verify_parses() -> usize {
+    VERIFY_PARSES.with(std::cell::Cell::get)
+}
+
+/// What a check the batch can repeat asks of its query's nodes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Goal<'b> {
+    Absent,
+    Matches(&'b str),
+}
+
+/// The localized-equivalence (`PutGet`) checks of one spliced result: re-parse
+/// the bytes in each edit's format (syntactic validity) and re-run its
+/// `JSONPath` source `query`, asserting the result matches `expect`. Any failure
+/// (invalid UTF-8, parse error, bad query, wrong or missing node) fails the
+/// check, so the engine demotes the edit rather than writing bytes that don't
+/// achieve the rule's goal.
+///
+/// A check depends on nothing but the bytes, the format, the query and the
+/// expectation, so the verifier parses the bytes at most once per format and
+/// answers a check the batch repeats once: a `remove_value` batch shares one
+/// `Absent` query, and a `replace` batch one `matches:` pattern.
+struct Verifier<'r, 'b> {
+    bytes: &'r [u8],
+    /// Each `(format, strict_json)` reading of the bytes, `None` when they do not parse.
+    documents: Vec<((Format, bool), Option<serde_json::Value>)>,
+    paths: HashMap<&'b str, Option<JsonPath>>,
+    patterns: HashMap<&'b str, Option<regex::Regex>>,
+    answers: HashMap<(usize, &'b str, Goal<'b>), bool>,
+}
+
+impl<'r, 'b> Verifier<'r, 'b> {
+    fn new(bytes: &'r [u8]) -> Self {
+        Self {
+            bytes,
+            documents: Vec::new(),
+            paths: HashMap::new(),
+            patterns: HashMap::new(),
+            answers: HashMap::new(),
+        }
+    }
+
+    /// Whether the bytes hold what `expect` asks of `query` in `format`.
+    fn check(
+        &mut self,
+        format: Format,
+        strict: bool,
+        query: &'b str,
+        expect: &'b ExpectedValue,
+    ) -> bool {
+        let document = self.document(format, strict);
+        let goal = match expect {
+            ExpectedValue::Absent => Some(Goal::Absent),
+            ExpectedValue::Matches(re_src) => Some(Goal::Matches(re_src)),
+            ExpectedValue::Scalar(_) => None,
+        };
+        let Some(goal) = goal else {
+            return self.answer(document, query, expect);
+        };
+        if let Some(&answer) = self.answers.get(&(document, query, goal)) {
+            return answer;
+        }
+        let answer = self.answer(document, query, expect);
+        self.answers.insert((document, query, goal), answer);
+        answer
+    }
+
+    /// The index of `(format, strict)`'s reading of the bytes, parsing them on first use.
+    fn document(&mut self, format: Format, strict: bool) -> usize {
+        let key = (format, strict && format == Format::Json);
+        if let Some(index) = self.documents.iter().position(|(k, _)| *k == key) {
+            return index;
+        }
+        VERIFY_PARSES.with(|parses| parses.set(parses.get() + 1));
+        let value = std::str::from_utf8(self.bytes)
+            .ok()
+            .and_then(|text| format.parse_with_strict_json(text, key.1).ok());
+        self.documents.push((key, value));
+        self.documents.len() - 1
+    }
+
+    fn answer(&mut self, document: usize, query: &'b str, expect: &'b ExpectedValue) -> bool {
+        let Some(value) = &self.documents[document].1 else {
+            return false;
+        };
+        let Some(path) = self
+            .paths
+            .entry(query)
+            .or_insert_with(|| JsonPath::parse(query).ok())
+        else {
+            return false;
+        };
+        let nodes = path.query(value);
+        match expect {
+            ExpectedValue::Absent => nodes.is_empty(),
+            ExpectedValue::Scalar(want) => nodes.at_most_one().ok().flatten() == Some(want),
+            ExpectedValue::Matches(re_src) => {
+                let Some(re) = self
+                    .patterns
+                    .entry(re_src)
+                    .or_insert_with(|| regex::Regex::new(re_src).ok())
+                else {
+                    return false;
+                };
+                // EVERY node the query selects must now be a string matching the regex
+                // (a wildcard `path:` selects many; `*_path_matches` fires unless ALL of
+                // them satisfy `matches:`, so the fix's goal is all-match -- NOT
+                // `at_most_one`, which would demote every multi-match replace). Require
+                // at least one node: a query that now resolves to nothing did not
+                // achieve the rule's goal.
+                let mut any = false;
+                for v in nodes.iter() {
+                    any = true;
+                    if !v.as_str().is_some_and(|s| re.is_match(s)) {
+                        return false;
+                    }
+                }
+                any
+            }
         }
     }
 }
@@ -591,6 +876,7 @@ mod tests {
         // syntactic re-parse fails and the edit is demoted, not written.
         let verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.x".to_string(),
             expect: ExpectedValue::Scalar(serde_json::json!(1)),
         };
@@ -614,6 +900,7 @@ mod tests {
         // scalar, so it is demoted for a DIFFERENT reason than a parse fail.
         let verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.x".to_string(),
             expect: ExpectedValue::Scalar(serde_json::json!(1)),
         };
@@ -626,6 +913,7 @@ mod tests {
         // The matching value verifies and IS applied.
         let verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.x".to_string(),
             expect: ExpectedValue::Scalar(serde_json::json!(1)),
         };
@@ -640,6 +928,7 @@ mod tests {
         // `Absent` passes only when the query matches nothing post-edit.
         let verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.x".to_string(),
             expect: ExpectedValue::Absent,
         };
@@ -659,6 +948,7 @@ mod tests {
         // re-query fails and the batch is demoted rather than partially written.
         let verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.x".to_string(),
             expect: ExpectedValue::Absent,
         };
@@ -753,11 +1043,13 @@ mod tests {
         // after the demotion (the cascade loop), staying Applied.
         let ok_verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.a".to_string(),
             expect: ExpectedValue::Scalar(serde_json::json!(1)),
         };
         let bad_verify = EditVerifier::Structured {
             format: Format::Json,
+            strict: false,
             query: "$.b".to_string(),
             expect: ExpectedValue::Scalar(serde_json::json!(9)), // expects 9, writes 2
         };
@@ -783,5 +1075,244 @@ mod tests {
         assert_eq!(o[0].1, LocatedOutcome::Applied); // set_a verified
         assert_eq!(o[1].1, LocatedOutcome::Suggested); // set_b demoted
         assert_eq!(out, br#"{"a":1,"b":0}"#); // only a changed
+    }
+
+    /// ROB-7: each edit's verification re-parsed the whole result, so a batch
+    /// of N edits cost N parses. A pass parses the result once per format and
+    /// answers a check the batch repeats once.
+    #[test]
+    fn a_batch_is_verified_with_one_parse() {
+        const EDITS: usize = 20_000;
+        let src = "- y: 0\n  x: 1\n".repeat(EDITS);
+        let removals: Vec<LocatedEdit> = (0..EDITS)
+            .map(|i| {
+                let verify = EditVerifier::Structured {
+                    format: Format::Yaml,
+                    strict: false,
+                    query: "$[*].x".to_string(),
+                    expect: ExpectedValue::Absent,
+                };
+                let line = 14 * i + 7;
+                edit(
+                    0,
+                    i,
+                    replace(line..line + 7, ""),
+                    Applicability::Safe,
+                    verify,
+                    None,
+                )
+            })
+            .collect();
+        let before = verify_parses();
+        let (out, o) = apply_file_edits(src.as_bytes(), removals, Applicability::Safe);
+        assert_eq!(verify_parses() - before, 1);
+        assert!(o.iter().all(|(_, o)| *o == LocatedOutcome::Applied));
+        assert_eq!(out, "- y: 0\n".repeat(EDITS).as_bytes());
+
+        // One query per edit, one shared pattern: still one parse.
+        let src = "- x: '1'\n".repeat(EDITS);
+        let rewrites: Vec<LocatedEdit> = (0..EDITS)
+            .map(|i| {
+                let verify = EditVerifier::Structured {
+                    format: Format::Yaml,
+                    strict: false,
+                    query: format!("$[{i}]['x']"),
+                    expect: ExpectedValue::Matches("^v".to_string()),
+                };
+                let at = 9 * i + 5;
+                edit(
+                    0,
+                    i,
+                    replace(at..at + 3, "v1"),
+                    Applicability::Safe,
+                    verify,
+                    None,
+                )
+            })
+            .collect();
+        let before = verify_parses();
+        let (out, o) = apply_file_edits(src.as_bytes(), rewrites, Applicability::Safe);
+        assert_eq!(verify_parses() - before, 1);
+        assert!(o.iter().all(|(_, o)| *o == LocatedOutcome::Applied));
+        assert_eq!(out, "- x: v1\n".repeat(EDITS).as_bytes());
+    }
+
+    /// A shared check answered once is still a check of the final bytes: when
+    /// one edit is demoted, the next pass parses the survivors' splice afresh
+    /// and verifies them again.
+    #[test]
+    fn a_demotion_reverifies_the_survivors_against_their_own_splice() {
+        let absent = || EditVerifier::Structured {
+            format: Format::Json,
+            strict: false,
+            query: "$.a".to_string(),
+            expect: ExpectedValue::Absent,
+        };
+        let wrong = EditVerifier::Structured {
+            format: Format::Json,
+            strict: false,
+            query: "$.b".to_string(),
+            expect: ExpectedValue::Scalar(serde_json::json!(9)),
+        };
+        // {"a":0,"b":0}: drop `"a":0,` (verifies), set b to 2 (expects 9).
+        let drop_a = edit(0, 0, replace(1..7, ""), Applicability::Safe, absent(), None);
+        let set_b = edit(1, 0, replace(11..12, "2"), Applicability::Safe, wrong, None);
+        let before = verify_parses();
+        let (out, o) = apply_file_edits(
+            br#"{"a":0,"b":0}"#,
+            vec![drop_a, set_b],
+            Applicability::Safe,
+        );
+        assert_eq!(verify_parses() - before, 2, "one parse per pass");
+        assert_eq!(o[0].1, LocatedOutcome::Applied);
+        assert_eq!(o[1].1, LocatedOutcome::Suggested);
+        assert_eq!(out, br#"{"b":0}"#);
+    }
+
+    /// YML-4 across rules: each rule's removal is exact alone (its mapping
+    /// keeps the other entry), but together the two empty `deps`, which then
+    /// reads as null. The rules are taken in order: the first applies, the
+    /// second is demoted, and a later pass removes the last entry as `{}`.
+    /// Edits that together change their targets only all apply.
+    #[test]
+    fn edits_of_two_rules_that_together_change_another_node_demote_the_later_rule() {
+        let absent = |query: &str| EditVerifier::Structured {
+            format: Format::Yaml,
+            strict: false,
+            query: query.to_string(),
+            expect: ExpectedValue::Absent,
+        };
+        let src = "deps:\n  a: 1\n  b: 2\nname: x\n";
+        let batch = || {
+            vec![
+                edit(
+                    0,
+                    0,
+                    replace(6..13, ""),
+                    Applicability::Safe,
+                    absent("$.deps.a"),
+                    None,
+                ),
+                edit(
+                    1,
+                    0,
+                    replace(13..20, ""),
+                    Applicability::Safe,
+                    absent("$.deps.b"),
+                    None,
+                ),
+            ]
+        };
+        let (out, o) = apply_file_edits(src.as_bytes(), batch(), Applicability::Safe);
+        assert_eq!(o[0].1, LocatedOutcome::Applied);
+        assert_eq!(o[1].1, LocatedOutcome::Suggested);
+        assert_eq!(out, b"deps:\n  b: 2\nname: x\n");
+
+        // A free-form edit of a third rule (a `replace` fix, which names no
+        // target) beside them neither hides the change nor is demoted for it.
+        let commented = "deps:\n  a: 1\n  b: 2\nname: x # TODO\n";
+        let mut with_free_form = batch();
+        with_free_form.push(edit(
+            2,
+            0,
+            replace(27..34, ""),
+            Applicability::Safe,
+            EditVerifier::None,
+            None,
+        ));
+        let (out, o) = apply_file_edits(commented.as_bytes(), with_free_form, Applicability::Safe);
+        assert_eq!(o[0].1, LocatedOutcome::Applied);
+        assert_eq!(o[1].1, LocatedOutcome::Suggested);
+        assert_eq!(o[2].1, LocatedOutcome::Applied);
+        assert_eq!(out, b"deps:\n  b: 2\nname: x\n");
+
+        // One rule's edits are its fixer's to check together; the engine
+        // leaves them be.
+        let mut one_rule = batch();
+        one_rule[1].rule_index = 0;
+        let (out, o) = apply_file_edits(src.as_bytes(), one_rule, Applicability::Safe);
+        assert!(o.iter().all(|(_, o)| *o == LocatedOutcome::Applied));
+        assert_eq!(out, b"deps:\nname: x\n");
+
+        // A removal and a set by two rules, each at its own target.
+        let set = EditVerifier::Structured {
+            format: Format::Yaml,
+            strict: false,
+            query: "$.name".to_string(),
+            expect: ExpectedValue::Scalar(serde_json::json!("y")),
+        };
+        let both = vec![
+            edit(
+                0,
+                0,
+                replace(6..13, ""),
+                Applicability::Safe,
+                absent("$.deps.a"),
+                None,
+            ),
+            edit(1, 0, replace(26..27, "y"), Applicability::Safe, set, None),
+        ];
+        let (out, o) = apply_file_edits(src.as_bytes(), both, Applicability::Safe);
+        assert!(o.iter().all(|(_, o)| *o == LocatedOutcome::Applied));
+        assert_eq!(out, b"deps:\n  b: 2\nname: y\n");
+    }
+
+    #[test]
+    fn strict_json_verifier_demotes_jsonc_post_edit_bytes() {
+        let strict_verify = EditVerifier::Structured {
+            format: Format::Json,
+            strict: true,
+            query: "$.x".to_string(),
+            expect: ExpectedValue::Scalar(serde_json::json!(1)),
+        };
+        let tolerant_verify = EditVerifier::Structured {
+            format: Format::Json,
+            strict: false,
+            query: "$.x".to_string(),
+            expect: ExpectedValue::Scalar(serde_json::json!(1)),
+        };
+        // Edit introduces a trailing comma: strict verifier demotes, tolerant accepts.
+        let src = br#"{"x": 0}"#;
+        let strict_edit = edit(
+            0,
+            0,
+            replace(6..7, "1,"),
+            Applicability::Safe,
+            strict_verify,
+            None,
+        );
+        let (out, o) = apply_file_edits(src, vec![strict_edit], Applicability::Safe);
+        assert_eq!(out, src);
+        assert_eq!(o[0].1, LocatedOutcome::Suggested);
+
+        let tol_edit = edit(
+            0,
+            0,
+            replace(6..7, "1,"),
+            Applicability::Safe,
+            tolerant_verify,
+            None,
+        );
+        let (out, o) = apply_file_edits(src, vec![tol_edit], Applicability::Safe);
+        assert_eq!(out, br#"{"x": 1,}"#);
+        assert_eq!(o[0].1, LocatedOutcome::Applied);
+    }
+
+    /// ROB-7: the splice moved the whole tail once per edit, so N edits on a
+    /// file of M bytes copied about N x M / 2 bytes (here 4 TB, minutes); it
+    /// copies each byte once now. A time bound with a wide margin either way.
+    #[test]
+    fn many_edits_splice_in_one_pass() {
+        const EDITS: usize = 200_000;
+        let original = vec![b'x'; 200 * EDITS];
+        let deletions = (0..EDITS).map(|i| safe(200 * i..200 * i + 1, "")).collect();
+        let started = std::time::Instant::now();
+        let (out, _) = apply_file_edits(&original, deletions, Applicability::Safe);
+        let elapsed = started.elapsed();
+        assert_eq!(out.len(), 199 * EDITS);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "{EDITS} edits took {elapsed:?}"
+        );
     }
 }

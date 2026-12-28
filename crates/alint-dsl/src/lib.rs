@@ -6,7 +6,7 @@
 //! `extends:` resolution happens at the YAML-`Value` layer, not
 //! the typed-`Config` layer. Each `.alint.yml` (local, HTTPS,
 //! bundled) is parsed into a private `RawConfig` that keeps each
-//! rule as a `yaml_serde::Mapping` rather than an
+//! rule as a `ayaml::Mapping` rather than an
 //! [`alint_core::RuleSpec`]. This lets children in the extends
 //! chain specify only the fields they want to override — e.g.,
 //!
@@ -25,42 +25,63 @@
 //! a rule that never gets a `kind` assigned anywhere in its chain
 //! is a clean error.
 
+// A public type in a private module has no documentation page, so the public-API
+// gate (ci/scripts/public-api-parser-gate.sh) would not see what its fields name.
+#![deny(unnameable_types)]
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod bundled;
+mod core_yaml;
 pub mod extends;
 mod interp;
 mod loader;
+mod merge;
 mod nested;
+mod template_budget;
 mod trust;
+mod v2;
 
+/// The config versions this build loads as experimental (`version: 2` in
+/// v0.23, ADR-0034 decision 1): a config of one loads, but its syntax may
+/// change before a release declares it stable. Hidden from the documented API
+/// because v2 is experimental; public only so the CLI can warn about a loaded
+/// config's version and `xtask gen-facts` can list it in `facts.json`.
+#[doc(hidden)]
+pub const EXPERIMENTAL_CONFIG_VERSIONS: &[u32] = &[v2::VERSION];
+
+pub(crate) use merge::MAX_MERGED_ENTRIES;
+#[cfg(test)]
+pub(crate) use merge::merge;
 pub(crate) use trust::{
     ENV_VARS_MARKER, FIELD_SOURCES_MARKER, PROVENANCE_MARKER, Provenance, SENSITIVE_FIELDS_MARKER,
     SourceClass, UNTRUSTED_FIX_SOURCE_MARKER, UntrustedWhenVarRead, configured_field_source,
-    demote_content_fixers_in, demote_content_fixers_in_rule, find_spawning_fix_op,
-    find_spawning_kind, find_template_placeholder_in_guarded_field, has_untrusted_fix_source,
-    mark_field_sources_in, mark_provenance_in, mark_sensitive_conditions,
+    demote_content_fixers_in, demote_content_fixers_in_rule, field_reads_environment,
+    find_spawning_fix_op, find_spawning_kind, find_template_placeholder_in_guarded_field,
+    has_untrusted_fix_source, mark_field_sources_in, mark_provenance_in, mark_sensitive_conditions,
     mark_template_sensitive_fields, mark_unattributed_field_sources, mark_untrusted_fix_sources_in,
-    merge_field_sources, merge_mapping_fields, merge_sensitive_fields, reject_ambiguous_yaml_in,
-    reject_env_expansion_in, reject_env_reads_in_when, reject_remote_assembled_env_refs,
-    reject_untrusted_assembled_when, reject_untrusted_env_instance_vars,
-    reject_untrusted_env_var_reads, strip_fix_promotions_in_rule, take_sensitive_fields,
-    take_untrusted_fix_source, union_provenance,
+    masked_rule_mappings, merge_field_sources, merge_mapping_fields, merge_sensitive_fields,
+    reject_ambiguous_yaml_in, reject_command_rules_in, reject_env_expansion_in,
+    reject_env_reads_in_when, reject_fix_promotion_in, reject_fix_promotion_templates_in,
+    reject_remote_assembled_env_refs, reject_spawning_fix_op_templates_in,
+    reject_spawning_fix_ops_in, reject_spawning_templates_in, reject_untrusted_assembled_when,
+    reject_untrusted_env_instance_vars, reject_untrusted_env_var_reads,
+    strip_fix_promotions_in_rule, take_sensitive_fields, take_untrusted_fix_source,
+    union_provenance,
 };
 pub use trust::{
-    SPAWNING_FIX_OPS, SPAWNING_RULE_KINDS, reject_allow_out_of_root_in, reject_baseline_in,
-    reject_command_rules_in, reject_fix_promotion_in, reject_fix_promotion_templates_in,
-    reject_spawning_fix_op_templates_in, reject_spawning_fix_ops_in, reject_spawning_templates_in,
-    reject_trusted_extends_in, reject_untrusted_ignore_in,
+    SPAWNING_FIX_OPS, SPAWNING_RULE_KINDS, fact_spawns, refuse_spawning,
+    reject_allow_out_of_root_in, reject_baseline_in, reject_limits_in, reject_trusted_extends_in,
+    reject_untrusted_ignore_in, rule_git_use, rule_spawn_use,
 };
 
 use alint_core::{
     Config, ConfigCompatibility, ConfigRequirements, Error, FactSpec, Result, RunningVersion,
 };
+use ayaml::Mapping;
 use serde::Deserialize;
-use yaml_serde::Mapping;
 
 /// The canonical JSON Schema (draft 2020-12) for `.alint.yml` configuration
 /// files. Embedded at build time from the in-crate copy at
@@ -73,29 +94,85 @@ use yaml_serde::Mapping;
 /// keep the schema and the actual DSL in sync.
 pub const CONFIG_SCHEMA_V1: &str = include_str!("../schemas/v1/config.json");
 
-pub(crate) const DEFAULT_CONFIG_NAMES: &[&str] =
-    &[".alint.yml", ".alint.yaml", "alint.yml", "alint.yaml"];
+/// The names discovery accepts. A fix from an `extends:`'d ruleset never
+/// writes a file with one of these names (`alint_core::reaches_alint_config`).
+pub(crate) const DEFAULT_CONFIG_NAMES: &[&str] = &alint_core::CONFIG_FILE_NAMES;
 
-/// Locate a config file starting at `start` and walking upward until one is
-/// found or the filesystem root is hit.
+/// Locate a config file starting at `start` and walking upward, as
+/// [`discover_config`] does, without the files it skipped.
 pub fn discover(start: &Path) -> Option<PathBuf> {
+    discover_config(start).path
+}
+
+/// What [`discover_config`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Discovery {
+    /// The config file found, if any.
+    pub path: Option<PathBuf>,
+    /// Config files discovery passed over because another user owns them
+    /// (above the start directory, outside every repository only), nearest
+    /// first. A caller warns about
+    /// each: `skipping <path>: owned by another user`.
+    pub skipped: Vec<PathBuf>,
+}
+
+/// Locate a config file starting at `start` and walking upward.
+///
+/// Inside a repository, the walk stops at the repository's top: the nearest
+/// directory at or above `start` that holds a `.git` directory or file, which
+/// it checks. A config above the repository, in a directory someone else may
+/// write (`/tmp`, a shared home), never governs it. A `.git` another user
+/// owns, or one in a directory another user owns, makes no top
+/// ([`alint_core::git::repository_top`]): anyone who may write a shared
+/// directory could plant one there.
+///
+/// Outside every repository, the walk goes on to the file-system root, and
+/// skips a config file another user owns in a directory above `start` (on
+/// Unix, one whose owner is not the effective user id; root's files are
+/// root's own), listing it in [`Discovery::skipped`]. A config in `start`
+/// itself is used whoever owns it: it is the directory the run names (root
+/// in a container, on a directory the host's user owns). On Windows, where
+/// alint reads no owner, no file is skipped.
+#[must_use]
+pub fn discover_config(start: &Path) -> Discovery {
+    discover_config_with(start, &alint_core::git::owned_by_current_user)
+}
+
+/// [`discover_config`] with the ownership check given, so tests can stand
+/// in for another user.
+pub(crate) fn discover_config_with(
+    start: &Path,
+    owned_by_current_user: &dyn Fn(&Path) -> Option<bool>,
+) -> Discovery {
+    let mut discovery = Discovery::default();
     // Relative paths such as `.` have a lexical parent of the empty path, so
     // walking them directly stops after one directory. Make the start absolute
     // first so discovery from a nested working directory reaches every real
     // ancestor. `absolute` is lexical (it need not resolve symlinks or require
     // the path to exist), which keeps discovery predictable and inexpensive.
-    let start = std::path::absolute(start).ok()?;
-    let mut current = Some(start.as_path());
-    while let Some(dir) = current {
+    let Ok(start) = std::path::absolute(start) else {
+        return discovery;
+    };
+    let top = alint_core::git::repository_top_with(&start, owned_by_current_user);
+    for dir in start.ancestors() {
         for name in DEFAULT_CONFIG_NAMES {
             let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if !candidate.is_file() {
+                continue;
             }
+            if top.is_none() && dir != start && owned_by_current_user(&candidate) == Some(false) {
+                discovery.skipped.push(candidate);
+                continue;
+            }
+            discovery.path = Some(candidate);
+            return discovery;
         }
-        current = dir.parent();
+        if top.as_deref() == Some(dir) {
+            break;
+        }
     }
-    None
+    discovery
 }
 
 /// Load without an injected catalog.
@@ -109,9 +186,27 @@ pub fn load(path: &Path) -> Result<Config> {
 }
 
 /// Load with explicit cache, fetcher, and kind-catalog options.
+///
+/// An error is scrubbed of the values the environment supplied to the
+/// configs' top-level fields (see [`Config::environment_values`]); the loaded
+/// config carries them so an embedder can scrub a later error the same way.
 pub fn load_with(path: &Path, opts: &LoadOptions<'_>) -> Result<Config> {
-    let mut raw = load_top_level_raw(path, opts)?;
+    let raw = load_top_level_raw(path, opts)?;
+    let environment_values = raw.environment_values.clone();
+    load_resolved(path, opts, raw, &environment_values)
+        .map_err(|error| alint_core::redact_environment_values_in_error(error, &environment_values))
+}
 
+/// Discover the nested configs of the resolved top-level `raw`, then finalise
+/// and validate the whole. Nested configs may not interpolate host environment
+/// values; `environment_values` carries the root config's values so nested
+/// errors are still scrubbed of any echoed root values.
+fn load_resolved(
+    path: &Path,
+    opts: &LoadOptions<'_>,
+    mut raw: RawConfig,
+    environment_values: &[String],
+) -> Result<Config> {
     // Nested `.alint.yml` discovery (opt-in via `nested_configs:
     // true` on the root config). Walks from the root config's
     // directory, finds any sub-directory configs, scopes their
@@ -132,41 +227,102 @@ pub fn load_with(path: &Path, opts: &LoadOptions<'_>) -> Result<Config> {
                     path: path.to_path_buf(),
                     source,
                 })?;
-        let (discovered_rules, discovered_compatibility) = nested::discover_nested(
-            &root_dir,
-            &canonical_root_cfg,
-            &raw,
-            opts.kind_catalog,
-            RunningVersion::current(),
-            opts.environment.as_ref(),
-        )?;
+        let mut field_source_names = std::mem::take(&mut raw.field_source_names);
+        let (discovered_rules, discovered_compatibility, discovered_when_var_reads) =
+            nested::discover_nested(
+                &root_dir,
+                &canonical_root_cfg,
+                &raw,
+                opts,
+                RunningVersion::current(),
+                &mut field_source_names,
+                environment_values,
+            )?;
+        raw.field_source_names = field_source_names;
         raw.rules.extend(discovered_rules);
-        extend_compatibility(&mut raw.compatibility, discovered_compatibility);
+        raw.untrusted_when_var_reads
+            .extend(discovered_when_var_reads);
+        merge::extend_compatibility(&mut raw.compatibility, discovered_compatibility);
+        merge::check_raw_size(&raw)?;
     }
 
+    let surface = raw.surface;
     let merged = raw.finalize(opts.kind_catalog)?;
-    validate(&merged)?;
+    validate(&merged, surface)?;
     Ok(merged)
 }
 
-/// Whether the config at `path` (with its `extends:` chain and
-/// `.alint.d/` drop-ins, exactly as [`load`] resolves them) turns on
-/// `nested_configs:`. Skips the nested-config walk itself, so it is cheap
-/// enough for an embedder (the LSP) to ask which ancestor config governs
-/// a file.
+/// Whether the config at `path` turns on `nested_configs:`, as [`load`]
+/// reads the setting: from the file itself and its `.alint.d/` drop-ins (the
+/// last one that sets it wins), never from an `extends:`'d config, whose
+/// top-level settings `load` drops.
+///
+/// Only that key is read. Nothing is resolved: no `extends:` entry is loaded
+/// or fetched and no `{{env.*}}` value is interpolated, so an embedder may ask
+/// about a config it does not trust, such as a nested `.alint.yml` in a
+/// vendored directory. A file that is not YAML, or whose `nested_configs` is
+/// not a boolean, is an error; the rest of the config is not validated.
 pub fn nested_configs_enabled(path: &Path) -> Result<bool> {
     nested_configs_enabled_with(path, &LoadOptions::default())
 }
 
-/// [`nested_configs_enabled`] with explicit loader options.
+/// [`nested_configs_enabled`] with explicit loader options. Only
+/// [`LoadOptions::config_source`] is consulted.
 pub fn nested_configs_enabled_with(path: &Path, opts: &LoadOptions<'_>) -> Result<bool> {
-    Ok(load_top_level_raw(path, opts)?.nested_configs == Some(true))
+    let source = opts.config_source.as_ref();
+    let mut enabled = nested_configs_key(path, source)?;
+    let drop_in_dir = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".alint.d");
+    for drop_in in collect_drop_ins(&drop_in_dir, source)? {
+        if let Some(value) = nested_configs_key(&drop_in, source)? {
+            enabled = Some(value);
+        }
+    }
+    Ok(enabled == Some(true))
+}
+
+/// The `nested_configs` value one config file sets, read without resolving
+/// anything else in it.
+fn nested_configs_key(path: &Path, source: &dyn ConfigSourceProvider) -> Result<Option<bool>> {
+    #[derive(Deserialize)]
+    struct NestedConfigsKey {
+        #[serde(default, deserialize_with = "deserialize_explicit")]
+        nested_configs: Option<bool>,
+    }
+    let contents = source.read_to_string(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let shown = path.display().to_string();
+    let text = config_text(&contents, &shown)?;
+    let guards = alint_core::yaml_depth::scan_guards(text);
+    if !guards.flow_within_limit() || !guards.expansion_within_limit(text) {
+        return Err(Error::Other(format!(
+            "{shown}: YAML nesting or alias expansion exceeds the supported limits"
+        )));
+    }
+    let key: NestedConfigsKey = loader::decode_text(text)
+        .map_err(|error| Error::Other(format!("{shown}: YAML parse error: {error}")))?;
+    Ok(key.nested_configs)
 }
 
 /// The top-level config plus its `extends:` chain and `.alint.d/`
-/// drop-ins, merged but not yet finalised (and without nested configs).
+/// drop-ins, merged but not yet finalised (and without nested configs). An
+/// error is scrubbed of the environment values the configs read so far.
 fn load_top_level_raw(path: &Path, opts: &LoadOptions<'_>) -> Result<RawConfig> {
     let mut state = loader::LoadState::default();
+    resolve_top_level(path, opts, &mut state).map_err(|error| {
+        alint_core::redact_environment_values_in_error(error, state.environment_values.as_slice())
+    })
+}
+
+fn resolve_top_level(
+    path: &Path,
+    opts: &LoadOptions<'_>,
+    state: &mut loader::LoadState,
+) -> Result<RawConfig> {
     // Confinement boundary for local `extends:` targets — the top-level
     // config's directory. A local extends chain (e.g. a shared ruleset
     // committed to the repo) may not escape this tree to read arbitrary
@@ -178,18 +334,28 @@ fn load_top_level_raw(path: &Path, opts: &LoadOptions<'_>) -> Result<RawConfig> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    // Resolved as each config's own path is, so a config is named by its path
+    // under this root (`.alint.d/10.yml`, `rules/base.yml`) wherever the root
+    // is reached through a symlink (`/var` is `/private/var` on macOS), a
+    // relative path or a Windows short name, and not by its file name alone.
+    let confine_root = opts
+        .config_source
+        .canonicalize(&confine_root)
+        .unwrap_or(confine_root);
+    // Configs are named relative to it, inside it or not.
+    state.display_root = Some(confine_root.clone());
     // `is_top: true` — the user's own top-level config may open the
     // `allow_out_of_root` escape hatch; an `extends:`'d ruleset may not (that
     // recursion passes `false`), so an untrusted ruleset can't lift confinement.
     // `&[]` trusted: the top-level config reads its OWN `trusted_extends:` inside
     // `load_recursive` (is_top), so the seed list is empty.
-    let mut raw = loader::load_recursive(
+    let raw = loader::load_recursive(
         path,
-        &mut state,
+        state,
         opts,
         Some(&confine_root),
         true,
-        &[],
+        &loader::TrustedExtends::default(),
         loader::SourceContext::new(alint_core::ConfigSourceClass::Root, None),
     )?;
 
@@ -211,22 +377,40 @@ fn load_top_level_raw(path: &Path, opts: &LoadOptions<'_>) -> Result<RawConfig> 
     let drop_in_dir = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(".alint.d");
+        .join(alint_core::CONFIG_DROP_IN_DIRECTORY);
+    let mut merger = merge::Merger::new(raw);
     for drop_in_path in collect_drop_ins(&drop_in_dir, opts.config_source.as_ref())? {
         // Drop-ins are trust-equivalent to the top-level config (local,
         // user-controlled), so `is_top: true` — they may open the escape hatch.
         let drop_in = loader::load_recursive(
             &drop_in_path,
-            &mut state,
+            state,
             opts,
             Some(&confine_root),
             true,
             // is_top: a drop-in reads its own `trusted_extends:`, so seed empty.
-            &[],
-            loader::SourceContext::new(alint_core::ConfigSourceClass::DropIn, raw.version),
+            &loader::TrustedExtends::default(),
+            loader::SourceContext::new(alint_core::ConfigSourceClass::DropIn, merger.version()),
         )?;
-        raw = merge(raw, drop_in);
+        // Each merge is charged as an `extends:` merge is: what it brings in,
+        // and what it merges onto a rule or template of its id.
+        state.charge_extends(&drop_in)?;
+        merger.push(drop_in)?;
+        state.charge_extends_merged_onto(merger.take_merged_onto())?;
     }
+    let mut raw = merger.finish();
+    // With the forms the loader printed an `extends:` entry read from the
+    // environment in, which a later error can quote too (`load_extended_source`).
+    loader::add_environment_values(
+        &mut raw.environment_values,
+        state.environment_values.as_slice(),
+    );
+    // Every local file the configuration came from, which a fix from an
+    // `extends:`'d ruleset must not rewrite.
+    raw.environment_config_files = state.environment_config_files();
+    raw.config_files = std::mem::take(&mut state.config_files);
+    raw.v2_sources = std::mem::take(&mut state.v2_sources);
+    raw.field_source_names = std::mem::take(&mut state.field_source_names).into_names();
     Ok(raw)
 }
 
@@ -244,7 +428,7 @@ fn collect_drop_ins(
 
 /// Intermediate form used during `extends:` resolution. Identical
 /// to [`Config`] except that rules are kept as raw
-/// `yaml_serde::Mapping`s so overrides can merge per-field
+/// `ayaml::Mapping`s so overrides can merge per-field
 /// instead of per-rule. See the module-level docs for the full
 /// composition model.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -259,13 +443,17 @@ pub(crate) struct RawConfig {
     /// Source-local minimum binary requirement. Validated before composition.
     #[serde(default, deserialize_with = "deserialize_explicit")]
     requires: Option<ConfigRequirements>,
+    /// Each entry with the alias a version 2 source may give it (`as:`).
     #[serde(default)]
-    extends: Vec<alint_core::ExtendsEntry>,
+    extends: Vec<v2::ExtendsEntry>,
     #[serde(default)]
     ignore: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_explicit")]
     respect_gitignore: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "alint_core::deserialize_unique_string_map"
+    )]
     vars: std::collections::HashMap<String, String>,
     #[serde(default)]
     facts: Vec<FactSpec>,
@@ -287,13 +475,19 @@ pub(crate) struct RawConfig {
     fix_size_limit: Option<Option<u64>>,
     #[serde(default, deserialize_with = "deserialize_explicit")]
     nested_configs: Option<bool>,
+    /// `limits:` — top-level runtime limits (`findings_per_rule`,
+    /// `key_path_bytes_per_decode`). Top-level-only (refused from `extends:`
+    /// and nested configs) so an untrusted ruleset cannot raise limits.
+    #[serde(default, deserialize_with = "deserialize_explicit_limits")]
+    limits: alint_core::ConfigLimits,
     /// `allow_out_of_root:` — the top-level escape hatch for path
-    /// confinement. Parsed here (the YAML-facing form); the loader
-    /// rejects a non-default value from any `extends:`'d ruleset, and
-    /// `finalize()` carries the surviving (top-level) value onto
-    /// `Config`. See `docs/design/v0.12/allow_out_of_root.md`.
-    #[serde(default)]
-    allow_out_of_root: alint_core::AllowOutOfRoot,
+    /// confinement. Parsed here as `Option` so a `.alint.d/` drop-in declaring
+    /// `allow_out_of_root: false` overrides a root `allow_out_of_root: true`;
+    /// the loader rejects a non-default value from any `extends:`'d ruleset,
+    /// and `finalize()` carries the surviving (top-level) value onto `Config`.
+    /// See `docs/design/v0.12/allow_out_of_root.md`.
+    #[serde(default, deserialize_with = "deserialize_explicit")]
+    allow_out_of_root: Option<alint_core::AllowOutOfRoot>,
     /// `baseline:` — path to a committed baseline file `check` suppresses
     /// against (the YAML-facing form). Top-level-only: the loader rejects a
     /// value from any `extends:`'d/nested config, and `finalize()` carries the
@@ -301,6 +495,11 @@ pub(crate) struct RawConfig {
     /// `docs/design/baseline.md` §2.3.
     #[serde(default)]
     baseline: Option<std::path::PathBuf>,
+    /// Whether [`Self::baseline`] came from an environment interpolation
+    /// (`{{env.*}}`), carried to [`Config::baseline_from_environment`]. Not
+    /// part of the schema.
+    #[serde(skip)]
+    baseline_from_environment: bool,
     /// `trusted_extends:` -- remote `extends:` URLs whose CONTENT-injecting fixers
     /// (`replace` / `file_create` / `file_prepend` / `file_append`) are honored at
     /// their declared tier instead of demoted to a suggestion. Top-level-only (the
@@ -325,9 +524,75 @@ pub(crate) struct RawConfig {
     /// Validated per-source compatibility records retained through composition.
     #[serde(skip)]
     compatibility: Vec<ConfigCompatibility>,
+    /// Values the environment supplied to this config's top-level fields other
+    /// than `rules:`, `templates:` and `vars:`, recorded by the local-config
+    /// parser and carried to [`Config::environment_values`]. Not part of the
+    /// schema.
+    #[serde(skip)]
+    environment_values: Vec<String>,
+    /// The resolved local files this configuration was loaded from, carried to
+    /// [`Config::config_files`]. Not part of the schema.
+    #[serde(skip)]
+    config_files: Vec<PathBuf>,
+    /// Version 2 source locators (local files and bundled rulesets) indexed by
+    /// [`v2::FIELD_ORIGINS_MARKER`]. Kept separate from [`Self::config_files`]
+    /// so `Config::config_files` remains strictly on-disk paths (ADR-0050 D10).
+    #[serde(skip)]
+    v2_sources: Vec<alint_core::relation::plan::SourceLocator>,
+    /// Subset of [`Self::config_files`] reachable only via an environment-chosen
+    /// `extends:` entry, carried to [`Config::environment_config_files`]. Not
+    /// part of the schema.
+    #[serde(skip)]
+    environment_config_files: Vec<PathBuf>,
+    /// The `extends:` sources the rules' and templates' field-source and
+    /// provenance markers name by index ([`trust::FIELD_SOURCES_MARKER`],
+    /// [`trust::PROVENANCE_MARKER`]), set on the top-level result. Not part of
+    /// the schema.
+    #[serde(skip)]
+    field_source_names: Vec<String>,
+    /// Whether each of [`Self::extends`] read the environment, recorded by the
+    /// local-config parser before interpolation erases it. Not part of the
+    /// schema.
+    #[serde(skip)]
+    extends_environment: Vec<bool>,
+    /// Parallel to [`Self::extends`]: whether that entry's `only:` or `except:`
+    /// filter read from the environment (so unknown-id errors mask its filter
+    /// values structurally even for short values).
+    #[serde(skip)]
+    extends_filter_environment: Vec<bool>,
+    /// The size of the source this config was parsed from, and of each it
+    /// merged, in bytes, which the `extends:` budget charges
+    /// (`MAX_EXTENDS_SOURCE_BYTES`). Not part of the schema.
+    #[serde(skip)]
+    source_size: usize,
+    /// The language this config was decoded as: version 2 only when its
+    /// top-level `version:` is the literal `2` (or it is a drop-in of a
+    /// version 2 root). Set by the local-config parser. Not part of the schema.
+    #[serde(skip)]
+    surface: v2::Surface,
+    /// The selectors, relations and `extends:` aliases of every version 2
+    /// source merged into this config, each with its source. `finalize`
+    /// resolves them into the checked plan it sets as the config's
+    /// `relation_plan`, which no rule reads until the `constraint` kind lands
+    /// (phase 7). Not part of the schema.
+    #[serde(skip)]
+    v2: v2::Objects,
 }
 
 const DEFAULT_FIX_SIZE_LIMIT: Option<u64> = Some(1 << 20);
+
+/// Deserialize a present `limits:` mapping and mark it as explicitly declared
+/// so an empty `limits: {}` in `extends:` or a nested config is refused.
+fn deserialize_explicit_limits<'de, D>(
+    deserializer: D,
+) -> std::result::Result<alint_core::ConfigLimits, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut limits = alint_core::ConfigLimits::deserialize(deserializer)?;
+    limits.mark_declared();
+    Ok(limits)
+}
 
 /// Deserialize a present key (including an explicit `null`) as `Some(value)`,
 /// leaving a missing key to `#[serde(default)]`'s `None`.
@@ -340,46 +605,33 @@ where
 }
 
 impl RawConfig {
-    /// Drop the top-level settings an `extends:`'d config declared. They were
-    /// never honored from an extended source (the extending config's own
-    /// value -- or its default -- always replaced them), and an inherited
-    /// ruleset lifting `fix_size_limit` or `respect_gitignore` for the
-    /// consumer is not its call; warn instead of silently ignoring.
-    pub(crate) fn drop_top_level_settings(&mut self, source: &str) {
+    /// Drop the top-level settings an `extends:`'d config declared, and name
+    /// them. They were never honored from an extended source (the extending
+    /// config's own value -- or its default -- always replaced them), and an
+    /// inherited ruleset lifting `fix_size_limit` or `respect_gitignore` for
+    /// the consumer is not its call; the loader warns instead of silently
+    /// ignoring them.
+    pub(crate) fn drop_top_level_settings(&mut self) -> Vec<&'static str> {
         // `version:` describes the extended file itself, not the consumer.
         self.version = None;
         self.requires = None;
-        let declared: Vec<&str> = [
+        self.allow_out_of_root = None;
+        [
             ("respect_gitignore", self.respect_gitignore.take().is_some()),
             ("fix_size_limit", self.fix_size_limit.take().is_some()),
             ("nested_configs", self.nested_configs.take().is_some()),
         ]
         .into_iter()
         .filter_map(|(name, was_set)| was_set.then_some(name))
-        .collect();
-        if !declared.is_empty() {
-            tracing::warn!(
-                "extended config {source} sets {}; top-level settings are only read from \
-                 your own config and its `.alint.d/` drop-ins, so the value is ignored",
-                declared.join(", ")
-            );
-        }
+        .collect()
     }
 }
 
 impl RawConfig {
-    /// Deserialize each rule mapping into a [`RuleSpec`]. This is
-    /// where kind-specific validation fires: a rule that never
-    /// received a `kind` anywhere in its extends chain produces a
-    /// serde error here, referencing the offending rule's id.
-    /// Also where `extends_template:` instances expand against
-    /// the `templates:` block: the template body is cloned, its
-    /// `{{vars.<name>}}` placeholders substituted from the
-    /// instance's `vars:` map, and the instance's own
-    /// non-template fields field-merge on top.
-    fn finalize(self, catalog: Option<alint_core::KindCatalog<'_>>) -> Result<Config> {
+    /// Reject a template that could smuggle a process past the spawn gate.
+    fn reject_unsafe_templates(&self, catalog: Option<alint_core::KindCatalog<'_>>) -> Result<()> {
         // A process-spawning kind must never hide inside a `templates:`
-        // block. Templates are expanded here, *after* the extends/nested
+        // block. Templates are expanded in `finalize`, *after* the extends/nested
         // spawn gate (`reject_command_rules_in`) has run — and an
         // `extends_template:` instance carries no `kind` of its own — so a
         // spawning template would smuggle code execution straight past the
@@ -428,6 +680,21 @@ impl RawConfig {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Deserialize each rule mapping into a [`RuleSpec`]. This is
+    /// where kind-specific validation fires: a rule that never
+    /// received a `kind` anywhere in its extends chain produces a
+    /// serde error here, referencing the offending rule's id.
+    /// Also where `extends_template:` instances expand against
+    /// the `templates:` block: the template body is cloned, its
+    /// `{{vars.<name>}}` placeholders substituted from the
+    /// instance's `vars:` map, and the instance's own
+    /// non-template fields field-merge on top.
+    #[allow(clippy::too_many_lines)]
+    fn finalize(self, catalog: Option<alint_core::KindCatalog<'_>>) -> Result<Config> {
+        self.reject_unsafe_templates(catalog)?;
         // An untrusted remote's `when` may read ordinary vars, but not one the
         // user's config interpolated from the environment; that set is final only
         // now, after every local config has merged.
@@ -441,6 +708,18 @@ impl RawConfig {
                     .map(|id| (id.to_string(), t))
             })
             .collect();
+        let template_sizes: std::collections::HashMap<&str, usize> = templates_by_id
+            .iter()
+            .map(|(id, template)| (id.as_str(), template_budget::size_of_template(template)))
+            .collect();
+        let mut budget = template_budget::Budget::default();
+        // Version 2: every reference resolves in its source's namespace and
+        // the plan is checked before any rule is built (design sections 8
+        // and 10).
+        let mut resolved = match self.surface {
+            v2::Surface::V2 => Some(v2::resolve(&self.v2)?),
+            v2::Surface::V1 => None,
+        };
 
         let mut rules = Vec::with_capacity(self.rules.len());
         for m in &self.rules {
@@ -448,16 +727,57 @@ impl RawConfig {
                 .get("id")
                 .and_then(|v| v.as_str())
                 .map_or_else(|| "<anonymous>".to_string(), str::to_string);
-            reject_remote_assembled_env_refs(m, &templates_by_id, &id_hint)?;
-            reject_untrusted_assembled_when(m, &templates_by_id, &id_hint, &self.env_vars)?;
-            reject_untrusted_env_instance_vars(m, &templates_by_id, &id_hint)?;
-            let mut expanded = expand_template(m, &templates_by_id)?;
+            reject_remote_assembled_env_refs(
+                m,
+                &templates_by_id,
+                &id_hint,
+                &self.field_source_names,
+            )?;
+            reject_untrusted_assembled_when(
+                m,
+                &templates_by_id,
+                &id_hint,
+                &self.env_vars,
+                &self.field_source_names,
+            )?;
+            reject_untrusted_env_instance_vars(
+                m,
+                &templates_by_id,
+                &id_hint,
+                &self.field_source_names,
+            )?;
+            // An unknown template's error quotes `extends_template:`, which may
+            // be read from the environment.
+            let masked_instance = masked_rule_mappings(m);
+            let budget_before = budget;
+            let templates = (&templates_by_id, &template_sizes);
+            let mut expanded = expand_template(m, templates, &mut budget).map_err(|error| {
+                redact_rule_error(error, masked_instance.as_deref(), &id_hint, |masked| {
+                    let mut budget = budget_before;
+                    expand_template(masked, templates, &mut budget).map(drop)
+                })
+            })?;
+            trust::name_field_sources(&mut expanded, &self.field_source_names);
+            // Which version 2 source wrote each field that names a relation.
+            let origins = v2::take_field_origins(&mut expanded);
+            if let Some(resolved) = &mut resolved {
+                resolved.resolve_rule(&id_hint, &expanded, &origins, &self.v2_sources)?;
+            }
+            // The rule's options show an inline `input:` relation as written.
+            v2::take_inline_input(&mut expanded);
             mark_sensitive_conditions(&mut expanded, &self.env_vars);
             expanded.remove(ENV_VARS_MARKER);
             // A nested-config rule is confined to its subtree here, on the effective
             // rule, so fields and the kind a root template contributes are re-rooted
             // and kind-checked too (not only the instance's own fields).
-            nested::apply_nested_scope(&mut expanded, catalog)?;
+            // Scoping quotes a field it rejects (an absolute `paths:`), so its
+            // error is redacted like the later steps' when that field may be secret.
+            let masked = masked_rule_mappings(&expanded);
+            nested::apply_nested_scope(&mut expanded, catalog).map_err(|error| {
+                redact_rule_error(error, masked.as_deref(), &id_hint, |masked| {
+                    nested::apply_nested_scope(&mut masked.clone(), catalog)
+                })
+            })?;
             // A source-local cap is not enough: an untrusted rule can instantiate
             // a fixer-bearing trusted template, and a trusted rule can instantiate
             // a template partly defined by an untrusted source. Carry one bit of
@@ -465,8 +785,12 @@ impl RawConfig {
             // Remove the private marker before RuleSpec deserialization so it never
             // leaks into the public DSL or runtime model.
             let untrusted_fix_source = take_untrusted_fix_source(&mut expanded);
-            let provenance = Provenance::read(&expanded);
+            let provenance = Provenance::read(&expanded, &self.field_source_names);
             expanded.remove(PROVENANCE_MARKER);
+            // Neither an extended source nor a nested config (whose rules carry
+            // the untrusted-fix marker) may spawn, so neither may have a fix
+            // write the configuration that can.
+            let extended_source = provenance.extended.is_some() || untrusted_fix_source;
             // A spawning rule runs whatever its fields say, so ALL of them must
             // come from the user's own config. An extended source cannot declare
             // a spawning kind or fix op (the per-source gates), but it could share
@@ -494,6 +818,9 @@ impl RawConfig {
                     ));
                 }
             }
+            if let Some(resolved) = &resolved {
+                resolved.judge_rule(&id_hint, provenance.extended.as_deref())?;
+            }
             if untrusted_fix_source {
                 demote_content_fixers_in_rule(&mut expanded, catalog);
                 // An untrusted rule may instantiate a TRUSTED template that promotes
@@ -503,23 +830,31 @@ impl RawConfig {
                 // op's own default tier.
                 strip_fix_promotions_in_rule(&mut expanded);
             }
-            rules.push(deserialize_effective_rule(expanded, catalog, &id_hint)?);
+            let mut spec = deserialize_effective_rule(expanded, catalog, &id_hint)?;
+            spec.set_extended_source(extended_source);
+            rules.push(spec);
         }
-        Ok(Config {
-            version: self.version.unwrap_or(0),
-            requires: effective_requirements(&self.compatibility),
-            extends: Vec::new(),
-            ignore: self.ignore,
-            respect_gitignore: self.respect_gitignore.unwrap_or(true),
-            vars: self.vars,
-            facts: self.facts,
-            rules,
-            fix_size_limit: self.fix_size_limit.unwrap_or(DEFAULT_FIX_SIZE_LIMIT),
-            nested_configs: self.nested_configs.unwrap_or(false),
-            allow_out_of_root: self.allow_out_of_root,
-            baseline: self.baseline,
-            compatibility: self.compatibility,
-        })
+        // Validate top-level `limits:` overrides against each limit's 1..=hard_cap bounds.
+        self.limits
+            .to_relation_limits()
+            .map_err(|error| Error::Other(error.to_string()))?;
+        Ok(Config::new(self.version.unwrap_or(0), rules)
+            .with_requires(effective_requirements(&self.compatibility))
+            .with_ignore(self.ignore)
+            .with_respect_gitignore(self.respect_gitignore.unwrap_or(true))
+            .with_vars(self.vars)
+            .with_facts(self.facts)
+            .with_fix_size_limit(self.fix_size_limit.unwrap_or(DEFAULT_FIX_SIZE_LIMIT))
+            .with_nested_configs(self.nested_configs.unwrap_or(false))
+            .with_limits(self.limits)
+            .with_allow_out_of_root(self.allow_out_of_root.unwrap_or_default())
+            .with_baseline(self.baseline)
+            .with_baseline_from_environment(self.baseline_from_environment)
+            .with_compatibility(self.compatibility)
+            .with_environment_values(self.environment_values)
+            .with_config_files(self.config_files)
+            .with_environment_config_files(self.environment_config_files)
+            .with_relation_plan(resolved.map(v2::Resolved::into_plan)))
     }
 }
 
@@ -528,40 +863,60 @@ fn deserialize_effective_rule(
     catalog: Option<alint_core::KindCatalog<'_>>,
     id_hint: &str,
 ) -> Result<alint_core::RuleSpec> {
-    let sensitive_configuration = expanded
-        .get(SENSITIVE_FIELDS_MARKER)
-        .and_then(yaml_serde::Value::as_mapping)
-        .is_some_and(|fields| !fields.is_empty())
-        || expanded
-            .get("sensitive")
-            .and_then(yaml_serde::Value::as_bool)
-            .unwrap_or(false);
-    validate_effective_rule_fields(&expanded, catalog, id_hint, None, None).map_err(|error| {
-        if sensitive_configuration {
-            if error.is_internal() {
-                Error::internal("<redacted>")
-            } else {
-                Error::rule_config(id_hint, "<redacted>")
-            }
-        } else {
-            error
-        }
-    })?;
-    expanded.remove(FIELD_SOURCES_MARKER);
-    let sensitive_fields = take_sensitive_fields(&mut expanded);
-    let mut spec: alint_core::RuleSpec =
-        yaml_serde::from_value(yaml_serde::Value::Mapping(expanded)).map_err(|error| {
-            if sensitive_configuration {
-                Error::rule_config(id_hint, "<redacted>")
-            } else {
+    let masked = masked_rule_mappings(&expanded);
+    let validate =
+        |mapping: &Mapping| validate_effective_rule_fields(mapping, catalog, id_hint, None, None);
+    validate(&expanded)
+        .map_err(|error| redact_rule_error(error, masked.as_deref(), id_hint, validate))?;
+    let deserialize = |mut mapping: Mapping| {
+        mapping.remove(FIELD_SOURCES_MARKER);
+        let sensitive_fields = take_sensitive_fields(&mut mapping);
+        crate::core_yaml::decode::<alint_core::RuleSpec>(ayaml::Value::Mapping(mapping))
+            .map(|spec| (spec, sensitive_fields))
+            .map_err(|error| {
                 Error::rule_config(
                     id_hint,
                     format!("could not deserialize merged rule: {error}"),
                 )
-            }
+            })
+    };
+    let (mut spec, sensitive_fields) =
+        deserialize(std::mem::take(&mut expanded)).map_err(|error| {
+            redact_rule_error(error, masked.as_deref(), id_hint, |masked| {
+                deserialize(masked.clone()).map(drop)
+            })
         })?;
     spec.set_sensitive_fields(sensitive_fields);
     Ok(spec)
+}
+
+/// Keep a configuration error of a rule with possibly secret values readable
+/// only when `rerun` on a masked copy ([`masked_rule_mappings`]) fails with the
+/// identical message, which therefore does not quote one of them; otherwise
+/// redact it. A rule without such values (`masked` is `None`) keeps every
+/// error.
+fn redact_rule_error(
+    error: Error,
+    masked: Option<&[Mapping]>,
+    id_hint: &str,
+    mut rerun: impl FnMut(&Mapping) -> Result<()>,
+) -> Error {
+    let Some(masked) = masked else {
+        return error;
+    };
+    let message = error.to_string();
+    if masked.iter().any(|masked| {
+        rerun(masked)
+            .err()
+            .is_some_and(|masked_error| masked_error.to_string() == message)
+    }) {
+        return error;
+    }
+    if error.is_internal() {
+        Error::internal(alint_core::REDACTED_CONFIGURATION_ERROR)
+    } else {
+        Error::rule_config(id_hint, alint_core::REDACTED_CONFIGURATION_ERROR)
+    }
 }
 
 fn effective_requirements(compatibility: &[ConfigCompatibility]) -> Option<ConfigRequirements> {
@@ -580,7 +935,11 @@ fn effective_requirements(compatibility: &[ConfigCompatibility]) -> Option<Confi
 /// instance's remaining keys on top.
 fn expand_template(
     rule: &Mapping,
-    templates_by_id: &std::collections::HashMap<String, &Mapping>,
+    (templates_by_id, template_sizes): (
+        &std::collections::HashMap<String, &Mapping>,
+        &std::collections::HashMap<&str, usize>,
+    ),
+    budget: &mut template_budget::Budget,
 ) -> Result<Mapping> {
     let Some(template_id) = rule
         .get("extends_template")
@@ -618,19 +977,46 @@ fn expand_template(
         .and_then(|value| value.as_mapping());
 
     let untrusted_fix_source = has_untrusted_fix_source(template) || has_untrusted_fix_source(rule);
+    // A template id read from the environment stays out of the attribution
+    // an error about a field the template supplies quotes. (`sensitive: true`
+    // leaves it shown: it names the rule's template, part of its identity.)
+    let template_source = if field_reads_environment(rule, "extends_template") {
+        "a template".to_string()
+    } else {
+        format!("template `{template_id}`")
+    };
+    let overrun = |overrun: template_budget::Overrun| {
+        Error::rule_config(&id_hint, overrun.message(&template_source))
+    };
+    // Every instance copies the template's body: charge the copy before it
+    // is made.
+    budget
+        .charge(
+            template_sizes
+                .get(template_id.as_str())
+                .copied()
+                .unwrap_or(0),
+        )
+        .map_err(overrun)?;
     let mut expanded = (*template).clone();
     mark_template_sensitive_fields(&mut expanded, template, env_vars);
-    mark_unattributed_field_sources(&mut expanded, &format!("template `{template_id}`"));
+    mark_unattributed_field_sources(&mut expanded, &template_source);
     let template_field_sources = expanded.remove(FIELD_SOURCES_MARKER);
     let template_provenance = expanded.remove(PROVENANCE_MARKER);
-    expanded = substitute_template_vars(expanded, &vars);
+    let template_origins = expanded.remove(v2::FIELD_ORIGINS_MARKER);
+    expanded = substitute_template_vars(expanded, &vars, budget).map_err(overrun)?;
     expanded.remove("id");
     if let Some(field_sources) = template_field_sources {
         expanded.insert(FIELD_SOURCES_MARKER.into(), field_sources);
     }
+    // A field the template supplies resolves in the template's source.
+    if let Some(origins) = template_origins {
+        expanded.insert(v2::FIELD_ORIGINS_MARKER.into(), origins);
+    }
 
     merge_field_sources(&mut expanded, rule);
     merge_sensitive_fields(&mut expanded, rule);
+    v2::merge_field_origins(&mut expanded, rule);
     for (k, v) in rule {
         let key = k.as_str().unwrap_or_default();
         if matches!(
@@ -641,6 +1027,7 @@ fn expand_template(
                 | PROVENANCE_MARKER
                 | FIELD_SOURCES_MARKER
                 | SENSITIVE_FIELDS_MARKER
+                | v2::FIELD_ORIGINS_MARKER
         ) {
             continue;
         }
@@ -655,8 +1042,8 @@ fn expand_template(
     }
     if untrusted_fix_source {
         expanded.insert(
-            yaml_serde::Value::from(UNTRUSTED_FIX_SOURCE_MARKER),
-            yaml_serde::Value::Bool(true),
+            ayaml::Value::from(UNTRUSTED_FIX_SOURCE_MARKER),
+            ayaml::Value::Bool(true),
         );
     }
     Ok(expanded)
@@ -669,7 +1056,24 @@ fn validate_effective_rule_fields(
     inherited_source: Option<&str>,
     nested_context: Option<(usize, &str)>,
 ) -> Result<()> {
-    let kind = mapping.get("kind").and_then(yaml_serde::Value::as_str);
+    let kind = mapping.get("kind").and_then(ayaml::Value::as_str);
+
+    // A rule nested under `require:` is instantiated per iteration from its
+    // mapping alone, with no version 2 plan to read a relation from.
+    if nested_context.is_some()
+        && let Some(kind) = kind.filter(|kind| !v2::reference_fields(kind).is_empty())
+    {
+        return Err(configured_field_error(
+            parent_id,
+            nested_context,
+            "kind",
+            format!(
+                "a `{kind}` rule reads a relation, which a rule nested under `require:` \
+                 cannot; declare it as a top-level rule"
+            ),
+            configured_source(mapping, "kind", inherited_source),
+        ));
+    }
 
     if nested_context.is_some() {
         for field in [
@@ -714,17 +1118,14 @@ fn validate_effective_rule_fields(
     }
 
     let nested_source = configured_source(mapping, "require", inherited_source);
-    if let Some(require) = mapping
-        .get("require")
-        .and_then(yaml_serde::Value::as_sequence)
-    {
+    if let Some(require) = mapping.get("require").and_then(ayaml::Value::as_sequence) {
         for (idx, value) in require.iter().enumerate() {
             let Some(nested) = value.as_mapping() else {
                 continue;
             };
             let nested_kind = nested
                 .get("kind")
-                .and_then(yaml_serde::Value::as_str)
+                .and_then(ayaml::Value::as_str)
                 .unwrap_or("<unknown>");
             validate_effective_rule_fields(
                 nested,
@@ -741,20 +1142,20 @@ fn validate_effective_rule_fields(
 fn configured_fields(mapping: &Mapping) -> alint_core::ConfiguredFields<'_> {
     let predicates = mapping
         .get("scope_filter")
-        .and_then(yaml_serde::Value::as_mapping);
+        .and_then(ayaml::Value::as_mapping);
     let fix_op = mapping
         .get("fix")
-        .and_then(yaml_serde::Value::as_mapping)
+        .and_then(ayaml::Value::as_mapping)
         .and_then(|fix| {
             fix.iter()
                 .find_map(|(op, options)| options.as_mapping().and_then(|_| op.as_str()))
         });
     alint_core::ConfiguredFields::new(fix_op)
-        .with_null_fix(mapping.get("fix").is_some_and(yaml_serde::Value::is_null))
+        .with_null_fix(mapping.get("fix").is_some_and(ayaml::Value::is_null))
         .with_null_scope_filter(
             mapping
                 .get("scope_filter")
-                .is_some_and(yaml_serde::Value::is_null),
+                .is_some_and(ayaml::Value::is_null),
         )
         .with(
             alint_core::ConfiguredField::Paths,
@@ -841,13 +1242,9 @@ fn instance_vars(rule: &Mapping) -> std::collections::HashMap<String, String> {
         .map(|m| {
             m.iter()
                 .filter_map(|(k, v)| match (k.as_str(), v) {
-                    (Some(key), yaml_serde::Value::String(s)) => Some((key.to_string(), s.clone())),
-                    (Some(key), yaml_serde::Value::Number(n)) => {
-                        Some((key.to_string(), n.to_string()))
-                    }
-                    (Some(key), yaml_serde::Value::Bool(b)) => {
-                        Some((key.to_string(), b.to_string()))
-                    }
+                    (Some(key), ayaml::Value::String(s)) => Some((key.to_string(), s.clone())),
+                    (Some(key), ayaml::Value::Number(n)) => Some((key.to_string(), n.to_string())),
+                    (Some(key), ayaml::Value::Bool(b)) => Some((key.to_string(), b.to_string())),
                     _ => None,
                 })
                 .collect()
@@ -869,35 +1266,38 @@ fn render_template_vars(s: &str, vars: &std::collections::HashMap<String, String
 
 /// Recursively walk a YAML mapping and substitute
 /// `{{vars.<name>}}` placeholders in every string value with
-/// the corresponding entry from `vars`. Unknown placeholders
-/// are preserved literally so a typo surfaces in the rule's
-/// error / output rather than silently blanking a field.
+/// the corresponding entry from `vars`, charging what each adds to
+/// `budget`. Unknown placeholders are preserved literally so a typo
+/// surfaces in the rule's error / output rather than silently
+/// blanking a field.
 fn substitute_template_vars(
     m: Mapping,
     vars: &std::collections::HashMap<String, String>,
-) -> Mapping {
+    budget: &mut template_budget::Budget,
+) -> std::result::Result<Mapping, template_budget::Overrun> {
     let mut out = Mapping::with_capacity(m.len());
     for (k, v) in m {
-        out.insert(k, substitute_template_vars_value(v, vars));
+        out.insert(k, substitute_template_vars_value(v, vars, budget)?);
     }
-    out
+    Ok(out)
 }
 
 fn substitute_template_vars_value(
-    value: yaml_serde::Value,
+    value: ayaml::Value,
     vars: &std::collections::HashMap<String, String>,
-) -> yaml_serde::Value {
-    use yaml_serde::Value;
-    match value {
-        Value::String(s) => Value::String(render_template_vars(&s, vars)),
+    budget: &mut template_budget::Budget,
+) -> std::result::Result<ayaml::Value, template_budget::Overrun> {
+    use ayaml::Value;
+    Ok(match value {
+        Value::String(s) => Value::String(budget.render(&s, vars)?),
         Value::Sequence(seq) => Value::Sequence(
             seq.into_iter()
-                .map(|v| substitute_template_vars_value(v, vars))
-                .collect(),
+                .map(|v| substitute_template_vars_value(v, vars, budget))
+                .collect::<std::result::Result<_, _>>()?,
         ),
-        Value::Mapping(inner) => Value::Mapping(substitute_template_vars(inner, vars)),
+        Value::Mapping(inner) => Value::Mapping(substitute_template_vars(inner, vars, budget)?),
         other => other,
-    }
+    })
 }
 
 /// Lookup used by config interpolation.
@@ -942,8 +1342,44 @@ impl ConfigSourceProvider for FilesystemConfigSource {
         path.canonicalize()
     }
 
+    /// Read a regular file of at most [`alint_core::MAX_STRUCTURED_BYTES`]. A
+    /// FIFO would block the read until a writer appears and a device such as
+    /// `/dev/zero` never ends, so anything but a regular file (after symlinks)
+    /// is refused before it is opened, and the read stops one byte past the
+    /// cap, so a file that grows meanwhile cannot make it unbounded.
     fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
-        fs::read_to_string(path)
+        use std::io::Read as _;
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        // A leading byte order mark does not count, as in [`config_text`].
+        let cap = alint_core::MAX_STRUCTURED_BYTES + '\u{feff}'.len_utf8();
+        if meta.len() > cap as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                config_too_large_message(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(cap as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                config_too_large_message(),
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
     }
 
     fn yaml_files(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -977,13 +1413,33 @@ pub enum RemotePolicy {
     Deny,
 }
 
+/// Whether the top-level config may set `allow_out_of_root:` for this load.
+///
+/// `Deny` is for a config the user does not trust (`--untrusted`, a language
+/// server workspace that is not trusted, a policy test): the key lets a config
+/// read and write outside the repository and name an `extends:` anywhere, so
+/// a top-level config or `.alint.d` fragment that grants anything fails to
+/// load, before its `extends:` resolves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutOfRootPolicy {
+    #[default]
+    Allow,
+    Deny,
+}
+
 /// Configuration for [`load_with`].
 ///
 /// Defaults retain normal production behavior. Policy runners can inject
 /// deterministic environment and package-source providers, deny remote
 /// resolution before cache access, and point nested-config discovery at a
 /// separate repository root.
+///
+/// Built with [`LoadOptions::default`], [`LoadOptions::with_catalog`] or
+/// [`LoadOptions::with_cache`] and the setters, so a later field is an
+/// addition rather than a breaking change. The fields stay public, to read
+/// and to assign.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LoadOptions<'catalog> {
     /// Rule-kind and fix-operation capability inventory. Production callers
     /// should always inject the registry they will use to build the config.
@@ -999,9 +1455,16 @@ pub struct LoadOptions<'catalog> {
     pub config_source: std::sync::Arc<dyn ConfigSourceProvider>,
     /// HTTPS policy checked before cache construction or fetch.
     pub remote_policy: RemotePolicy,
+    /// Whether the top-level config may set `allow_out_of_root:`.
+    pub out_of_root_policy: OutOfRootPolicy,
     /// Repository root used by nested-config discovery. When absent, the
     /// top-level config directory remains the repository root.
     pub repository_root: Option<PathBuf>,
+    /// Whether nested-config discovery reads the user's global Git excludes
+    /// file (and the global Git configuration that can name one), as a
+    /// check's walk does. A policy runner turns it off, as its own walk does,
+    /// so the host's Git setup cannot hide a nested config from a test.
+    pub global_git_excludes: bool,
 }
 
 impl Default for LoadOptions<'_> {
@@ -1013,7 +1476,12 @@ impl Default for LoadOptions<'_> {
             environment: std::sync::Arc::new(HostEnvironment),
             config_source: std::sync::Arc::new(FilesystemConfigSource),
             remote_policy: RemotePolicy::Allow,
+            out_of_root_policy: OutOfRootPolicy::Allow,
             repository_root: None,
+            // This crate's unit tests read no host's global excludes file
+            // (CONTRIBUTING.md), as `alint_core`'s run Git without the host's
+            // configuration.
+            global_git_excludes: !cfg!(test),
         }
     }
 }
@@ -1043,13 +1511,126 @@ impl<'catalog> LoadOptions<'catalog> {
         self.cache = Some(cache);
         self
     }
+
+    /// Sets [`Self::kind_catalog`].
+    #[must_use]
+    pub fn with_kind_catalog(
+        mut self,
+        kind_catalog: Option<alint_core::KindCatalog<'catalog>>,
+    ) -> Self {
+        self.kind_catalog = kind_catalog;
+        self
+    }
+
+    /// Sets [`Self::fetcher`].
+    #[must_use]
+    pub fn with_fetcher(mut self, fetcher: Option<extends::Fetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
+    }
+
+    /// Sets [`Self::environment`].
+    #[must_use]
+    pub fn with_environment(
+        mut self,
+        environment: std::sync::Arc<dyn EnvironmentProvider>,
+    ) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    /// Sets [`Self::config_source`].
+    #[must_use]
+    pub fn with_config_source(
+        mut self,
+        config_source: std::sync::Arc<dyn ConfigSourceProvider>,
+    ) -> Self {
+        self.config_source = config_source;
+        self
+    }
+
+    /// Sets [`Self::remote_policy`].
+    #[must_use]
+    pub fn with_remote_policy(mut self, remote_policy: RemotePolicy) -> Self {
+        self.remote_policy = remote_policy;
+        self
+    }
+
+    /// Sets [`Self::out_of_root_policy`].
+    #[must_use]
+    pub fn with_out_of_root_policy(mut self, out_of_root_policy: OutOfRootPolicy) -> Self {
+        self.out_of_root_policy = out_of_root_policy;
+        self
+    }
+
+    /// Sets [`Self::repository_root`].
+    #[must_use]
+    pub fn with_repository_root(mut self, repository_root: Option<PathBuf>) -> Self {
+        self.repository_root = repository_root;
+        self
+    }
+
+    /// Sets [`Self::global_git_excludes`].
+    #[must_use]
+    pub fn with_global_git_excludes(mut self, global_git_excludes: bool) -> Self {
+        self.global_git_excludes = global_git_excludes;
+        self
+    }
+}
+
+/// The types alint-dsl seals, as a crate that depends on it sees them
+/// (ADR-0046 decision 6).
+///
+/// The first block must compile: it uses the constructor, a setter and a
+/// field. The second must fail to compile: it does the same with a functional
+/// record update, which a sealed struct refuses. With the first block
+/// compiling, the seal is the only reason the second can fail, so a second
+/// block that compiles means the type lost `#[non_exhaustive]`.
+///
+/// ```
+/// let mut options = alint_dsl::LoadOptions::default().with_global_git_excludes(false);
+/// options.remote_policy = alint_dsl::RemotePolicy::Deny;
+/// ```
+///
+/// ```compile_fail
+/// let _ = alint_dsl::LoadOptions {
+///     global_git_excludes: false,
+///     ..alint_dsl::LoadOptions::default()
+/// };
+/// ```
+#[cfg(doctest)]
+pub struct SealedTypes;
+
+/// The refusal of a config larger than [`alint_core::MAX_STRUCTURED_BYTES`],
+/// in the words of a structured data file's.
+fn config_too_large_message() -> String {
+    format!(
+        "input exceeds the maximum supported size for a structured document ({} bytes)",
+        alint_core::MAX_STRUCTURED_BYTES
+    )
+}
+
+/// The YAML text of a config: `contents` without one leading byte order mark,
+/// which ayaml reads as content before a `---` or `%YAML` (data files drop it
+/// too), and refused, naming `source`, past the size every YAML document is
+/// held to.
+pub(crate) fn config_text<'c>(contents: &'c str, source: &str) -> Result<&'c str> {
+    let text = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    if text.len() > alint_core::MAX_STRUCTURED_BYTES {
+        return Err(Error::Other(format!(
+            "{source}: {}",
+            config_too_large_message()
+        )));
+    }
+    Ok(text)
 }
 
 pub fn parse(yaml: &str) -> Result<Config> {
-    // Guard the deep-flow bomb before `yaml_serde`/libyaml-rs processes it
-    // super-linearly, same as `load()` / the remote+bundled `extends:` bodies. This
-    // is a public entry point, so an external caller's untrusted YAML must be as
-    // safe here as through the file loader.
+    let yaml = config_text(yaml, "<inline>")?;
+    // Guard the deep-flow and alias bombs before the parser sees them, same as
+    // `load()` / the remote+bundled `extends:` bodies. This is a public entry
+    // point, so an external caller's untrusted YAML must be as safe here as
+    // through the file loader.
     let yaml_guards = alint_core::yaml_depth::scan_guards(yaml);
     if !yaml_guards.flow_within_limit() {
         return Err(Error::Other(format!(
@@ -1062,15 +1643,24 @@ pub fn parse(yaml: &str) -> Result<Config> {
             "YAML alias expansion exceeds the maximum supported size".to_string(),
         ));
     }
-    let mut config: Config = match yaml_serde::from_str(yaml) {
+    // A string's config must be version 1 (design section 3 item 6). One that
+    // decodes with a `version:` other than 2 and no `extends:` (so no alias) is;
+    // any other is dispatched first, so `version: 2` or a v2-only key is
+    // reported as such rather than as a decode error.
+    let decoded: std::result::Result<Config, _> = loader::decode_text(yaml);
+    if !decoded
+        .as_ref()
+        .is_ok_and(|config| config.version != v2::VERSION && config.extends.is_empty())
+    {
+        let origin = v2::Origin::new(alint_core::ConfigSourceClass::Inline, "<inline>");
+        let document = v2::read_document(yaml, &origin)?;
+        v2::dispatch(document.as_ref(), yaml, &origin)?;
+    }
+    let mut config = match decoded {
         Ok(config) => config,
         Err(parse_error) => {
-            if let Err(error @ Error::Other(_)) =
-                loader::reject_nonliteral_requirement(yaml, "<inline>")
-            {
-                return Err(error);
-            }
-            return Err(Error::Yaml(parse_error));
+            return Err(loader::nonliteral_requirement_after_error(yaml, "<inline>")
+                .unwrap_or(Error::Yaml(parse_error)));
         }
     };
     if config.requires.is_some() {
@@ -1085,10 +1675,8 @@ pub fn parse(yaml: &str) -> Result<Config> {
     }
     if !Config::supports_version(config.version) {
         return Err(Error::Other(format!(
-            "<inline>: unsupported config version {} (this build supports {} through {})",
-            config.version,
-            Config::MIN_SUPPORTED_VERSION,
-            Config::CURRENT_VERSION
+            "<inline>: {}",
+            v2::unsupported_version(config.version)
         )));
     }
     let running_version = RunningVersion::current();
@@ -1107,7 +1695,7 @@ pub fn parse(yaml: &str) -> Result<Config> {
         requires_alint: config.requires.map(|requirements| requirements.alint),
         consumer_version: None,
     });
-    validate(&config)?;
+    validate(&config, v2::Surface::V1)?;
     Ok(config)
 }
 
@@ -1118,10 +1706,11 @@ pub fn parse(yaml: &str) -> Result<Config> {
 /// ruleset (unknown ids are almost always typos worth catching at
 /// load time).
 pub(crate) fn apply_rule_filter(
-    rules: Vec<yaml_serde::Mapping>,
+    rules: Vec<ayaml::Mapping>,
     entry: &alint_core::ExtendsEntry,
     source_display: &str,
-) -> Result<Vec<yaml_serde::Mapping>> {
+    redact_filter: bool,
+) -> Result<Vec<ayaml::Mapping>> {
     if entry.only().is_some() && entry.except().is_some() {
         return Err(Error::Other(format!(
             "`extends:` entry {source_display:?}: `only:` and `except:` are mutually exclusive"
@@ -1150,6 +1739,13 @@ pub(crate) fn apply_rule_filter(
         .filter(|id| !available.contains(*id))
         .collect();
     if !unknown.is_empty() {
+        if redact_filter {
+            return Err(Error::Other(format!(
+                "`extends:` entry {source_display:?}: {} references unknown rule id(s) {}",
+                mode.field_name(),
+                alint_core::CONFIGURATION_MASK,
+            )));
+        }
         let mut known: Vec<&String> = available.iter().collect();
         known.sort();
         return Err(Error::Other(format!(
@@ -1192,192 +1788,12 @@ impl FilterMode {
     }
 }
 
-/// Merge `b` into `a`, with `b` winning on conflicts.
-///
-/// Semantics:
-/// - `rules` dedupe by id; rule mappings are **field-merged**,
-///   not replaced — `b`'s keys override `a`'s keys individually.
-///   So a child that specifies `{id: X, level: off}` over a
-///   parent `{id: X, kind: file_exists, paths: README.md, level:
-///   error}` yields a merged rule with kind + paths still set
-///   and level overridden. Ordering: `a`'s entries first (in
-///   order they first appear), then `b`'s new entries.
-/// - `facts` dedupe by id; `b`'s entry replaces `a`'s wholesale
-///   (fact kinds are a discriminated union — field-merging
-///   `any_file_exists` with `all_files_exist` would produce an
-///   invalid fact).
-/// - `vars` merged as a map; `b`'s values override.
-/// - `ignore` concatenated `a` then `b`.
-/// - `version`, `respect_gitignore`, `fix_size_limit` and
-///   `nested_configs` take `b`'s value when `b` sets it, else keep
-///   `a`'s (defaults are applied once, in `finalize`). An
-///   `extends:`'d config's values are dropped before the merge
-///   ([`RawConfig::drop_top_level_settings`]).
-/// - `extends` is always left empty on the merged result;
-///   resolved already.
-fn extend_compatibility(
-    target: &mut Vec<ConfigCompatibility>,
-    incoming: impl IntoIterator<Item = ConfigCompatibility>,
-) {
-    for record in incoming {
-        if !target.contains(&record) {
-            target.push(record);
-        }
-    }
-}
-
-fn merged_compatibility(
-    mut current: Vec<ConfigCompatibility>,
-    incoming: Vec<ConfigCompatibility>,
-) -> Vec<ConfigCompatibility> {
-    extend_compatibility(&mut current, incoming);
-    current
-}
-
-pub(crate) fn merge(a: RawConfig, b: RawConfig) -> RawConfig {
-    let version = b.version.or(a.version);
-    let respect_gitignore = b.respect_gitignore.or(a.respect_gitignore);
-    let fix_size_limit = b.fix_size_limit.or(a.fix_size_limit);
-    let nested_configs = b.nested_configs.or(a.nested_configs);
-    // `allow_out_of_root` is top-level-only: `b` (the later / child
-    // config) wins when it sets a non-default value; an inherited
-    // (`a`-side) value only survives if the child is silent. Extended
-    // rulesets are rejected upstream (`reject_allow_out_of_root_in`),
-    // so in practice only the user's top-level config carries a
-    // non-default value here.
-    let allow_out_of_root = if b.allow_out_of_root.is_confined() {
-        a.allow_out_of_root
-    } else {
-        b.allow_out_of_root
-    };
-    // `baseline:` is top-level-only (an `extends:`'d value is rejected upstream
-    // by `reject_baseline_in`); the later (child) config wins when it sets one.
-    let baseline = b.baseline.or(a.baseline);
-
-    let mut ignore = a.ignore;
-    ignore.extend(b.ignore);
-
-    // The env-derived mark follows the value that wins: `b` overriding a name
-    // with a literal clears it, with an interpolated value sets it.
-    let mut env_vars = a.env_vars;
-    for name in b.vars.keys() {
-        match b.env_vars.get(name) {
-            Some(raw) => env_vars.insert(name.clone(), raw.clone()),
-            None => env_vars.remove(name),
-        };
-    }
-    let mut vars = a.vars;
-    vars.extend(b.vars);
-    let mut untrusted_when_var_reads = a.untrusted_when_var_reads;
-    untrusted_when_var_reads.extend(b.untrusted_when_var_reads);
-    let compatibility = merged_compatibility(a.compatibility, b.compatibility);
-
-    let mut facts_by_id: std::collections::BTreeMap<String, FactSpec> =
-        std::collections::BTreeMap::new();
-    let mut fact_order: Vec<String> = Vec::new();
-    for f in a.facts.into_iter().chain(b.facts) {
-        if !facts_by_id.contains_key(&f.id) {
-            fact_order.push(f.id.clone());
-        }
-        facts_by_id.insert(f.id.clone(), f);
-    }
-    let facts: Vec<FactSpec> = fact_order
-        .into_iter()
-        .map(|id| facts_by_id.remove(&id).unwrap())
-        .collect();
-
-    // Templates merge by id, same shape as rules — later wins
-    // on field-level conflict. A child config can replace an
-    // upstream template's body wholesale by re-defining the id.
-    let mut templates_by_id: std::collections::BTreeMap<String, Mapping> =
-        std::collections::BTreeMap::new();
-    let mut template_order: Vec<String> = Vec::new();
-    let mut template_orphans: Vec<Mapping> = Vec::new();
-    for m in a.templates.into_iter().chain(b.templates) {
-        let Some(id) = m.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
-            template_orphans.push(m);
-            continue;
-        };
-        if let Some(existing) = templates_by_id.get_mut(&id) {
-            merge_mapping_fields(existing, m);
-        } else {
-            template_order.push(id.clone());
-            templates_by_id.insert(id, m);
-        }
-    }
-    let mut templates: Vec<Mapping> = template_order
-        .into_iter()
-        .map(|id| templates_by_id.remove(&id).unwrap())
-        .collect();
-    templates.extend(template_orphans);
-
-    // Rules: field-merge mappings by id. Rules without an id key
-    // can't participate in merge and are passed through unchanged
-    // (the final `finalize` step will reject them — RuleSpec
-    // requires `id`).
-    let mut rules_by_id: std::collections::BTreeMap<String, Mapping> =
-        std::collections::BTreeMap::new();
-    let mut rule_order: Vec<String> = Vec::new();
-    let mut orphans: Vec<Mapping> = Vec::new();
-    for m in a.rules.into_iter().chain(b.rules) {
-        let Some(id) = m.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
-            orphans.push(m);
-            continue;
-        };
-        if let Some(existing) = rules_by_id.get_mut(&id) {
-            // Field-merge: b's keys overwrite a's at the top
-            // level of the rule mapping. Nested structures (e.g.
-            // a `fix:` block or `paths:` include/exclude pair)
-            // are replaced wholesale, which matches user
-            // expectation — overriding `fix.file_create.content`
-            // alone would be too surprising.
-            merge_mapping_fields(existing, m);
-        } else {
-            rule_order.push(id.clone());
-            rules_by_id.insert(id, m);
-        }
-    }
-    let mut rules: Vec<Mapping> = rule_order
-        .into_iter()
-        .map(|id| rules_by_id.remove(&id).unwrap())
-        .collect();
-    rules.extend(orphans);
-
-    // `trusted_extends:` is top-level-only -- consumed at is_top before any merge,
-    // and rejected from an extended / nested source. Concatenate defensively so a
-    // stray non-empty value still survives to the per-source rejection upstream.
-    let mut trusted_extends = a.trusted_extends;
-    trusted_extends.extend(b.trusted_extends);
-
-    RawConfig {
-        version,
-        requires: None,
-        extends: Vec::new(),
-        ignore,
-        respect_gitignore,
-        vars,
-        facts,
-        templates,
-        rules,
-        fix_size_limit,
-        nested_configs,
-        allow_out_of_root,
-        baseline,
-        trusted_extends,
-        env_vars,
-        untrusted_when_var_reads,
-        compatibility,
-    }
-}
-
-fn validate(config: &Config) -> Result<()> {
-    if !Config::supports_version(config.version) {
-        return Err(Error::Other(format!(
-            "unsupported config version {} (this build supports {} through {})",
-            config.version,
-            Config::MIN_SUPPORTED_VERSION,
-            Config::CURRENT_VERSION,
-        )));
+/// `surface`: the language the top-level config was decoded as; version 2
+/// is valid only when it is version 2's.
+fn validate(config: &Config, surface: v2::Surface) -> Result<()> {
+    let experimental = surface == v2::Surface::V2 && config.version == v2::VERSION;
+    if !Config::supports_version(config.version) && !experimental {
+        return Err(Error::Other(v2::unsupported_version(config.version)));
     }
     let mut seen = std::collections::HashSet::new();
     for rule in &config.rules {
@@ -1385,6 +1801,10 @@ fn validate(config: &Config) -> Result<()> {
             return Err(Error::rule_config(&rule.id, "duplicate rule id in config"));
         }
     }
+    config
+        .limits
+        .to_relation_limits()
+        .map_err(|error| Error::Other(error.to_string()))?;
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::fixers::DirCreateFixer;
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Options {
     /// If true, only a directory directly at the repository root satisfies the
@@ -16,7 +16,8 @@ struct Options {
     #[serde(default)]
     root_only: bool,
     /// Restrict matches to directories that contain at least one git-tracked
-    /// file. Repository unavailability is an analysis failure when enabled.
+    /// file, including one that only an ignore file hides from the walk.
+    /// Repository unavailability is an analysis failure when enabled.
     /// Default `false`.
     #[serde(default)]
     git_tracked_only: bool,
@@ -66,12 +67,35 @@ impl Rule for DirExistsRule {
         true
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&std::path::Path),
+    ) {
+        let manifest_sensitive = self.scope.sensitive_manifest_sources().next().is_some();
+        for path in self.scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        for entry in self.scope.candidate_dirs(ctx.index) {
+            if self.root_only && crate::is_nested(&entry.path) {
+                continue;
+            }
+            if self.scope.matches(&entry.path, ctx.index) {
+                visit(&entry.path);
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         // v0.9.11: when `git_tracked_only` is set the engine
         // hands us a pre-filtered `ctx.index` (dir_aware mode);
         // the per-entry `dir_has_tracked_files` check that lived
         // here is now subsumed by the engine narrowing.
-        let found = ctx.index.dirs().any(|entry| {
+        let found = self.scope.candidate_dirs(ctx.index).any(|entry| {
             // `root_only`: only a directory directly at the repo root counts.
             if self.root_only && crate::is_nested(&entry.path) {
                 return false;
@@ -145,7 +169,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "dir_exists requires a `paths` field",
         ));
     };
-    let opts: Options = spec.deserialize_options()?;
+    let opts: Options = spec.deserialize_options_or_default()?;
     // The only supported fix op is `dir_create`, which creates the required
     // directory -- so `paths` must name ONE literal directory (a glob or multiple
     // patterns is ambiguous: which directory would we create?).
@@ -155,8 +179,9 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             let dir = single_literal_dir(paths).ok_or_else(|| {
                 Error::rule_config(
                     &spec.id,
-                    "dir_create requires `paths` to be a single literal directory \
-                 (no glob metacharacters, no `..`)",
+                    "dir_create requires `paths` to be a single literal directory in \
+                 normal form, like `docs/adr` (no glob metacharacters, no `.` or `..`, no \
+                 leading, trailing or doubled `/`)",
                 )
             })?;
             // Reject combos an EMPTY directory can never satisfy, else `check` tags
@@ -176,7 +201,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
                     format!(
                         "dir_create with `root_only` requires a root-level (single-component) \
                      directory; {} is nested and could never satisfy the rule",
-                        dir.display()
+                        crate::slash(&dir)
                     ),
                 ));
             }
@@ -209,17 +234,28 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
 }
 
 /// The single, literal directory `paths` names, or `None` if it is a glob,
-/// multiple patterns, or contains a `..` component -- any of which makes
-/// "the directory to create" ambiguous or out-of-tree, so `dir_create` rejects it.
+/// multiple patterns, or not in normal form -- any of which makes "the
+/// directory to create" ambiguous, out-of-tree or unmatchable, so `dir_create`
+/// rejects it. The rule matches `paths` against the walk's `docs/adr`, so
+/// `docs/`, `./docs` or `docs//adr` would never match the directory the fix
+/// creates, and `..` or an absolute path leaves the tree.
 fn single_literal_dir(paths: &PathsSpec) -> Option<std::path::PathBuf> {
     let PathsSpec::Single(s) = paths else {
         return None;
     };
     // Escapes resolved (a `\` is a glob escape on non-Windows); `None` for a
     // real glob.
-    let p = std::path::PathBuf::from(alint_core::template::literal_glob_path(s)?);
-    if p.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+    let literal = alint_core::template::literal_glob_path(s)?;
+    let p = std::path::PathBuf::from(&literal);
+    // `components()` hides a trailing or doubled separator and an inner `.`,
+    // so split the text too. An empty segment is a leading, trailing or
+    // doubled separator.
+    if literal
+        .split(std::path::is_separator)
+        .any(|segment| matches!(segment, "" | "." | ".."))
+        || !p
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
     {
         return None;
     }
@@ -412,6 +448,22 @@ scope_filter:
             let err = build(&spec).unwrap_err().to_string();
             assert!(
                 err.contains("single literal"),
+                "{paths} must be rejected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_rejects_dir_create_on_a_directory_not_in_normal_form() {
+        // The rule matches `paths` against the walk's `docs/adr`, so these never
+        // match the directory `dir_create` makes and the fix never converges.
+        for paths in ["docs/", "./docs", "docs//adr", "docs/./adr", "/docs"] {
+            let spec = spec_yaml(&format!(
+                "id: t\nkind: dir_exists\npaths: \"{paths}\"\nlevel: error\nfix:\n  dir_create: {{}}\n",
+            ));
+            let err = build(&spec).unwrap_err().to_string();
+            assert!(
+                err.contains("normal form"),
                 "{paths} must be rejected: {err}"
             );
         }

@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 #
 # alint config for vercel/turborepo — re-analysed at snapshot 2.9.15-canary.8
 # against alint v0.11 capabilities (was v0.9.17 in the prior example dir).

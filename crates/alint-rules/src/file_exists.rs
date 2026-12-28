@@ -10,14 +10,15 @@ use serde::Deserialize;
 
 use crate::fixers::FileCreateFixer;
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Options {
     /// If true, only files directly at the repository root satisfy the rule.
     #[serde(default)]
     root_only: bool,
     /// Restrict matches to files tracked in git's index: entries present in the
-    /// walked tree but not in `git ls-files` are skipped. Repository
+    /// walked tree but not in `git ls-files` are skipped, and a tracked file
+    /// that only an ignore file hides from the walk is seen. Repository
     /// unavailability is an analysis failure when enabled. Default `false`.
     #[serde(default)]
     git_tracked_only: bool,
@@ -34,6 +35,61 @@ struct Options {
 
 crate::options_schema_for!(Options);
 
+/// Literal path targets for [`FileExistsRule`]: avoids a `Vec<PathBuf>` heap
+/// allocation on the common single-pattern nested shape (`{path}/README.md`, #620).
+#[derive(Debug)]
+enum LiteralPaths {
+    Single(PathBuf),
+    Many(Vec<PathBuf>),
+}
+
+impl LiteralPaths {
+    fn as_slice(&self) -> &[PathBuf] {
+        match self {
+            Self::Single(path) => std::slice::from_ref(path),
+            Self::Many(paths) => paths.as_slice(),
+        }
+    }
+}
+
+/// Stored patterns for diagnostic messages, avoiding a `Vec<String>` allocation
+/// on the common `PathsSpec::Single` shape (#620).
+#[derive(Debug)]
+enum StoredPatterns {
+    Single(String),
+    Many(Vec<String>),
+}
+
+impl StoredPatterns {
+    fn from_spec(spec: &PathsSpec) -> Self {
+        match spec {
+            PathsSpec::Single(s) => Self::Single(s.clone()),
+            PathsSpec::Many(v) => match v.as_slice() {
+                [only] => Self::Single(only.clone()),
+                _ => Self::Many(v.clone()),
+            },
+            PathsSpec::IncludeExclude { include, .. } => match include.as_slice() {
+                [only] => Self::Single(only.clone()),
+                _ => Self::Many(include.clone()),
+            },
+        }
+    }
+
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::Single(s) => std::slice::from_ref(s),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Single(s) => s.clone(),
+            Self::Many(v) => v.join(", "),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FileExistsRule {
     id: String,
@@ -41,10 +97,9 @@ pub struct FileExistsRule {
     policy_url: Option<String>,
     message: Option<String>,
     scope: Scope,
-    patterns: Vec<String>,
+    patterns: StoredPatterns,
     /// `Some(paths)` when every entry in `patterns` is a literal
-    /// path (no glob metacharacters, no `!` excludes) and the
-    /// rule does not opt into `git_tracked_only`. The fast path
+    /// path (no glob metacharacters, no `!` excludes). The fast path
     /// uses these to do O(1) `FileIndex::contains_file` lookups
     /// instead of iterating every entry through
     /// `Scope::matches`. At 1M files in a 5,000-package
@@ -52,7 +107,7 @@ pub struct FileExistsRule {
     /// `file_exists` per directory; without this short-circuit
     /// each one is an O(N) scan and the fan-out becomes
     /// O(D × N). With it, they collapse to O(D) lookups.
-    literal_paths: Option<Vec<PathBuf>>,
+    literal_paths: Option<LiteralPaths>,
     root_only: bool,
     /// When `true`, only consider walked entries that are also
     /// in Git's index. The engine derives this dependency from
@@ -80,19 +135,9 @@ fn literal_path(pattern: &str) -> Option<PathBuf> {
     alint_core::template::literal_glob_path(pattern).map(PathBuf::from)
 }
 
-/// True iff `paths` is a flat list (single string or `Many`)
-/// with no excludes - `IncludeExclude` form is excluded since
-/// the fast path can't honour excludes by hash lookup alone.
-fn paths_spec_has_no_excludes(spec: &PathsSpec) -> bool {
-    match spec {
-        PathsSpec::Single(_) | PathsSpec::Many(_) => true,
-        PathsSpec::IncludeExclude { exclude, .. } => exclude.is_empty(),
-    }
-}
-
 impl FileExistsRule {
     fn describe_patterns(&self) -> String {
-        self.patterns.join(", ")
+        self.patterns.describe()
     }
 }
 
@@ -124,6 +169,17 @@ impl Rule for FileExistsRule {
         false
     }
 
+    fn sees_path_past_walk(&self, path: &Path) -> bool {
+        // The pitfall #18 stat below, which finds a literal the walk left out.
+        self.respect_gitignore == Some(false)
+            && self.literal_paths.as_ref().is_some_and(|literals| {
+                literals.as_slice().iter().any(|p| {
+                    !(self.root_only && literal_is_nested(p))
+                        && crate::pathsafe::normalize_confined(p).as_deref() == Some(path)
+                })
+            })
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let found = if let Some(literals) = self.literal_paths.as_ref() {
             // Fast path: each pattern is a literal relative
@@ -139,7 +195,7 @@ impl Rule for FileExistsRule {
             // Direct stat is O(1) per literal regardless of tree
             // size, so the cost is bounded.
             let bypass_walker_for_ignored = self.respect_gitignore == Some(false);
-            literals.iter().any(|p| {
+            literals.as_slice().iter().any(|p| {
                 if self.root_only && literal_is_nested(p) {
                     return false;
                 }
@@ -179,7 +235,7 @@ impl Rule for FileExistsRule {
             // per-entry `is_git_tracked` check that lived here
             // pre-v0.9.11 is no longer needed — `ctx.index.files()`
             // already iterates only tracked files.
-            ctx.index.files().any(|entry| {
+            self.scope.candidate_files(ctx.index).any(|entry| {
                 if self.root_only && entry.path.components().count() != 1 {
                     return false;
                 }
@@ -258,32 +314,41 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "file_exists requires a `paths` field",
         ));
     };
-    let patterns = patterns_of(paths);
+    let patterns = StoredPatterns::from_spec(paths);
     let scope = Scope::from_paths_spec(paths)?;
     // Propagate (not swallow) the deserialize error so a typo'd / unknown
     // option fails loudly, like every other rule kind. `root_only` is
-    // `#[serde(default)]`, so an option-less spec still deserializes fine.
-    let opts: Options = spec.deserialize_options()?;
-    // The fast path needs every pattern to be a plain relative
-    // path (no glob metacharacters, no `!` exclude). v0.9.11:
-    // `git_tracked_only` no longer disqualifies the fast path
-    // — the engine routes the rule to a tracked-files-only
-    // pre-filtered index, so `FileIndex::contains_file` against
-    // that index naturally returns true iff the literal is BOTH
-    // present AND tracked. When all preconditions hold,
-    // `literal_paths` carries the parsed `PathBuf`s ready for
-    // `FileIndex::contains_file` lookup at evaluate time.
-    let literal_paths = if paths_spec_has_no_excludes(paths) {
-        patterns.iter().map(|p| literal_path(p)).collect()
-    } else {
-        None
+    // `#[serde(default)]`, so an option-less spec still deserializes fine
+    // (skipping `Mapping` clone + Serde when `extra` is empty, #620).
+    let opts: Options = spec.deserialize_options_or_default()?;
+    let literal_paths = match paths {
+        PathsSpec::Single(s) => literal_path(s).map(LiteralPaths::Single),
+        PathsSpec::Many(v) => match v.as_slice() {
+            [only] => literal_path(only).map(LiteralPaths::Single),
+            _ => v
+                .iter()
+                .map(|p| literal_path(p))
+                .collect::<Option<Vec<_>>>()
+                .map(LiteralPaths::Many),
+        },
+        PathsSpec::IncludeExclude { include, exclude } if exclude.is_empty() => {
+            match include.as_slice() {
+                [only] => literal_path(only).map(LiteralPaths::Single),
+                _ => include
+                    .iter()
+                    .map(|p| literal_path(p))
+                    .collect::<Option<Vec<_>>>()
+                    .map(LiteralPaths::Many),
+            }
+        }
+        PathsSpec::IncludeExclude { .. } => None,
     };
     let fixer = match &spec.fix {
         Some(FixSpec::FileCreate { file_create: cfg }) => {
             let target = cfg
                 .path
                 .clone()
-                .or_else(|| first_literal_path(&patterns))
+                .or_else(|| first_literal_path(patterns.as_slice()))
                 .ok_or_else(|| {
                     Error::rule_config(
                         &spec.id,
@@ -342,12 +407,9 @@ fn first_literal_path(patterns: &[String]) -> Option<PathBuf> {
     patterns.iter().find_map(|p| literal_path(p))
 }
 
+#[cfg(test)]
 fn patterns_of(spec: &PathsSpec) -> Vec<String> {
-    match spec {
-        PathsSpec::Single(s) => vec![s.clone()],
-        PathsSpec::Many(v) => v.clone(),
-        PathsSpec::IncludeExclude { include, .. } => include.clone(),
-    }
+    StoredPatterns::from_spec(spec).as_slice().to_vec()
 }
 
 #[cfg(test)]
@@ -494,6 +556,39 @@ mod tests {
             .evaluate(&ctx(Path::new("/fake"), &idx_only_nested))
             .unwrap();
         assert_eq!(v.len(), 1, "nested match shouldn't satisfy root_only");
+    }
+
+    #[test]
+    fn sees_past_the_walk_only_for_a_literal_with_respect_gitignore_false() {
+        // `fix --dry-run` trusts the rule's own stat for exactly the paths it
+        // makes: a literal (normalized), with `respect_gitignore: false`, and
+        // not one `root_only` reads as nested (`evaluate` counts the `./` too).
+        let rule = |extra: &str| {
+            build(&spec_yaml(&format!(
+                "id: t\nkind: file_exists\npaths: [\"./.bazelversion\", \".nvmrc\", \"pkg/x\"]\n\
+                 level: error\n{extra}"
+            )))
+            .unwrap()
+        };
+        let stats = rule("respect_gitignore: false\n");
+        assert!(stats.sees_path_past_walk(Path::new(".bazelversion")));
+        assert!(stats.sees_path_past_walk(Path::new("pkg/x")));
+        assert!(!stats.sees_path_past_walk(Path::new("other")));
+        for extra in ["", "respect_gitignore: true\n"] {
+            assert!(
+                !rule(extra).sees_path_past_walk(Path::new(".bazelversion")),
+                "{extra}"
+            );
+        }
+        let root_only = rule("respect_gitignore: false\nroot_only: true\n");
+        assert!(root_only.sees_path_past_walk(Path::new(".nvmrc")));
+        assert!(!root_only.sees_path_past_walk(Path::new("pkg/x")));
+        let glob = build(&spec_yaml(
+            "id: t\nkind: file_exists\npaths: \"*.txt\"\nlevel: error\n\
+             respect_gitignore: false\n",
+        ))
+        .unwrap();
+        assert!(!glob.sees_path_past_walk(Path::new("a.txt")));
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Key-only rows from the duplicate-aware structured entry extractor.
 
-use crate::extract::{EntryRowsError, StructuredEntryRow, extract_entry_rows_strict_yaml_bounded};
+use crate::extract::{EntryRowsError, entry_table_strict};
 use crate::relation::adapter::{Adapter, AdapterError, AdapterOutput, check_row_count};
-use crate::relation::limits::{LimitExceeded, LimitKind, Limits};
-use crate::relation::pointer::Pointer;
+use crate::relation::key_paths::{EntryTable, PathBudget};
+use crate::relation::limits::{LimitExceeded, LimitKind, Limits, RunBudget};
 use crate::relation::resource::Resource;
 use crate::relation::row::{Row, RowState};
 use crate::structured_format::Format;
@@ -26,14 +26,30 @@ use crate::structured_format::Format;
 #[derive(Debug, Clone, Copy)]
 pub struct EntryRowsAdapter {
     format: Format,
+    strict_json: bool,
 }
 
 impl EntryRowsAdapter {
     /// An adapter for one of the five formats `extract_entry_rows` supports.
     pub fn new(format: Format) -> Result<Self, AdapterError> {
+        Self::with_strict(format, false)
+    }
+
+    /// Like [`Self::new`], enforcing strict RFC 8259 JSON parsing when
+    /// `format == Format::Json && strict_json` (ADR-0050 D7).
+    pub fn with_strict(format: Format, strict_json: bool) -> Result<Self, AdapterError> {
+        if strict_json && format != Format::Json {
+            return Err(AdapterError::Parse(format!(
+                "`strict: true` is only supported for JSON, not {}",
+                format_name(format)
+            )));
+        }
         match format {
             Format::Json | Format::Yaml | Format::Dotenv | Format::Ini | Format::Properties => {
-                Ok(Self { format })
+                Ok(Self {
+                    format,
+                    strict_json: strict_json && format == Format::Json,
+                })
             }
             Format::Toml | Format::Xml | Format::Hcl => Err(AdapterError::Parse(format!(
                 "entry-row extraction is not supported for {}",
@@ -50,14 +66,15 @@ impl EntryRowsAdapter {
 
 impl Adapter for EntryRowsAdapter {
     fn id(&self) -> &'static str {
-        match self.format {
-            Format::Json => "entry-json",
-            Format::Yaml => "entry-yaml",
-            Format::Dotenv => "entry-dotenv",
-            Format::Ini => "entry-ini",
-            Format::Properties => "entry-properties",
+        match (self.format, self.strict_json) {
+            (Format::Json, true) => "entry-json-strict",
+            (Format::Json, false) => "entry-json",
+            (Format::Yaml, _) => "entry-yaml",
+            (Format::Dotenv, _) => "entry-dotenv",
+            (Format::Ini, _) => "entry-ini",
+            (Format::Properties, _) => "entry-properties",
             // `new` rejects these, so an instance can never report one.
-            Format::Toml | Format::Xml | Format::Hcl => "entry-unsupported",
+            (Format::Toml | Format::Xml | Format::Hcl, _) => "entry-unsupported",
         }
     }
 
@@ -71,6 +88,16 @@ impl Adapter for EntryRowsAdapter {
         bytes: &[u8],
         limits: &Limits,
     ) -> Result<AdapterOutput, AdapterError> {
+        self.extract_within(resource, bytes, limits, &RunBudget::bytes(limits))
+    }
+
+    fn extract_within(
+        &self,
+        resource: &Resource,
+        bytes: &[u8],
+        limits: &Limits,
+        budget: &RunBudget,
+    ) -> Result<AdapterOutput, AdapterError> {
         // These rows carry byte spans into the original file. Lossy UTF-8
         // replacement would shift every later span, so this adapter is strict;
         // `ExtractAdapter` is the lossy one, matching `cross_file`.
@@ -80,31 +107,73 @@ impl Adapter for EntryRowsAdapter {
                 format_name(self.format)
             ))
         })?;
-        let entries = extract_entry_rows_strict_yaml_bounded(
+        let entries = entry_table_strict(
             self.format,
             text,
             limits.get(LimitKind::RowsPerExtractor),
+            self.strict_json,
         )
         .map_err(entry_error)?;
-        let mut rows = Vec::with_capacity(entries.len());
-        for (ordinal, entry) in entries.iter().enumerate() {
-            check_row_count(limits, rows.len() + 1)?;
-            rows.push(
-                Row::new(
-                    resource.clone(),
-                    Some(pointer(entry)),
-                    u32::try_from(ordinal).expect("the row limit is far below u32::MAX"),
-                    RowState::Key,
-                )
-                .with_span(entry.key_span),
-            );
-        }
-        Ok(AdapterOutput::new(rows))
+        Ok(AdapterOutput::new(key_rows(
+            &entries, resource, limits, budget,
+        )?))
     }
 }
 
-fn pointer(entry: &StructuredEntryRow) -> Pointer {
-    Pointer::from(entry)
+/// A key row per member of `entries`, in source order. Each row's key path
+/// is built as it is emitted, its bytes taken from `budget`, the run's
+/// ([`PathBudget`]): a document deep and wide enough to hold more key-path
+/// bytes than the run may fails when it reaches them, not after, and so
+/// does the decode that takes the run's key paths past them.
+pub(crate) fn key_rows(
+    entries: &EntryTable,
+    resource: &Resource,
+    limits: &Limits,
+    budget: &RunBudget,
+) -> Result<Vec<Row>, AdapterError> {
+    // Check row count and total per-decode key-path bytes BEFORE allocating
+    // `rows` or taking from `RunBudget`: a single deep, wide document that
+    // exceeds `KeyPathBytesPerDecode` fails immediately without pre-allocating
+    // a huge `Vec<Row>` or permanently draining up to 32 MiB per failure from
+    // the run-wide `BytesPerRun` budget.
+    check_row_count(limits, entries.rows.len())?;
+    let decode_limit = limits.get(LimitKind::KeyPathBytesPerDecode);
+    let run_limit = limits.get(LimitKind::BytesPerRun);
+    let mut total_pointer_bytes = 0usize;
+    for entry in &entries.rows {
+        total_pointer_bytes =
+            total_pointer_bytes.saturating_add(entries.paths.pointer_bytes(entry.path));
+        if run_limit < decode_limit && total_pointer_bytes > run_limit {
+            return Err(AdapterError::Limit(LimitExceeded {
+                kind: LimitKind::BytesPerRun,
+                limit: run_limit,
+                reached: total_pointer_bytes,
+                redacted: limits.is_redacted(LimitKind::BytesPerRun),
+            }));
+        }
+        if total_pointer_bytes > decode_limit {
+            return Err(AdapterError::Limit(LimitExceeded {
+                kind: LimitKind::KeyPathBytesPerDecode,
+                limit: decode_limit,
+                reached: total_pointer_bytes,
+                redacted: limits.is_redacted(LimitKind::KeyPathBytesPerDecode),
+            }));
+        }
+    }
+    let budget = PathBudget::for_key_rows(budget, limits);
+    let mut rows = Vec::with_capacity(entries.rows.len());
+    for (ordinal, entry) in entries.rows.iter().enumerate() {
+        rows.push(
+            Row::new(
+                resource.clone(),
+                Some(budget.pointer(&entries.paths, entry.path)?),
+                u32::try_from(ordinal).expect("the row limit is far below u32::MAX"),
+                RowState::Key,
+            )
+            .with_span(entry.key_span),
+        );
+    }
+    Ok(rows)
 }
 
 fn entry_error(error: EntryRowsError) -> AdapterError {
@@ -123,6 +192,7 @@ fn entry_error(error: EntryRowsError) -> AdapterError {
             kind: LimitKind::RowsPerExtractor,
             limit,
             reached: limit.saturating_add(1),
+            redacted: false,
         }),
     }
 }
@@ -211,6 +281,24 @@ mod tests {
         assert_ne!(output.rows[0].span, output.rows[1].span);
     }
 
+    /// `key_parity` reads a block scalar key, which has no token span, as
+    /// a key where its text starts: it is never dropped.
+    #[test]
+    fn a_yaml_block_scalar_key_is_a_key_row() {
+        let text = "deps:\n  ? |\n    block\n  : 1\n  plain: 2\n";
+        let output = adapter(Format::Yaml)
+            .extract(&resource("a.yml"), text.as_bytes(), &Limits::default())
+            .unwrap();
+        let pointers: Vec<String> = output
+            .rows
+            .iter()
+            .map(|row| row.pointer.as_ref().unwrap().render())
+            .collect();
+        assert_eq!(pointers, ["deps", "deps.block\n", "deps.plain"]);
+        let block = output.rows[1].span.unwrap();
+        assert!(text[block.start..].starts_with('|'), "{block:?}");
+    }
+
     #[test]
     fn array_members_are_emitted_and_left_to_the_key_model() {
         // `extract_entry_rows` reports objects inside arrays; `key_parity`
@@ -290,7 +378,8 @@ mod tests {
             AdapterError::Limit(crate::relation::LimitExceeded {
                 kind: crate::relation::LimitKind::RowsPerExtractor,
                 limit: 1,
-                reached: 2
+                reached: 2,
+                redacted: false,
             })
         ));
     }

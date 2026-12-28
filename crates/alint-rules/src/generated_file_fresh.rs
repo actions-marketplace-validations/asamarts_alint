@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use alint_core::{
     AnalysisFailureKind, Context, Error, Level, Result, Rule, RuleSpec, Scope, Violation,
-    WalkOptions, unreadable_file_violation, walk,
+    unreadable_file_violation, walk,
 };
 use serde::Deserialize;
 
@@ -139,7 +139,10 @@ enum Mode {
     Stdout { file: String },
     /// Snapshot the `outputs` scope, run the in-place generator, diff,
     /// then restore. `globs` are kept for the violation message.
-    Mutating { outputs: Scope, globs: Vec<String> },
+    Mutating {
+        outputs: Box<Scope>,
+        globs: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -165,6 +168,33 @@ impl Rule for GeneratedFileFreshRule {
         // engine doesn't skip-by-intersection. Same dispatch
         // class as `pair`.
         true
+    }
+
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        if !explicit {
+            return;
+        }
+        match &self.mode {
+            Mode::Stdout { file } => {
+                let path = Path::new(file);
+                visit(path);
+                if let Some(rel) = crate::pathsafe::normalize_confined(path) {
+                    visit(&rel);
+                }
+            }
+            Mode::Mutating { outputs, .. } => {
+                for entry in outputs.candidate_files(ctx.index) {
+                    if outputs.matches(&entry.path, ctx.index) {
+                        visit(&entry.path);
+                    }
+                }
+            }
+        }
     }
 
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
@@ -201,8 +231,14 @@ impl GeneratedFileFreshRule {
         // kind is spawn-gated (an untrusted `extends:` can't introduce it),
         // so this is defense-in-depth keeping the "every config-derived
         // path read is confined" invariant total.
-        let Some(file_rel) = crate::pathsafe::normalize_confined(file) else {
-            return vec![self.violation(file, "escapes the repo root")];
+        let file_rel = match crate::pathsafe::confine_read(file, ctx.root, false) {
+            crate::pathsafe::Confined::In(p) | crate::pathsafe::Confined::AllowedEscape(p) => p,
+            crate::pathsafe::Confined::Denied => {
+                return vec![self.violation(file, "escapes the repo root")];
+            }
+            crate::pathsafe::Confined::GitDirectory => {
+                return vec![crate::pathsafe::git_directory_read_failure(file)];
+            }
         };
         let (status, stdout, stderr) = match self.run(ctx) {
             crate::spawn::SpawnOutcome::Exited {
@@ -273,7 +309,7 @@ impl GeneratedFileFreshRule {
         // the originals for an explicit, error-reporting restore after the
         // diff. Its Drop fallback also restores on early return or panic.
         let mut restorer = OutputRestorer::new(ctx.root);
-        for entry in ctx.index.files() {
+        for entry in outputs.candidate_files(ctx.index) {
             if outputs.matches(&entry.path, ctx.index) {
                 match crate::io::read_capped(&ctx.root.join(&entry.path)) {
                     Ok(bytes) => restorer.snapshot(entry.path.clone(), bytes),
@@ -349,14 +385,18 @@ impl GeneratedFileFreshRule {
             }
         }
         // New in-scope files the generator created (register them so
-        // the restorer deletes them, then flag them).
-        let walk_opts = WalkOptions {
-            respect_gitignore: true,
-            extra_ignores: Vec::new(),
+        // the restorer deletes them, then flag them). Narrow the rescan to
+        // `outputs`'s literal directory prefixes when available so a nested
+        // `generated_file_fresh` rescans only its iterated subtree instead of
+        // walking the whole repository per iteration (#584).
+        let walk_opts = ctx.index.walk_options().cloned().unwrap_or_default();
+        let rescan = match outputs.narrow_prefixes() {
+            Some(prefixes) => alint_core::walk_subtrees(ctx.root, &prefixes, &walk_opts),
+            None => walk(ctx.root, &walk_opts),
         };
-        match walk(ctx.root, &walk_opts) {
+        match rescan {
             Ok(after_index) => {
-                for entry in after_index.files() {
+                for entry in outputs.candidate_files(&after_index) {
                     if outputs.matches(&entry.path, &after_index) && !restorer.has(&entry.path) {
                         restorer.register_new(entry.path.clone());
                         if generator_succeeded {
@@ -417,7 +457,7 @@ impl GeneratedFileFreshRule {
         let msg = self
             .message
             .clone()
-            .unwrap_or_else(|| format!("{}: {desc}", file.display()));
+            .unwrap_or_else(|| format!("{}: {desc}", crate::slash(file)));
         Violation::new(msg).with_path(file.to_path_buf())
     }
 
@@ -613,6 +653,12 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "generated_file_fresh requires a non-empty `command` argv (the generator)",
         ));
     }
+    if opts.timeout == Some(0) {
+        return Err(Error::rule_config(
+            &spec.id,
+            "generated_file_fresh `timeout` must be >= 1",
+        ));
+    }
     let mode = match (opts.file, opts.outputs) {
         (Some(f), None) => {
             if f.trim().is_empty() {
@@ -621,11 +667,12 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
                     "generated_file_fresh `file` must not be empty",
                 ));
             }
+            crate::pathsafe::reject_git_directory_read(&spec.id, "file", Path::new(&f))?;
             Mode::Stdout { file: f }
         }
         (None, Some(o)) => {
             let globs = o.into_vec();
-            if globs.iter().all(|g| g.trim().is_empty()) {
+            if globs.is_empty() || globs.iter().any(|g| g.trim().is_empty()) {
                 return Err(Error::rule_config(
                     &spec.id,
                     "generated_file_fresh `outputs` must not be empty",
@@ -633,7 +680,10 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             }
             let outputs = Scope::from_patterns(&globs)
                 .map_err(|e| Error::rule_config(&spec.id, format!("invalid `outputs`: {e}")))?;
-            Mode::Mutating { outputs, globs }
+            Mode::Mutating {
+                outputs: Box::new(outputs),
+                globs,
+            }
         }
         (Some(_), Some(_)) => {
             return Err(Error::rule_config(
@@ -701,7 +751,7 @@ mod tests {
             policy_url: None,
             message: None,
             mode: Mode::Mutating {
-                outputs: Scope::from_patterns(&globs).unwrap(),
+                outputs: Box::new(Scope::from_patterns(&globs).unwrap()),
                 globs,
             },
             command: command.iter().map(ToString::to_string).collect(),
@@ -714,26 +764,8 @@ mod tests {
     fn eval_in(r: &GeneratedFileFreshRule, root: &Path) -> Vec<Violation> {
         // A fresh on-disk walk so the index reflects current files
         // (the mutating mode snapshots from the index).
-        let idx = walk(
-            root,
-            &WalkOptions {
-                respect_gitignore: true,
-                extra_ignores: Vec::new(),
-            },
-        )
-        .unwrap();
-        let ctx = Context {
-            root,
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let idx = walk(root, &crate::test_support::walk_options()).unwrap();
+        let ctx = Context::new(root, &idx);
         r.evaluate(&ctx).unwrap()
     }
 
@@ -750,6 +782,25 @@ mod tests {
             "{}",
             v[0].message
         );
+    }
+
+    /// No rule reads a Git directory: a `file` that reaches one through a
+    /// symlink is refused before the generator runs or the file is read.
+    #[cfg(unix)]
+    #[test]
+    fn stdout_file_in_a_git_directory_is_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(".git/config", dir.path().join("out.txt")).unwrap();
+        let r = stdout_rule("out.txt", &["sh", "-c", "touch ran"], Normalize::None);
+        let v = eval_in(&r, dir.path());
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(
+            v[0].message,
+            "out.txt is in a Git directory; rules never read there"
+        );
+        assert!(!dir.path().join("ran").exists());
     }
 
     // ─── stdout mode (unchanged) ─────────────────────────────────
@@ -970,5 +1021,31 @@ mod tests {
     fn build_accepts_outputs_list() {
         let yaml = "id: t\nkind: generated_file_fresh\noutputs: [\"a/**\", \"b.txt\"]\ncommand: [\"make\"]\nlevel: error\n";
         assert!(build(&crate::test_support::spec_yaml(yaml)).is_ok());
+    }
+
+    #[test]
+    fn build_rejects_partial_empty_outputs_and_zero_timeout() {
+        let empty_entry = "id: t\nkind: generated_file_fresh\noutputs: [\"a.txt\", \"\"]\ncommand: [\"x\"]\nlevel: error\n";
+        assert!(build(&crate::test_support::spec_yaml(empty_entry)).is_err());
+        let zero_timeout = "id: t\nkind: generated_file_fresh\nfile: a.txt\ncommand: [\"x\"]\ntimeout: 0\nlevel: error\n";
+        assert!(build(&crate::test_support::spec_yaml(zero_timeout)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_symlink_escaping_root_is_refused_without_spawning() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "topsecret\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("out.txt"),
+        )
+        .unwrap();
+        let r = stdout_rule("out.txt", &["sh", "-c", "touch ran"], Normalize::None);
+        let v = eval_in(&r, dir.path());
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].message.contains("escapes the repo root"), "{v:?}");
+        assert!(!dir.path().join("ran").exists());
     }
 }

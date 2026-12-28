@@ -5,7 +5,7 @@
 
     <description><![CDATA[
         In-editor diagnostics, hover-to-explain, and quick-fixes for
-        <a href="https://github.com/asamarts/alint">alint</a> — the
+        <a href="https://github.com/zeropier/alint">alint</a> — the
         language-agnostic linter for repository structure, file
         existence, filename conventions, and content rules.
         <br/><br/>
@@ -37,5 +37,16 @@
          so it is NOT declared here (that would double-register). -->
     <extensions defaultExtensionNs="com.intellij">
         <notificationGroup id="alint" displayType="BALLOON"/>
+        <applicationConfigurable
+            id="org.alint.lsp.settings"
+            parentId="tools"
+            instance="org.alint.lsp.AlintConfigurable"
+            displayName="alint"/>
     </extensions>
+
+    <applicationListeners>
+        <listener
+            class="org.alint.lsp.AlintTrustedProjectsListener"
+            topic="com.intellij.ide.trustedProjects.TrustedProjectsListener"/>
+    </applicationListeners>
 </idea-plugin>

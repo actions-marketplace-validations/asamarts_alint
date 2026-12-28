@@ -258,6 +258,60 @@ fn hcl_serialize_escapes_control_chars() {
 }
 
 #[test]
+fn hcl_batch_value_and_removal_spans_resolve_multiple_paths_and_bom_in_one_parse() {
+    let src = "\u{feff}region = \"us-east-1\"\n\
+               resource \"aws_s3_bucket\" \"a\" {\n  bucket = \"one\"\n  acl = \"public\"\n}\n\
+               resource \"aws_s3_bucket\" \"b\" {\n  bucket = \"two\"\n}\n";
+    let paths = vec![
+        vec![key("region")],
+        vec![
+            key("resource"),
+            key("aws_s3_bucket"),
+            key("a"),
+            key("bucket"),
+        ],
+        vec![
+            key("resource"),
+            key("aws_s3_bucket"),
+            key("b"),
+            key("bucket"),
+        ],
+        vec![key("missing")],
+    ];
+    let val_spans = resolve_value_spans(Format::Hcl, src.as_bytes(), &paths);
+    assert_eq!(val_spans.len(), 4);
+    assert_eq!(&src[val_spans[0].clone().unwrap()], "\"us-east-1\"");
+    assert_eq!(&src[val_spans[1].clone().unwrap()], "\"one\"");
+    assert_eq!(&src[val_spans[2].clone().unwrap()], "\"two\"");
+    assert!(val_spans[3].is_none());
+
+    let rem_paths = vec![
+        vec![key("region")],
+        vec![key("resource"), key("aws_s3_bucket"), key("a"), key("acl")],
+        vec![key("missing")],
+    ];
+    let rem_spans = resolve_removal_spans(Format::Hcl, src.as_bytes(), &rem_paths);
+    assert_eq!(rem_spans.len(), 3);
+    assert_eq!(
+        &src[rem_spans[0].clone().unwrap()],
+        "region = \"us-east-1\"\n"
+    );
+    assert_eq!(&src[rem_spans[1].clone().unwrap()], "  acl = \"public\"\n");
+    assert!(rem_spans[2].is_none());
+
+    // Parse-invalid HCL returns all `None` cleanly in batch mode.
+    let broken = "a = [\n";
+    assert_eq!(
+        resolve_value_spans(Format::Hcl, broken.as_bytes(), &paths),
+        vec![None; paths.len()]
+    );
+    assert_eq!(
+        resolve_removal_spans(Format::Hcl, broken.as_bytes(), &rem_paths),
+        vec![None; rem_paths.len()]
+    );
+}
+
+#[test]
 fn every_format_is_classified_for_structured_fix() {
     // A new `Format` must be consciously classified into ONE of three
     // structured-fix regimes. The exhaustive match is compile-forced, so a new
@@ -277,7 +331,7 @@ fn every_format_is_classified_for_structured_fix() {
     for &f in Format::ALL {
         let regime = match f {
             // Span SET + span REMOVE. YAML joined here once its (conservative
-            // line-scan) removal landed; its SET is a span splice via saphyr.
+            // line-scan) removal landed; its SET is a span splice via ayaml.
             Format::Hcl | Format::Xml | Format::Ini | Format::Properties | Format::Yaml => {
                 Regime::Span
             }
@@ -447,6 +501,40 @@ fn xml_removal_span_removes_element_and_attribute() {
     let span3 =
         resolve_removal_span(Format::Xml, src3.as_bytes(), &[key("c"), key("@drop")]).unwrap();
     assert_eq!(&src3[span3], " drop=\"x\"");
+}
+
+#[test]
+fn xml_span_resolvers_enforce_parse_limits() {
+    use std::fmt::Write as _;
+    // Positive control at `MAX_XML_DEPTH`: a genuinely resolvable leaf value
+    // and non-root child removal span both succeed.
+    let at_limit = crate::structured_format::MAX_XML_DEPTH;
+    let ok_deep = format!("{}x{}", "<a>".repeat(at_limit), "</a>".repeat(at_limit));
+    let ok_leaf_path: Vec<PathSeg> = vec![key("a"); at_limit];
+    assert!(resolve_value_span(Format::Xml, ok_deep.as_bytes(), &ok_leaf_path).is_some());
+    assert!(resolve_removal_span(Format::Xml, ok_deep.as_bytes(), &[key("a"), key("a")]).is_some());
+
+    // One level past `MAX_XML_DEPTH`: both the resolvable leaf value and child
+    // removal span are refused pre-parse.
+    let over_depth = at_limit + 1;
+    let deep = format!("{}x{}", "<a>".repeat(over_depth), "</a>".repeat(over_depth));
+    let over_leaf_path: Vec<PathSeg> = vec![key("a"); over_depth];
+    assert!(resolve_value_span(Format::Xml, deep.as_bytes(), &over_leaf_path).is_none());
+    assert!(resolve_removal_span(Format::Xml, deep.as_bytes(), &[key("a"), key("a")]).is_none());
+
+    let mut wide = String::from("<r");
+    for i in 0..300 {
+        write!(wide, " a{i}=\"v\"").unwrap();
+    }
+    wide.push_str(">x</r>");
+    assert!(resolve_value_span(Format::Xml, wide.as_bytes(), &[key("r")]).is_none());
+    assert!(resolve_removal_span(Format::Xml, wide.as_bytes(), &[key("r"), key("@a0")]).is_none());
+
+    // Attribute with >255 spaces around `=` (saturates `roxmltree`'s `u8 eq_len`)
+    // still resolves the exact quote-delimited value span without panic.
+    let padded = format!("<r k{}=\"val\"/>", " ".repeat(300));
+    let span = resolve_value_span(Format::Xml, padded.as_bytes(), &[key("r"), key("@k")]).unwrap();
+    assert_eq!(&padded[span], "val");
 }
 
 #[test]
@@ -672,7 +760,7 @@ fn dotenv_serialize_declines_an_unescapable_control_char() {
 
 #[test]
 fn dotenv_value_span_is_byte_accurate_with_multibyte_neighbors() {
-    // Portable keys are ASCII in adotenv 0.10.4, but surrounding comments and the
+    // Portable keys are ASCII in adotenv, but surrounding comments and the
     // value can be multibyte. The span must still use original UTF-8 bytes.
     let src = "# café\nKEY=☕\nPORT=1\n";
     let span = resolve_value_span(Format::Dotenv, src.as_bytes(), &[key("KEY")]).unwrap();
@@ -985,7 +1073,7 @@ fn toml_finalize_preserves_crlf_bom_and_trailing_newline() {
     );
 }
 
-// ---- properties (hand-rolled re-scan; conservative simple key=value) ----
+// ---- properties (internal spanned parser; whole-document verified) ----
 
 fn props_value(src: &str, k: &str) -> std::ops::Range<usize> {
     resolve_value_span(Format::Properties, src.as_bytes(), &[key(k)]).unwrap()
@@ -1014,17 +1102,43 @@ fn properties_removal_span_is_the_whole_line() {
 }
 
 #[test]
-fn properties_declines_complex_lines_but_skips_comments() {
-    // A backslash (escape / continuation), a whitespace-ONLY separator, an escaped
-    // key, and a duplicate all decline.
-    let cont = "cont=a\\\n  b\n";
-    assert!(resolve_removal_span(Format::Properties, cont.as_bytes(), &[key("cont")]).is_none());
+fn properties_resolves_multiline_escaped_and_space_separated_lines_and_declines_duplicates() {
+    // Spanned internal parser (#610) resolves multiline continuations,
+    // whitespace-separated assignments, and escaped keys/values safely.
+    let cont = "keep=1\ncont=a\\\n  b\nafter=2\n";
+    let rem = resolve_removal_span(Format::Properties, cont.as_bytes(), &[key("cont")]).unwrap();
+    assert_eq!(&cont[rem], "cont=a\\\n  b\n");
+    let val = resolve_value_span(Format::Properties, cont.as_bytes(), &[key("cont")]).unwrap();
+    assert_eq!(&cont[val], "a\\\n  b");
+
     let space = "app.name value here\n";
-    assert!(resolve_value_span(Format::Properties, space.as_bytes(), &[key("app.name")]).is_none());
-    let esc = "a\\:b=v\n";
-    assert!(resolve_value_span(Format::Properties, esc.as_bytes(), &[key("a:b")]).is_none());
+    assert_eq!(
+        &space
+            [resolve_value_span(Format::Properties, space.as_bytes(), &[key("app.name")]).unwrap()],
+        "value here"
+    );
+
+    let esc = "a\\:b=caf\\u00e9\n";
+    assert_eq!(
+        &esc[resolve_value_span(Format::Properties, esc.as_bytes(), &[key("a:b")]).unwrap()],
+        "caf\\u00e9"
+    );
+
+    // Bare separator-less key declines value_span (splicing would fuse into key),
+    // but removal_span still deletes its full line cleanly.
+    let bare = "flag\nkeep=1\n";
+    assert!(resolve_value_span(Format::Properties, bare.as_bytes(), &[key("flag")]).is_none());
+    assert_eq!(
+        &bare[resolve_removal_span(Format::Properties, bare.as_bytes(), &[key("flag")]).unwrap()],
+        "flag\n"
+    );
+
+    // Duplicates (including across different escape spellings) still decline.
     let dup = "k=1\nk=2\n";
     assert!(resolve_value_span(Format::Properties, dup.as_bytes(), &[key("k")]).is_none());
+    let esc_dup = "a\\:b=1\na\\u003ab=2\n";
+    assert!(resolve_value_span(Format::Properties, esc_dup.as_bytes(), &[key("a:b")]).is_none());
+
     // `#` / `!` comment lines are skipped, so a real assignment still resolves.
     let cmt = "# k=nope\n! also\nk=real\n";
     assert_eq!(
@@ -1057,11 +1171,11 @@ fn properties_serialize_is_raw_and_declines_unrepresentable() {
 
 #[test]
 fn properties_splits_on_bare_cr_crlf_and_lf() {
-    // The line scan must match java-properties: a bare `\r`, `\r\n`, and `\n` all
-    // terminate a line. An LF-only split saw `a=1\rb=2` as ONE line and set/remove
-    // over-DELETED the CR-separated neighbor (a HIGH bug the value-only verify
-    // could not catch). Each key resolves independently; removal takes each line
-    // WITH its own terminator, never the next assignment.
+    // Line splitting matches java.util.Properties: bare `\r`, `\r\n`, and `\n`
+    // all terminate a line. An LF-only split saw `a=1\rb=2` as ONE line and
+    // set/remove over-deleted the CR-separated neighbor. Each key resolves
+    // independently; removal takes each line WITH its own terminator, never
+    // the next assignment.
     let src = "a=1\rb=2\r\nc=3\n"; // bare CR, then CRLF, then LF
     assert_eq!(
         &src[resolve_value_span(Format::Properties, src.as_bytes(), &[key("a")]).unwrap()],
@@ -1083,6 +1197,95 @@ fn properties_splits_on_bare_cr_crlf_and_lf() {
         &src[resolve_removal_span(Format::Properties, src.as_bytes(), &[key("b")]).unwrap()],
         "b=2\r\n"
     );
+}
+
+#[test]
+fn properties_checked_value_edits_escape_leading_separator_on_whitespace_entries() {
+    // On a whitespace-separated entry (`bind.host 0.0.0.0\n`), splicing `::1` or
+    // `=prod` raw would be re-parsed as an explicit `:` / `=` separator, silently
+    // corrupting the value to `:1` / `prod`. `checked_value_edits` escapes the
+    // leading separator byte and verifies the whole document round-trips exactly.
+    let src = "bind.host 0.0.0.0\nexplicit = old\n";
+    let before = Format::Properties.parse(src).unwrap();
+    for (target_key, want, expected_line) in [
+        ("bind.host", "::1", "bind.host \\::1\nexplicit = old\n"),
+        ("bind.host", "=prod", "bind.host \\=prod\nexplicit = old\n"),
+        ("explicit", "::1", "bind.host 0.0.0.0\nexplicit = ::1\n"),
+    ] {
+        let edits = checked_value_edits(
+            Format::Properties,
+            src.as_bytes(),
+            &before,
+            &[(vec![key(target_key)], json!(want))],
+        );
+        let (range, repl) = edits[0].clone().expect("edit should apply");
+        let mut out = src.as_bytes().to_vec();
+        out.splice(range, repl);
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(out_str, expected_line);
+        let after = Format::Properties.parse(&out_str).unwrap();
+        assert_eq!(after[target_key], json!(want));
+    }
+}
+
+#[test]
+fn properties_checked_value_edits_handle_empty_value_eof_backslash_cleanly() {
+    // Empty values ending with a lone continuation backslash (`k=\\\n`, `k=\\`)
+    // include the backslash in `value_span` so splicing `"true"` produces
+    // `k=true`, never `k=\true` (which would decode `\t` as a TAB!).
+    for (src, want, expected) in [
+        ("k=\\\n", "true", "k=true\n"),
+        ("k=\\", "prod", "k=prod"),
+        ("k=   \\\n", "true", "k=   true\n"),
+        ("k=\\\n  \\\n", "prod", "k=\\\n  prod\n"),
+        ("k \\\n", "::1", "k \\::1\n"),
+    ] {
+        let before = Format::Properties.parse(src).unwrap();
+        assert_eq!(before["k"], json!(""), "before {src:?}");
+        let edits = checked_value_edits(
+            Format::Properties,
+            src.as_bytes(),
+            &before,
+            &[(vec![key("k")], json!(want))],
+        );
+        let (range, repl) = edits[0].clone().expect("edit should apply");
+        let mut out = src.as_bytes().to_vec();
+        out.splice(range, repl);
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(out_str, expected, "src={src:?}");
+        assert_eq!(
+            Format::Properties.parse(&out_str).unwrap()["k"],
+            json!(want)
+        );
+    }
+}
+
+#[test]
+fn properties_batch_span_resolution_handles_unique_duplicate_bare_and_missing() {
+    let src = "a=1\nb=2\ndup=x\ndup=y\nbare\n";
+    let paths = vec![
+        vec![key("a")],
+        vec![key("b")],
+        vec![key("dup")],
+        vec![key("bare")],
+        vec![key("missing")],
+    ];
+    let values = resolve_value_spans(Format::Properties, src.as_bytes(), &paths);
+    assert_eq!(values[0].as_ref().map(|r| &src[r.clone()]), Some("1"));
+    assert_eq!(values[1].as_ref().map(|r| &src[r.clone()]), Some("2"));
+    assert!(values[2].is_none(), "duplicate key declines");
+    assert!(values[3].is_none(), "bare key declines value span");
+    assert!(values[4].is_none(), "missing key declines");
+
+    let removals = resolve_removal_spans(Format::Properties, src.as_bytes(), &paths);
+    assert_eq!(removals[0].as_ref().map(|r| &src[r.clone()]), Some("a=1\n"));
+    assert_eq!(removals[1].as_ref().map(|r| &src[r.clone()]), Some("b=2\n"));
+    assert!(removals[2].is_none());
+    assert_eq!(
+        removals[3].as_ref().map(|r| &src[r.clone()]),
+        Some("bare\n")
+    );
+    assert!(removals[4].is_none());
 }
 
 // ---- JSON / JSONC (jsonc-parser AST ranges; SET only, remove deferred) ----
@@ -1189,7 +1392,7 @@ fn json_serialize_scalar_is_typed_including_null() {
     assert!(serialize_scalar(Format::Json, &json!([1])).is_none());
 }
 
-// ---- YAML (saphyr::MarkedYaml spans; SET only, remove deferred) ----
+// ---- YAML (ayaml parser-event spans; the resolver's own bounds are in yaml_/tests.rs) ----
 
 fn yaml_value(src: &str, path: &[PathSeg]) -> std::ops::Range<usize> {
     resolve_value_span(Format::Yaml, src.as_bytes(), path).unwrap()
@@ -1213,9 +1416,9 @@ fn yaml_value_span_includes_quotes_and_converts_char_offsets_to_bytes() {
     assert_eq!(&dq[yaml_value(dq, &[key("a")])], "\"hi\"");
     let sq = "a: 'hi'\n";
     assert_eq!(&sq[yaml_value(sq, &[key("a")])], "'hi'");
-    // CRITICAL regression: saphyr's `Marker::index` is a CHAR offset (its `index()`
-    // rustdoc wrongly says bytes); the resolver converts to BYTES, so a multibyte
-    // char BEFORE the target must not shift the span. `é`/`ï` are 2 bytes each.
+    // CRITICAL regression: `saphyr-parser`'s `Marker::index` is a CHAR offset;
+    // the resolver converts to BYTES, so a multibyte char BEFORE the target
+    // must not shift the span. `é`/`ï` are 2 bytes each.
     let mb = "note: \"café\"\nport: 42\n";
     assert_eq!(&mb[yaml_value(mb, &[key("port")])], "42");
     let mb2 = "a:\n  x: \"naïve\"\n  y: 7\n";
@@ -1228,8 +1431,8 @@ fn yaml_value_span_declines_non_scalar_alias_multidoc_and_bad_input() {
     let src = "a:\n  b: 1\nlist:\n  - x\n";
     assert!(resolve_value_span(Format::Yaml, src.as_bytes(), &[key("a")]).is_none());
     assert!(resolve_value_span(Format::Yaml, src.as_bytes(), &[key("list")]).is_none());
-    // An aliased value is an `Alias` node (saphyr does not expand) -> declines,
-    // so a splice can never corrupt the alias / its anchor.
+    // An alias declines: a splice over `*d` would replace the reference with a
+    // literal.
     let al = "defaults: &d 5\nuse: *d\n";
     assert!(resolve_value_span(Format::Yaml, al.as_bytes(), &[key("use")]).is_none());
     // A multi-document stream is ambiguous -> declines.
@@ -1318,8 +1521,9 @@ fn yaml_value_span_declines_block_scalars_and_implicit_null() {
 
 #[test]
 fn yaml_value_span_for_an_explicit_empty_key_is_none_or_exactly_the_value() {
-    // saphyr 0.2.2 resolves the empty key of `? \n: 8080` to `""`. The resolver
-    // must still decline or point at exactly the value -- never a bogus span.
+    // saphyr (0.2.2 and 0.3.3) loads the empty key of `? \n: 8080` as null, so
+    // the `""` path does not resolve. Should that change, the resolver must point
+    // at exactly the value -- never a bogus span.
     let src = "? \n: 8080\n";
     if let Some(span) = resolve_value_span(Format::Yaml, src.as_bytes(), &[key("")]) {
         assert_eq!(&src[span], "8080");
@@ -1601,7 +1805,7 @@ fn finalize_preserves_uniform_crlf_with_a_multiline_string() {
     );
 }
 
-// ---- dotenv: native verified edits through adotenv 0.10.4 ----
+// ---- dotenv: native verified edits through adotenv ----
 
 #[test]
 fn dotenv_native_edits_decline_over_budget_documents() {
@@ -1691,6 +1895,20 @@ fn dotenv_verified_removal_spans_are_whole_lines_per_key() {
         verified_removal_spans(Format::Dotenv, src, &[vec![key("X")], vec![key("missing")]]),
         Vec::<std::ops::Range<usize>>::new()
     );
+    // Empty selection returns empty; duplicate path selection deduplicates cleanly;
+    // duplicate document key declines the whole batch.
+    assert_eq!(
+        verified_removal_spans(Format::Dotenv, src, &[]),
+        Vec::<std::ops::Range<usize>>::new()
+    );
+    assert_eq!(
+        verified_removal_spans(Format::Dotenv, src, &[vec![key("X")], vec![key("X")]]),
+        vec![0..4]
+    );
+    assert_eq!(
+        verified_removal_spans(Format::Dotenv, b"K=1\nK=2\nA=3\n", &[vec![key("K")]]),
+        Vec::<std::ops::Range<usize>>::new()
+    );
 }
 
 #[test]
@@ -1730,6 +1948,9 @@ fn dotenv_generated_output_is_bounded_before_native_verification() {
     for (source, value) in [
         ("A=\"x\"\n", "\\".repeat(bytes / 2)),
         ("A='x'\n", "\n".repeat(lines)),
+        ("A=x\n", "x".repeat(bytes + 1)),
+        ("A=x\n", "\n".repeat(bytes / 2 + 1)),
+        ("A=x\n", "bad\u{0}nul".to_string()),
     ] {
         assert!(
             verified_set_edit(
@@ -1824,11 +2045,19 @@ fn dotenv_single_quote_fallback_escapes_lines_before_budgeting() {
 }
 
 #[test]
-fn dotenv_conservative_byte_estimate_can_decline_a_shorter_valid_encoding() {
-    // Unquoted output would fit exactly, but the preflight intentionally budgets
-    // the double-quoted upper bound instead of allocating native output to learn it.
-    let value = "x".repeat(crate::dotenv::MAX_DOTENV_BYTES - 2);
-    assert!(verified_set_edit(Format::Dotenv, b"A=x", &[key("A")], &json!(value)).is_none());
+fn dotenv_exact_byte_budget_accepts_exact_fit_and_declines_one_byte_over() {
+    // `adotenv::Document::edit_with_options` budgets the exact planned edit size
+    // before allocating the output string, so an exact-cap unquoted value fits
+    // while one byte over still declines cleanly.
+    let exact = "x".repeat(crate::dotenv::MAX_DOTENV_BYTES - 2);
+    let (range, replacement) =
+        verified_set_edit(Format::Dotenv, b"A=x", &[key("A")], &json!(exact))
+            .expect("exact-cap unquoted output fits");
+    assert_eq!(range, 2..3);
+    assert_eq!(replacement.len(), crate::dotenv::MAX_DOTENV_BYTES - 2);
+
+    let over = "x".repeat(crate::dotenv::MAX_DOTENV_BYTES - 1);
+    assert!(verified_set_edit(Format::Dotenv, b"A=x", &[key("A")], &json!(over)).is_none());
 }
 
 #[test]
@@ -1867,4 +2096,116 @@ fn dotenv_native_edits_preserve_multiple_boms_and_original_coordinates() {
         output.drain(span);
     }
     assert_eq!(output, "\u{feff}\u{feff}".as_bytes());
+}
+
+#[test]
+fn hcl_removal_preserves_closing_brace_and_multiline_block_comment_openers() {
+    // H6: `/* c1 */ } /* c2 */` contains a closing `}` between two block comments.
+    assert!(!super::hcl::line_tail_is_blank_or_comment(
+        " /* c1 */ } /* c2 */\n"
+    ));
+    assert!(!super::hcl::line_tail_is_blank_or_comment(" /*/\n"));
+    assert!(super::hcl::line_tail_is_blank_or_comment(" /* a */ # b\n"));
+
+    let single_line = "block { drop = 1 /* c1 */ } /* c2 */\n";
+    let span = resolve_removal_span(
+        Format::Hcl,
+        single_line.as_bytes(),
+        &[key("block"), key("drop")],
+    )
+    .expect("attribute span resolves");
+    assert_eq!(&single_line[span], "drop = 1");
+
+    // H6: `/*/` starts an unclosed multiline block comment, not a closed `/* */`.
+    let slash_star_slash = "drop = 1 /*/\nstill comment */\nkeep = 2\n";
+    let span = resolve_removal_span(Format::Hcl, slash_star_slash.as_bytes(), &[key("drop")])
+        .expect("attribute span resolves");
+    assert_eq!(&slash_star_slash[span], "drop = 1");
+
+    // Trailing `/* a */ # b` genuinely owns its line and removes the full line.
+    let trailing_both = "drop = 1 /* a */ # b\nkeep = 2\n";
+    let span = resolve_removal_span(Format::Hcl, trailing_both.as_bytes(), &[key("drop")])
+        .expect("full line span resolves");
+    assert_eq!(&trailing_both[span], "drop = 1 /* a */ # b\n");
+}
+
+#[test]
+fn hcl_span_resolution_declines_shadowed_nodes_and_unwraps_parenthesized_objects() {
+    // H7a: attribute shadowed by labeled block declines instead of editing dead attr.
+    let attr_block = "foo = 1\nfoo \"a\" { x = 1 }\n";
+    assert!(resolve_value_span(Format::Hcl, attr_block.as_bytes(), &[key("foo")]).is_none());
+    assert!(resolve_removal_span(Format::Hcl, attr_block.as_bytes(), &[key("foo")]).is_none());
+
+    // H7b: block shadowed by longer/shorter prefix block declines both paths.
+    let prefix_clash = "foo \"a\" { y = 2 }\nfoo \"a\" \"b\" { x = 1 }\n";
+    assert!(
+        resolve_value_span(
+            Format::Hcl,
+            prefix_clash.as_bytes(),
+            &[key("foo"), key("a"), key("y")],
+        )
+        .is_none()
+    );
+    assert!(
+        resolve_value_span(
+            Format::Hcl,
+            prefix_clash.as_bytes(),
+            &[key("foo"), key("a"), key("b"), key("x")],
+        )
+        .is_none()
+    );
+
+    // H7c: ident object key shadowed by quoted key declines.
+    let quoted_shadow = "tags = {\n  Team = \"old\"\n  \"Team\" = \"real\"\n}\n";
+    assert!(
+        resolve_value_span(
+            Format::Hcl,
+            quoted_shadow.as_bytes(),
+            &[key("tags"), key("Team")],
+        )
+        .is_none()
+    );
+
+    // L13: parenthesized object expression unwraps cleanly when unambiguous.
+    let parens = "tags = ({ Team = \"core\" })\n";
+    let span = resolve_value_span(Format::Hcl, parens.as_bytes(), &[key("tags"), key("Team")])
+        .expect("parenthesized object resolves");
+    assert_eq!(&parens[span], "\"core\"");
+}
+
+#[test]
+fn ini_and_xml_multi_bom_and_lone_cr_ini_fixes_preserve_document() {
+    // Audit HIGH regression: lone-CR (`\r`) INI files previously dropped `\r`
+    // boundaries and truncated subsequent sections (`[server]`) during set/remove.
+    let cr_ini = "[app]\rhost = old\r[server]\rport = 80\r";
+    let span = resolve_value_span(Format::Ini, cr_ini.as_bytes(), &[key("app"), key("host")])
+        .expect("lone-CR INI value span resolves");
+    assert_eq!(&cr_ini[span.clone()], "old");
+    let mut updated = cr_ini.to_string();
+    updated.replace_range(span, "new");
+    assert_eq!(updated, "[app]\rhost = new\r[server]\rport = 80\r");
+
+    let rm_span = resolve_removal_span(Format::Ini, cr_ini.as_bytes(), &[key("app"), key("host")])
+        .expect("lone-CR INI removal span resolves");
+    let mut removed = cr_ini.to_string();
+    removed.replace_range(rm_span, "");
+    assert_eq!(removed, "[app]\r[server]\rport = 80\r");
+
+    // Stacked multi-BOM INI and XML files resolve value and removal spans at
+    // exact byte offsets past all leading BOMs.
+    let bom_ini = "\u{feff}\u{feff}[app]\nhost = old\n";
+    let ini_span =
+        resolve_value_span(Format::Ini, bom_ini.as_bytes(), &[key("app"), key("host")]).unwrap();
+    assert_eq!(&bom_ini[ini_span], "old");
+
+    let bom_xml = "\u{feff}\u{feff}<cfg><host>old</host></cfg>\n";
+    let xml_span =
+        resolve_value_span(Format::Xml, bom_xml.as_bytes(), &[key("cfg"), key("host")]).unwrap();
+    assert_eq!(&bom_xml[xml_span], "old");
+
+    // Tolerant JSON fix helpers reject over-deep JSON (exceeding serde_json's
+    // 128-level depth guard) instead of panicking or walking unbounded nesting.
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert!(resolve_value_span(Format::Json, deep.as_bytes(), &[key("a")]).is_none());
+    assert!(document_remove(Format::Json, deep.as_bytes(), &[vec![key("a")]]).is_none());
 }

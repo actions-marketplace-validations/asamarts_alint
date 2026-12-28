@@ -107,6 +107,8 @@ impl Tool {
             // which precedes the general check-scenario true arm.
             (Self::Alint, Scenario::Sfix, Mode::Fix) => true,
             (Self::Alint, Scenario::Sfix, _) => false,
+            (Self::Alint, Scenario::Syaml, Mode::Full) => true,
+            (Self::Alint, Scenario::Syaml, _) => false,
             (Self::Alint, _, Mode::Fix) => false,
             (Self::Alint, _, _) => true,
             // ls-lint: filename-only, S1 + full only.
@@ -233,8 +235,8 @@ impl Tool {
             Self::GrepPipeline => match scenario {
                 Scenario::S1 => grep_pipeline_s1(&root, false),
                 Scenario::S2 => grep_pipeline_s2(&root, false),
-                Scenario::S3 | Scenario::S4 | Scenario::Sfix => {
-                    unreachable!("supports() filters S3/S4/SFIX out for GrepPipeline")
+                Scenario::S3 | Scenario::S4 | Scenario::Sfix | Scenario::Syaml => {
+                    unreachable!("supports() filters S3/S4/SFIX/SYAML out for GrepPipeline")
                 }
             },
             // `repolinter lint <root>` reads `repolinter.json`
@@ -264,8 +266,8 @@ impl Tool {
         match scenario {
             Scenario::S1 => grep_pipeline_s1(&root, true),
             Scenario::S2 => grep_pipeline_s2(&root, true),
-            Scenario::S3 | Scenario::S4 | Scenario::Sfix => {
-                unreachable!("supports() filters S3/S4/SFIX out for GrepPipeline")
+            Scenario::S3 | Scenario::S4 | Scenario::Sfix | Scenario::Syaml => {
+                unreachable!("supports() filters S3/S4/SFIX/SYAML out for GrepPipeline")
             }
         }
     }

@@ -1,6 +1,6 @@
 name: alint - A Repo Linter
 description: Lint repository structure, filenames, and file content with alint.
-author: asamarts
+author: zeropier
 branding:
   icon: check-square
   color: blue
@@ -8,7 +8,7 @@ branding:
 inputs:
   version:
     description: |
-      alint version to install: `latest`, or a release tag like `v0.20.1`
+      alint version to install: `latest`, or a release tag like `v0.24.0`
       with optional pre-release/build suffixes. An explicit value overrides
       the action ref. When unset,
       an exact release tag installs that tag, a commit SHA installs the
@@ -69,10 +69,10 @@ runs:
         # when the input is omitted, and only a full commit SHA selects the
         # release baked into that commit. bump-version.sh updates this before
         # the release commit is tagged; the release preflight verifies it.
-        ALINT_BAKED_VERSION: v0.20.1
+        ALINT_BAKED_VERSION: v0.24.0
         INSTALL_DIR: ${{ runner.temp }}/alint-bin
         # Pin install.sh to whichever ref the consumer pinned the
-        # action to (e.g. `asamarts/alint@v0.20.1`). Without this,
+        # action to (e.g. `zeropier/alint@v0.24.0`). Without this,
         # `main`'s install.sh would be fetched on every run — a
         # change to that script affects every action consumer
         # regardless of the version they pinned.
@@ -87,7 +87,7 @@ runs:
         # For every external consumer this branch is unreachable.
         #
         # `GITHUB_REPOSITORY` lets us defensively assert this: if
-        # someone outside the asamarts/alint repo somehow hits an
+        # someone outside the zeropier/alint repo somehow hits an
         # empty action_ref, we fail loudly rather than run an
         # unexpected installer.
         ACTION_REF: ${{ github.action_ref }}
@@ -96,8 +96,8 @@ runs:
       run: |
         set -euo pipefail
         if [[ -z "${ACTION_REF:-}" ]]; then
-          if [[ "${SOURCE_REPO}" != "asamarts/alint" ]]; then
-            echo "::error::action_ref is empty but the action is running outside asamarts/alint (${SOURCE_REPO}). Pin the action to a tag, e.g. uses: asamarts/alint@v0.20.1" >&2
+          if [[ "${SOURCE_REPO}" != "zeropier/alint" ]]; then
+            echo "::error::action_ref is empty but the action is running outside zeropier/alint (${SOURCE_REPO}). Pin the action to a tag, e.g. uses: zeropier/alint@v0.24.0" >&2
             exit 1
           fi
           ref=""
@@ -116,32 +116,11 @@ runs:
           "${ACTION_REF:-}" \
           "$ALINT_BAKED_VERSION")"
         export ALINT_VERSION="$ver"
-        if [[ -z "$ref" ]]; then
-          install_sh="$ACTION_PATH/install.sh"
-          echo "alint action: installing '${ver}' (action_ref='<local>', install.sh=bundled ${install_sh})"
-          if [[ ! -f "$install_sh" ]]; then
-            echo "::error::local action checkout has no install.sh at ${install_sh}" >&2
-            exit 1
-          fi
-        else
-          echo "alint action: installing '${ver}' (action_ref='${ACTION_REF}', install.sh ref='${ref}')"
-          # Fetch install.sh with retries: raw.githubusercontent.com can return a
-          # transient 403 (rate-limit / CDN edge) that previously failed the action
-          # outright. Portable retry loop (no curl --retry-all-errors version
-          # dependency), up to 3 attempts before giving up.
-          install_url="https://raw.githubusercontent.com/asamarts/alint/${ref}/install.sh"
-          install_sh="${RUNNER_TEMP:-/tmp}/alint-install.sh"
-          for attempt in 1 2 3; do
-            if curl -fsSL "$install_url" -o "$install_sh"; then
-              break
-            fi
-            if [[ "$attempt" -eq 3 ]]; then
-              echo "::error::failed to fetch install.sh from ${install_url} after 3 attempts (transient raw.githubusercontent error, e.g. rate-limit or CDN)" >&2
-              exit 1
-            fi
-            echo "alint action: install.sh fetch failed (attempt ${attempt}/3), retrying in 2s..." >&2
-            sleep 2
-          done
+        install_sh="$ACTION_PATH/install.sh"
+        echo "alint action: installing '${ver}' (action_ref='${ACTION_REF:-<local>}', install.sh=bundled ${install_sh})"
+        if [[ ! -f "$install_sh" ]]; then
+          echo "::error::action checkout has no bundled install.sh at ${install_sh}" >&2
+          exit 1
         fi
         bash "$install_sh"
         echo "$INSTALL_DIR" >> "$GITHUB_PATH"
@@ -184,12 +163,25 @@ runs:
           cli_args+=(--fail-on-warning)
         fi
 
-        # Intentional word-splitting on user-provided extras.
-        # shellcheck disable=SC2206
-        extra=($ALINT_EXTRA)
+        # Parse extra args with POSIX shell quoting semantics and NO pathname
+        # glob expansion (so `--only lint-*` or `--baseline "my dir/base.json"`
+        # reach `alint` verbatim).
+        extra=()
+        if [ -n "$ALINT_EXTRA" ]; then
+          if command -v python3 >/dev/null 2>&1; then
+            while IFS= read -r -d '' tok; do
+              extra+=("$tok")
+            done < <(python3 -c 'import os, shlex, sys; sys.stdout.buffer.write(b"".join(t.encode("utf-8") + b"\0" for t in shlex.split(os.environ["ALINT_EXTRA"])))')
+          else
+            set -f
+            # shellcheck disable=SC2206
+            extra=($ALINT_EXTRA)
+            set +f
+          fi
+        fi
 
         if [ "$ALINT_FORMAT" = "sarif" ]; then
-          out="${RUNNER_TEMP:-/tmp}/alint.sarif"
+          out="$(mktemp "${RUNNER_TEMP:-/tmp}/alint-XXXXXX.sarif")"
           # A non-zero `alint check` (violations found) is a NORMAL SARIF
           # outcome: the file is still written, and a SARIF consumer wants the
           # path precisely when there ARE violations (to upload to code

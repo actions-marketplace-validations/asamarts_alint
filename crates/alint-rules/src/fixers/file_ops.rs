@@ -41,13 +41,19 @@ impl Fixer for FileRemoveFixer {
                 "violation did not carry a path".to_string(),
             ));
         };
+        if let Some(reason) = ctx.write_refusal(path) {
+            return Ok(FixOutcome::Skipped(reason));
+        }
         let abs = ctx.root.join(path);
-        if !abs.exists() {
+        // Use `symlink_metadata` rather than `abs.exists()` so a dangling
+        // symlink (including one whose target was deleted earlier in this pass)
+        // is still seen and removed rather than silently orphaned.
+        let Ok(meta) = std::fs::symlink_metadata(&abs) else {
             return Ok(FixOutcome::Skipped(format!(
                 "{} does not exist",
                 path.display()
             )));
-        }
+        };
         // Yield to a pending content edit: if a content fixer earlier in this
         // pass composed this file, removing it now would let the post-loop flush
         // resurrect it. Skip; the remove applies on a rerun once the edit lands.
@@ -70,7 +76,21 @@ impl Fixer for FileRemoveFixer {
                 path.display()
             )));
         }
-        std::fs::remove_file(&abs).map_err(|source| Error::Io {
+        #[cfg(windows)]
+        let remove_res = {
+            use std::os::windows::fs::FileTypeExt as _;
+            if meta.file_type().is_symlink_dir() {
+                std::fs::remove_dir(&abs)
+            } else {
+                std::fs::remove_file(&abs)
+            }
+        };
+        #[cfg(not(windows))]
+        let remove_res = {
+            let _ = &meta;
+            std::fs::remove_file(&abs)
+        };
+        remove_res.map_err(|source| Error::Io {
             path: abs.clone(),
             source,
         })?;
@@ -174,10 +194,18 @@ impl FileRenameFixer {
             new_basename.push('.');
             new_basename.push_str(ext);
         }
-        Ok(match path.parent() {
+        let target = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.join(&new_basename),
             _ => PathBuf::from(&new_basename),
-        })
+        };
+        // Never move a file into or out of a Git directory (`GIT~1` on
+        // Windows; see `confine_fix_path`).
+        if alint_core::path_names_git_directory(path)
+            || alint_core::path_names_git_directory(&target)
+        {
+            return Err(crate::fixers::creators::git_directory_refusal(&target));
+        }
+        Ok(target)
     }
 }
 
@@ -218,10 +246,18 @@ impl Fixer for FileRenameFixer {
             Ok(target) => target,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
+        // Neither name may reach a Git directory (through a symlink too), or,
+        // for a rule an `extends:`'d ruleset shaped, alint's configuration.
+        if let Some(reason) = ctx
+            .write_refusal(path)
+            .or_else(|| ctx.write_refusal(&new_path))
+        {
+            return Ok(FixOutcome::Skipped(reason));
+        }
 
         let abs_from = ctx.root.join(path);
         let abs_to = ctx.root.join(&new_path);
-        if abs_to.exists() {
+        if abs_to.symlink_metadata().is_ok() {
             // On a case-INSENSITIVE filesystem (macOS/Windows) a pure case flip
             // (`Foo.rs` -> `foo.rs`) reports the target as "existing" because it
             // IS the source file (same inode), which would wrongly abort the
@@ -240,12 +276,13 @@ impl Fixer for FileRenameFixer {
             }
         }
         // In a stage/preview pass (`--diff`), the disk is NOT mutated, so the
-        // `exists()` check above can't see a rename an EARLIER fixer already
-        // staged onto this same target. Two distinct source names can convert to
-        // one target (`fooBar` and `foo_Bar` both -> `foo_bar`); without this the
-        // preview would emit two `rename to <same>` hunks -- a self-conflicting
-        // patch `git apply` rejects/clobbers. Treat an already-staged target as a
-        // collision, mirroring the direct-fix behaviour (the second is skipped).
+        // `symlink_metadata()` check above can't see a rename an EARLIER fixer
+        // already staged onto this same target. Two distinct source names can
+        // convert to one target (`fooBar` and `foo_Bar` both -> `foo_bar`);
+        // without this the preview would emit two `rename to <same>` hunks -- a
+        // self-conflicting patch `git apply` rejects/clobbers. Treat an
+        // already-staged target as a collision, mirroring the direct-fix
+        // behaviour (the second is skipped).
         if let Some(sink) = ctx.stage_ops
             && sink
                 .borrow()
@@ -257,11 +294,10 @@ impl Fixer for FileRenameFixer {
                 new_path.display()
             )));
         }
-        // Yield to a pending content edit on the source: if a content fixer
-        // earlier in this pass composed it, renaming now would strand the
-        // composed bytes at the vacated old path when the flush runs (a
-        // file-duplication corruption). Skip; the rename applies on a rerun.
-        if ctx.has_pending_write(&abs_from) {
+        // Yield to a pending content edit on either source or destination: if a
+        // content fixer earlier in this pass composed either path, renaming now
+        // would strand or clobber the composed bytes when the flush runs.
+        if ctx.has_pending_write(&abs_from) || ctx.has_pending_write(&abs_to) {
             return Ok(FixOutcome::Skipped(format!(
                 "{} has a pending content edit this pass; rerun to rename it",
                 path.display()
@@ -305,7 +341,7 @@ impl Fixer for FileRenameFixer {
         // the same file); allow that through -- mirrors apply()'s A5 same-file
         // check -- so the editor can still offer `Foo.rs` -> `foo.rs`.
         let abs_to = root.join(&new_path);
-        if abs_to.exists() {
+        if std::fs::symlink_metadata(&abs_to).is_ok() {
             let from_canon = std::fs::canonicalize(root.join(path)).ok();
             let to_canon = std::fs::canonicalize(&abs_to).ok();
             let same_file = from_canon.is_some() && from_canon == to_canon;
@@ -381,7 +417,16 @@ impl RelocateFixer {
                 path.display()
             ));
         }
-        Ok(PathBuf::from(basename))
+        // Never move a file into or out of a Git directory: a `.GIT` file
+        // relocated to the root is the repository's `.git` on a
+        // case-insensitive file system (see `confine_fix_path`).
+        let target = PathBuf::from(basename);
+        if alint_core::path_names_git_directory(path)
+            || alint_core::path_names_git_directory(&target)
+        {
+            return Err(crate::fixers::creators::git_directory_refusal(&target));
+        }
+        Ok(target)
     }
 }
 
@@ -420,6 +465,12 @@ impl Fixer for RelocateFixer {
             Ok(target) => target,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
+        if let Some(reason) = ctx
+            .write_refusal(path)
+            .or_else(|| ctx.write_refusal(&new_path))
+        {
+            return Ok(FixOutcome::Skipped(reason));
+        }
 
         let abs_from = ctx.root.join(path);
         let abs_to = ctx.root.join(&new_path);
@@ -585,6 +636,10 @@ impl Fixer for ChmodFixer {
                 "violation did not carry a path".to_string(),
             ));
         };
+        // `set_permissions` follows a symlink, so ask where it leads too.
+        if let Some(reason) = ctx.write_refusal(path) {
+            return Ok(FixOutcome::Skipped(reason));
+        }
         let abs = ctx.root.join(path);
         let Ok(meta) = std::fs::metadata(&abs) else {
             return Ok(FixOutcome::Skipped(format!(
@@ -688,19 +743,18 @@ impl Fixer for DirCreateFixer {
         // ROOT -- and because `dir_create` is fixed-behavior it is honored from any
         // source, so even an untrusted `extends:`'d ruleset could do it on a bare
         // `alint fix` (audit C1, CRITICAL).
-        let abs = match crate::fixers::creators::confine_fix_path(
-            &self.dir,
-            ctx.root,
-            ctx.allow_out_of_root,
-        ) {
+        let abs = match crate::fixers::creators::confine_fix_write(&self.dir, ctx) {
             Ok(p) => p,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
+        // The checks look where the directory lands, which a `..` after a
+        // directory `create_dir_all` makes can move off the path as written.
+        let landing = alint_core::create_landing(&abs);
         // A symlink NODE at the target (incl. a BROKEN one, which `exists()` reads
         // as absent) must not be created through -- `symlink_metadata` does not
         // follow the link. Parity with `FileCreateFixer`; also fixes the raw-errno
         // leak on a dangling symlink (audit M1).
-        if abs
+        if landing
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
         {
@@ -709,17 +763,28 @@ impl Fixer for DirCreateFixer {
                 self.dir.display()
             )));
         }
-        if abs.is_dir() {
+        if landing.is_dir() {
             return Ok(FixOutcome::Skipped(format!(
                 "{} is already a directory",
                 self.dir.display()
             )));
         }
-        if abs.exists() {
+        if landing.exists() {
             // A non-directory (a regular file) already occupies the path -- do NOT
             // clobber it; the mismatch is a human call.
             return Ok(FixOutcome::Skipped(format!(
                 "{} exists but is not a directory",
+                self.dir.display()
+            )));
+        }
+        // `create_dir_all` fails at a file where a parent directory should be.
+        if abs
+            .parent()
+            .and_then(crate::fixers::creators::blocking_ancestor)
+            .is_some()
+        {
+            return Ok(FixOutcome::Skipped(format!(
+                "{} is under a file, not a directory",
                 self.dir.display()
             )));
         }
@@ -742,6 +807,10 @@ impl Fixer for DirCreateFixer {
     }
 
     // No `fix_edit`: an empty directory has no editor/worktree-edit form.
+
+    fn created_dir(&self) -> Option<&Path> {
+        Some(&self.dir)
+    }
 }
 
 #[cfg(test)]
@@ -749,16 +818,84 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn dir_create_names_the_directory_it_creates() {
+        // `fix --dry-run` checks this directory against the walk.
+        let fixer = DirCreateFixer::new(PathBuf::from("build/out"), Applicability::Safe);
+        assert_eq!(fixer.created_dir(), Some(Path::new("build/out")));
+    }
+
     fn make_ctx(tmp: &TempDir, dry_run: bool) -> FixContext<'_> {
-        FixContext {
-            root: tmp.path(),
-            dry_run,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: None,
-            process_environment: None,
+        FixContext::new(tmp.path(), dry_run)
+    }
+
+    /// A whole-file op never changes the mode of, removes, renames or moves a
+    /// file in `.git` (through a symlink: `set_permissions` follows one), nor,
+    /// for a rule an `extends:`'d ruleset shaped, alint's configuration.
+    #[cfg(unix)]
+    #[test]
+    fn whole_file_ops_never_touch_the_git_directory_or_extended_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            root.join(".git/hooks/pre-commit"),
+            PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(".git/hooks/pre-commit", root.join("hook.sh")).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        for name in [".alint.yml", "Alint.yml", "sub/.alint.yml"] {
+            std::fs::write(root.join(name), "version: 1\n").unwrap();
         }
+        let at = |path: &str| Violation::new("x").with_path(PathBuf::from(path));
+        let refused = |outcome: Result<FixOutcome>, why: &str| {
+            assert!(
+                matches!(&outcome, Ok(FixOutcome::Skipped(reason)) if reason.contains(why)),
+                "{outcome:?}"
+            );
+        };
+        let ctx = make_ctx(&tmp, false);
+        refused(
+            ChmodFixer::new(true, Applicability::Safe).apply(&at("hook.sh"), &ctx),
+            "Git directory",
+        );
+        refused(
+            FileRemoveFixer::new(Applicability::Safe).apply(&at("hook.sh"), &ctx),
+            "Git directory",
+        );
+        let mode = std::fs::metadata(root.join(".git/hooks/pre-commit"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+        let extended = make_ctx(&tmp, false).with_extended_source(true);
+        let configuration = "an alint configuration file";
+        refused(
+            FileRemoveFixer::new(Applicability::Safe).apply(&at(".alint.yml"), &extended),
+            configuration,
+        );
+        refused(
+            FileRenameFixer::new(CaseConvention::Lower).apply(&at("Alint.yml"), &extended),
+            configuration,
+        );
+        refused(
+            RelocateFixer::new(Applicability::Safe).apply(&at("sub/.alint.yml"), &extended),
+            configuration,
+        );
+        refused(
+            DirCreateFixer::new(".alint.d".into(), Applicability::Safe).apply(&at("x"), &extended),
+            configuration,
+        );
+        for name in [".alint.yml", "Alint.yml", "sub/.alint.yml"] {
+            assert!(root.join(name).is_file(), "{name}");
+        }
+        assert!(!root.join(".alint.d").exists());
+        // The user's own rule still renames one.
+        let outcome = FileRenameFixer::new(CaseConvention::Lower).apply(&at("Alint.yml"), &ctx);
+        assert!(matches!(outcome, Ok(FixOutcome::Applied(_))), "{outcome:?}");
     }
 
     #[cfg(unix)]
@@ -1278,15 +1415,7 @@ mod tests {
         tmp: &'a TempDir,
         sink: &'a std::cell::RefCell<Vec<FixEdit>>,
     ) -> FixContext<'a> {
-        FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: Some(sink),
-            process_environment: None,
-        }
+        FixContext::new(tmp.path(), false).with_stage_ops(Some(sink))
     }
 
     #[test]
@@ -1379,6 +1508,23 @@ mod tests {
     }
 
     #[test]
+    fn dir_create_declines_under_a_file_in_every_mode() {
+        // `create_dir_all` fails at a file where a parent directory should be.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("docs"), b"a file, not a dir\n").unwrap();
+        for dry_run in [true, false] {
+            let out = DirCreateFixer::new(PathBuf::from("docs/api"), Applicability::Safe)
+                .apply(&Violation::new("x"), &make_ctx(&tmp, dry_run))
+                .unwrap();
+            assert!(
+                matches!(out, FixOutcome::Skipped(ref r) if r.contains("under a file")),
+                "dry_run={dry_run}: {out:?}"
+            );
+        }
+        assert!(tmp.path().join("docs").is_file(), "the file is untouched");
+    }
+
+    #[test]
     fn dir_create_dry_run_does_not_create() {
         let tmp = TempDir::new().unwrap();
         let out = DirCreateFixer::new(PathBuf::from("docs"), Applicability::Safe)
@@ -1439,15 +1585,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let abs_target = outside.path().join("allowed");
-        let ctx = FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: true,
-            compose: None,
-            stage_ops: None,
-            process_environment: None,
-        };
+        let ctx = FixContext::new(tmp.path(), false).with_allow_out_of_root(true);
         let out = DirCreateFixer::new(abs_target.clone(), Applicability::Safe)
             .apply(&Violation::new("x"), &ctx)
             .unwrap();
@@ -1461,18 +1599,74 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dir_create_refuses_a_broken_symlink_target_with_a_clean_skip() {
-        // Audit M1: a broken symlink at the target -> a clean "not a directory"
-        // skip, not a raw errno (`exists()` reads a broken symlink as absent, so
-        // the guard is `symlink_metadata`-based).
+        // Audit M1 + D1#1: an in-tree broken symlink at the target -> a clean
+        // "not a directory (a symlink)" skip; an escaping broken symlink is
+        // refused even earlier by path confinement.
         let tmp = TempDir::new().unwrap();
-        std::os::unix::fs::symlink("/nonexistent-target-xyz", tmp.path().join("docs")).unwrap();
+        std::os::unix::fs::symlink("nonexistent-local", tmp.path().join("docs")).unwrap();
         let out = DirCreateFixer::new(PathBuf::from("docs"), Applicability::Safe)
             .apply(&Violation::new("x"), &make_ctx(&tmp, false))
             .unwrap();
         assert!(
             matches!(out, FixOutcome::Skipped(ref r) if r.contains("symlink")),
-            "a broken symlink is a clean skip, got {out:?}"
+            "an in-tree broken symlink is a clean skip, got {out:?}"
         );
+        std::os::unix::fs::symlink("/nonexistent-target-xyz", tmp.path().join("escape")).unwrap();
+        let out = DirCreateFixer::new(PathBuf::from("escape"), Applicability::Safe)
+            .apply(&Violation::new("x"), &make_ctx(&tmp, false))
+            .unwrap();
+        assert!(
+            matches!(out, FixOutcome::Skipped(ref r) if r.contains("escapes")),
+            "an escaping broken symlink is refused by confinement, got {out:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_remove_deletes_dangling_and_directory_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("realdir")).unwrap();
+        std::os::unix::fs::symlink("nonexistent-target", tmp.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("realdir"), tmp.path().join("linkdir")).unwrap();
+
+        for name in ["dangling", "linkdir"] {
+            let v = Violation::new("symlink").with_path(Path::new(name));
+            let out = FileRemoveFixer::new(Applicability::Safe)
+                .apply(&v, &make_ctx(&tmp, false))
+                .unwrap();
+            assert!(matches!(out, FixOutcome::Applied(_)), "{name}: {out:?}");
+            assert!(
+                tmp.path().join(name).symlink_metadata().is_err(),
+                "{name} must be removed"
+            );
+        }
+        assert!(tmp.path().join("realdir").is_dir(), "target dir untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_rename_refuses_dangling_symlink_collision_and_pending_write() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("BadName.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink("nonexistent-target", tmp.path().join("bad_name.txt")).unwrap();
+        let v = Violation::new("case").with_path(Path::new("BadName.txt"));
+        let fixer = FileRenameFixer::new(CaseConvention::Snake);
+        let out = fixer.apply(&v, &make_ctx(&tmp, false)).unwrap();
+        assert!(
+            matches!(out, FixOutcome::Skipped(ref r) if r.contains("already exists")),
+            "dangling symlink at destination must not be clobbered: {out:?}"
+        );
+        assert!(tmp.path().join("BadName.txt").exists());
+        assert!(
+            tmp.path()
+                .join("bad_name.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // `fix_edit` must also decline when a dangling symlink occupies the destination.
+        assert!(fixer.fix_edit(&v, b"hello", tmp.path()).is_none());
     }
 
     #[test]
@@ -1481,15 +1675,7 @@ mod tests {
         // nothing to the sink.
         let tmp = TempDir::new().unwrap();
         let sink = std::cell::RefCell::new(Vec::new());
-        let ctx = FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: Some(&sink),
-            process_environment: None,
-        };
+        let ctx = FixContext::new(tmp.path(), false).with_stage_ops(Some(&sink));
         let out = DirCreateFixer::new(PathBuf::from("docs"), Applicability::Safe)
             .apply(&Violation::new("x"), &ctx)
             .unwrap();
@@ -1818,15 +2004,7 @@ mod tests {
         // matches the guard's lookup.
         buf.borrow_mut()
             .insert(tmp.path().join("Cargo.lock"), b"# created\n".to_vec());
-        let ctx = FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: Some(&buf),
-            stage_ops: None,
-            process_environment: None,
-        };
+        let ctx = FixContext::new(tmp.path(), false).with_compose(Some(&buf));
         let out = RelocateFixer::new(Applicability::Unsafe)
             .apply(
                 &Violation::new("x").with_path(Path::new("sub/Cargo.lock")),

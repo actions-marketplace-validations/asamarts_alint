@@ -51,7 +51,32 @@ A value that is *fully* resolved by interpolation is re-typed, so an env-driven 
 subject_max_length: "{{env.MAX_SUBJECT | default('72')}}"   # validates as the integer 72
 ```
 
-A consequence: a string-typed field whose env value is bare-numeric (`"72"`) or bare-bool (`"true"`) re-types too; if the field truly wants those characters as a string, the subsequent validation surfaces a clear type error.
+A consequence: a string-typed field whose env value is bare-numeric (`"72"`) or bare-bool (`"true"`) re-types too, and validation then rejects it with a type error. alint shows that error as `<redacted>`, because it would quote the value, which may be a secret.
+
+## What alint shows of a value from the environment
+
+A value read from the environment may be a secret, so alint keeps it out of what it prints:
+
+- A configuration error that could quote the value shows `<redacted>` in its place. alint repeats the failed step with every such value masked (a string replaced, a number moved one step, a boolean flipped) and shows the real error only when the masked run fails with the same message, which then cannot quote one of them. An unknown option or an unsupported field stays readable this way, except in a rule whose `fix:` block or manifest-path `scope_filter:` reads the environment: alint cannot mask those, so that rule's errors stay redacted.
+- A rule with any field read from the environment, other than `policy_url`, reports its findings with redacted evidence, as [`sensitive: true`](/docs/configuration/#sensitive-all-rules-v019) does. When the field chooses files (`paths:`, `scope_filter:`, a selector such as `select:`, or a nested `require:`), the paths are `<redacted>` too, in reports and in the warnings `alint fix` prints.
+- A `pattern:` read from the environment, or in a `sensitive: true` rule, gets no warning about its `^` or `$` anchors: the warning would say how the pattern starts or ends.
+- A value in a top-level field (`extends:`, `ignore:`, `facts:`, `baseline:`, `version:`) is replaced with `<redacted>` wherever an error or warning prints it, including printed as a path or as a remote URL without its credentials.
+- A selector with a dotted name (`targets.files`, `source.file`) and a nested rule's `when_iter:` choose files too, including a `when_iter:` that reads `env.X` as it runs or a var that holds a value from the environment, and `alint explain` shows the `fix:` line of a rule with redacted findings as `<redacted>`, since a fixer's description can quote its other fields.
+- A redaction marker (`<redacted:...>`) leaves out a `<redacted>` path, so it says nothing about which file a finding is in, and the warning `alint baseline`, `check --baseline`, `fix` and the language server print for a file they cannot fingerprint shows such a path as `<redacted>`.
+- From v0.22, the fingerprint of a finding with a `<redacted>` path leaves the path out, in the baseline file and in SARIF (`partialFingerprints`) and GitLab output, so someone holding one of them cannot test a guessed path against it. A rule's findings with `<redacted>` paths share one fingerprint, and a baseline grandfathers them by count. v0.22 still matches a baseline file v0.21 wrote for them; v0.23 will not, so re-run `alint baseline` before upgrading to it.
+- From v0.23, a baseline no longer matches the fingerprints v0.21 wrote for these findings: the findings count as new and those entries as stale. Regenerate such a file once with `alint baseline --accept-new`.
+- From v0.23, SARIF output gives each repeat of such a fingerprint within a run a fingerprint derived from the shared one and its occurrence, as GitLab output already does, so GitHub code scanning keeps them as separate alerts. Both number the findings by the line, column and message each shows (their paths all show as `<redacted>`), SARIF's baselined findings first, and the first keeps the shared fingerprint, which the baseline records.
+- A `JSONPath`, or a `when_iter:` or nested rule's `when:` expression, is masked with one that still parses, so an unrelated error after it stays readable.
+- `alint baseline`'s confirmation, and `alint facts` for a fact value (a `custom:` command given the value as an argument can print it), show `<redacted>` in its place.
+
+Two kinds of value are still printed: a boolean, and a value an error prints in fewer than four characters. Removing every occurrence of those would garble the message, and they are too short to be much of a secret. A value for an option with a fixed set of choices (`style: tabs`) cannot be masked with another valid choice, so an unrelated error after it in the same rule stays redacted.
+
+From v0.24, that four-character threshold applies only to text-replacement scrubbing; paths and names derived from the environment in `extends:` targets, `extends:` rule filters (`only:` / `except:`), `baseline:` paths, and `alint fix` configuration-file refusals are masked structurally as `<redacted>` regardless of length.
+
+These are outside what alint recognizes:
+
+- A `since:` written in the deprecated `${VAR}` form is expanded when the rule runs, not at load, so it does not count as read from the environment and the rule's findings are not redacted. Its range error shows the reference as written. The [`{{env.X}}` form](#migrating-from-the-v0921-var-syntax) has neither gap.
+- `alint facts` recognizes a value as it was read. A `custom:` command that prints it changed (encoded, split, or in another case) shows it.
 
 ## `env.X` in `when:` expressions
 

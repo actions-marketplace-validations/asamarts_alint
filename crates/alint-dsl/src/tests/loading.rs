@@ -65,7 +65,7 @@ rules:
     vars:
       dir: packages
 ";
-    let cfg: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let cfg: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let final_cfg = cfg.finalize(Some(test_catalog())).unwrap();
     assert_eq!(final_cfg.rules.len(), 1);
     let r = &final_cfg.rules[0];
@@ -94,7 +94,7 @@ rules:
     id: apps-have-readme
     vars: { dir: apps }
 ";
-    let cfg: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let cfg: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let final_cfg = cfg.finalize(Some(test_catalog())).unwrap();
     let ids: Vec<&str> = final_cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
@@ -123,7 +123,7 @@ rules:
     level: error
     vars: { dir: services }
 ";
-    let cfg: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let cfg: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let final_cfg = cfg.finalize(Some(test_catalog())).unwrap();
     assert_eq!(final_cfg.rules[0].level, alint_core::Level::Error);
 }
@@ -143,7 +143,7 @@ rules:
   - extends_template: contains-template
     id: packages-have-readmes
 ";
-    let raw: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let raw: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
     assert!(
         error.contains("`paths` is not supported by `dir_contains`"),
@@ -151,6 +151,38 @@ rules:
     );
     assert!(error.contains("template `contains-template`"), "{error}");
 }
+
+#[test]
+fn configured_field_error_leaves_out_a_template_id_read_from_the_environment() {
+    #[derive(Debug)]
+    struct TemplateEnvironment;
+    impl crate::EnvironmentProvider for TemplateEnvironment {
+        fn get(&self, name: &str) -> Option<String> {
+            (name == "TEMPLATE").then(|| "contains-template".to_string())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join(".alint.yml");
+    std::fs::write(
+        &config,
+        "version: 1\ntemplates:\n  - id: contains-template\n    kind: dir_contains\n    \
+         paths: packages/*\n    select: packages/*\n    require: README.md\n    level: error\n\
+         rules:\n  - extends_template: '{{env.TEMPLATE}}'\n    id: packages-have-readmes\n",
+    )
+    .unwrap();
+    let options = LoadOptions {
+        environment: std::sync::Arc::new(TemplateEnvironment),
+        ..LoadOptions::with_catalog(test_catalog())
+    };
+    let error = load_with(&config, &options).unwrap_err().to_string();
+    assert!(
+        error.contains("`paths` is not supported by `dir_contains`"),
+        "{error}"
+    );
+    assert!(error.contains("supplied by a template"), "{error}");
+    assert!(!error.contains("contains-template"), "{error}");
+}
+
 #[test]
 fn nested_configured_field_error_names_the_template_that_supplied_require() {
     let yaml = r"
@@ -169,7 +201,7 @@ rules:
   - extends_template: nested-template
     id: packages-have-readmes
 ";
-    let raw: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let raw: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
     assert!(error.contains("nested rule #0 (`dir_contains`)"), "{error}");
     assert!(error.contains("`paths` is not supported"), "{error}");
@@ -184,7 +216,7 @@ fn nested_rule_rejects_synthesized_parent_fields() {
              select: packages/*\n    require:\n      - kind: file_exists\n        \
              paths: \"{{path}}/README.md\"\n        {field}\n    level: error\n"
         );
-        let raw: RawConfig = yaml_serde::from_str(&yaml).unwrap();
+        let raw: RawConfig = alint_core::yaml::from_str(&yaml).unwrap();
         let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
         assert!(
             error.contains("not supported on a nested rule"),
@@ -251,7 +283,7 @@ rules:
     expect_matches: false
     level: error
 ";
-    let raw: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let raw: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
     assert!(
         error.contains("`expect_matches` is not supported by `file_exists`"),
@@ -270,7 +302,7 @@ rules:
     fix: null
     level: error
 ";
-    let raw: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let raw: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
     assert!(
         error.contains("`fix` is not supported by `command_idempotent`"),
@@ -289,7 +321,7 @@ rules:
     fix: null
     level: error
 ";
-    let raw: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let raw: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
     assert!(
         error.contains("`fix` for `file_exists` must select exactly one operation"),
@@ -310,7 +342,7 @@ fn configured_null_scope_filter_is_rejected_for_supported_kinds() {
              \x20   level: error\n\
              \x20   {options}\n"
         );
-        let raw: RawConfig = yaml_serde::from_str(&yaml).unwrap();
+        let raw: RawConfig = alint_core::yaml::from_str(&yaml).unwrap();
         let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
         assert!(
             error.contains("`scope_filter` must be a mapping with at least one predicate"),
@@ -330,7 +362,7 @@ rules:
     scope_filter: null
     level: error
 ";
-    let raw: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let raw: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let error = raw.finalize(Some(test_catalog())).unwrap_err().to_string();
     assert!(
         error.contains("`scope_filter` is not supported by `file_exists`"),
@@ -350,7 +382,7 @@ rules:
   - extends_template: typo-template
     id: my-rule
 ";
-    let cfg: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let cfg: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let err = cfg.finalize(Some(test_catalog())).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("typo-template"));
@@ -373,7 +405,7 @@ rules:
   - extends_template: outer
     id: my-rule
 ";
-    let cfg: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let cfg: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let err = cfg.finalize(Some(test_catalog())).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("leaf-only"));
@@ -399,7 +431,7 @@ rules:
     id: my-rule
     vars: { dir: pkg }
 ";
-    let cfg: RawConfig = yaml_serde::from_str(yaml).unwrap();
+    let cfg: RawConfig = alint_core::yaml::from_str(yaml).unwrap();
     let final_cfg = cfg.finalize(Some(test_catalog())).unwrap();
     let r = &final_cfg.rules[0];
     let paths = r.paths.as_ref().unwrap();
@@ -536,11 +568,11 @@ fn extended_config_allow_out_of_root_does_not_lift_confinement_before_reject() {
 }
 
 #[test]
-fn deeply_nested_flow_config_is_rejected_before_libyaml_parses_it() {
+fn deeply_nested_flow_config_is_rejected_before_it_is_parsed() {
     // W2 wiring regression: a config whose YAML nests flow collections far too
     // deep must be rejected by the pre-parse `flow_depth_within_limit` guard
-    // BEFORE it reaches yaml_serde/libyaml-rs (which is super-linear on flow
-    // nesting and would hang the run). The `yaml_depth` unit tests only cover
+    // BEFORE it reaches the parser (libyaml-rs, alint's parser until v0.23, was
+    // super-linear on flow nesting and hung the run). The `yaml_depth` unit tests only cover
     // the scanner in isolation; this pins that the config loader actually calls
     // it, so a deleted guard here would fail rather than silently reopen the DoS.
     let tmp = tempfile::tempdir().unwrap();
@@ -559,41 +591,76 @@ fn deeply_nested_flow_config_is_rejected_before_libyaml_parses_it() {
 }
 
 #[test]
-fn bom_prefixed_config_bombs_are_rejected_before_libyaml_parses_them() {
+fn bom_prefixed_config_bombs_are_rejected_before_they_expand() {
     // Regression: the guards scan the RAW config text, and a leading BOM put
-    // their lexer one column behind libyaml on line 1, so `\u{feff}--- '...`
-    // hid a flow bomb (7.7 s) or an alias bomb (3.5 GB) inside a phantom
-    // single-quoted scalar. Both reported repros, through the real loader.
+    // their lexer one column behind the parser v0.22 used on line 1, so
+    // `\u{feff}--- '...` hid a flow bomb (7.7 s) or an alias bomb (3.5 GB)
+    // inside a phantom single-quoted scalar. One leading BOM is now dropped
+    // before the guards and the parser read the text, so both read `---` as a
+    // marker and the quoted text as one scalar: each reported repro is a config
+    // that is a string, refused at once. Unquoted, each bomb is refused.
     let tmp = tempfile::tempdir().unwrap();
     let cfg = tmp.path().join(".alint.yml");
     let n = 60_000;
     let flow = format!("\u{feff}--- 'x: {}1{}\n'\n", "[".repeat(n), "]".repeat(n));
-    std::fs::write(&cfg, flow).unwrap();
-    let err = load(&cfg).unwrap_err().to_string();
-    assert!(err.contains("flow nesting"), "BOM flow bomb; got: {err}");
     let alias = format!(
-        "\u{feff}--- 'k: {{a: &a [{}], b: [{}], c: \"{{{{env.HOME}}}}\"}}\n'\n",
+        "\u{feff}--- 'k: {{a: &a [{}], b: [{}], c: \"{{{{env.HOME | default(\"x\")}}}}\"}}\n'\n",
         "1,".repeat(1000),
         "*a,".repeat(50_000)
     );
-    std::fs::write(&cfg, &alias).unwrap();
-    let err = load(&cfg).unwrap_err().to_string();
-    assert!(
-        err.contains("alias expansion"),
-        "BOM alias bomb; got: {err}"
+    for text in [&flow, &alias] {
+        std::fs::write(&cfg, text).unwrap();
+        for (err, expected) in [
+            (
+                load(&cfg).unwrap_err().to_string(),
+                "expected struct RawConfig",
+            ),
+            (
+                crate::parse(text).unwrap_err().to_string(),
+                "expected struct Config",
+            ),
+        ] {
+            assert!(
+                err.contains("invalid type: string") && err.contains(expected),
+                "BOM quoted shape; got: {}",
+                &err[..err.len().min(200)]
+            );
+        }
+    }
+    let flow = format!("\u{feff}---\nx: {}1{}\n", "[".repeat(n), "]".repeat(n));
+    std::fs::write(&cfg, &flow).unwrap();
+    for err in [
+        load(&cfg).unwrap_err().to_string(),
+        crate::parse(&flow).unwrap_err().to_string(),
+    ] {
+        assert!(err.contains("flow nesting"), "BOM flow bomb; got: {err}");
+    }
+    // A stream may start with `...` (after the dropped BOM), so this one is
+    // valid YAML: its aliases are charged against the expansion budget.
+    let small = "\u{feff}...\na: &a [1]\nb: [*a, *a]\n";
+    assert!(alint_core::yaml::from_str::<alint_core::yaml::Value>(small).is_ok());
+    let valid = format!(
+        "\u{feff}...\na: &a [{}]\nb: [{}]\n",
+        "1,".repeat(1000),
+        "*a,".repeat(50_000)
     );
-    let err = crate::parse(&alias).unwrap_err().to_string();
-    assert!(
-        err.contains("alias expansion"),
-        "BOM alias bomb; got: {err}"
-    );
+    std::fs::write(&cfg, &valid).unwrap();
+    for err in [
+        load(&cfg).unwrap_err().to_string(),
+        crate::parse(&valid).unwrap_err().to_string(),
+    ] {
+        assert!(
+            err.contains("alias expansion"),
+            "BOM alias bomb; got: {err}"
+        );
+    }
 }
 
 #[test]
-fn big_scalar_alias_bomb_config_is_rejected_before_libyaml_parses_it() {
+fn big_scalar_alias_bomb_config_is_rejected_before_it_expands() {
     // Regression: the alias budget counted nodes, so a 1 MB anchored scalar
     // replayed 4000 times (4000 nodes, 4 GB of string copies into the
-    // `yaml_serde::Value` the loader builds) passed the guard.
+    // `ayaml::Value` the loader builds) passed the guard.
     let body = format!(
         "x: &a \"{}\"\ny: [{}]\n",
         "x".repeat(1_000_000),
@@ -1085,4 +1152,141 @@ fn load_resolves_https_extends_via_cache_hit() {
     let cfg = load_with(&config_path, &opts).unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["inherited", "local"]);
+}
+
+#[test]
+fn a_condition_that_reads_the_environment_marks_its_field_sensitive() {
+    // A `when:` or a nested rule's `when_iter:` that reads `env.X` as it runs,
+    // or a var whose value came from the environment, decides what a rule
+    // reports, so the field counts as read from the environment.
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join(".alint.yml");
+    std::fs::write(
+        &config,
+        "version: 1\nvars:\n  wanted: \"{{env.ALINT_TEST_UNSET_WANTED | default('a')}}\"\n\
+         rules:\n\
+         \x20 - id: env-iter\n    kind: for_each_dir\n    select: 'pkgs/*'\n    \
+         when_iter: 'iter.basename == env.ALINT_TEST_UNSET_WANTED'\n    \
+         require: [{ kind: file_exists, paths: '{path}/README.md' }]\n    level: error\n\
+         \x20 - id: var-iter\n    kind: for_each_dir\n    select: 'pkgs/*'\n    \
+         when_iter: 'iter.basename == vars.wanted'\n    \
+         require: [{ kind: file_exists, paths: '{path}/README.md' }]\n    level: error\n\
+         \x20 - id: env-when\n    kind: file_exists\n    paths: README.md\n    \
+         when: 'env.ALINT_TEST_UNSET_WANTED == \"a\"'\n    level: error\n\
+         \x20 - id: literal-iter\n    kind: for_each_dir\n    select: 'pkgs/*'\n    \
+         when_iter: 'iter.basename == \"a\"'\n    \
+         require: [{ kind: file_exists, paths: '{path}/README.md' }]\n    level: error\n",
+    )
+    .unwrap();
+    let loaded = crate::load(&config).unwrap();
+    let fields = |id: &str| {
+        loaded
+            .rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .unwrap()
+            .sensitive_fields
+            .clone()
+    };
+    assert!(
+        fields("env-iter").contains("when_iter"),
+        "{:?}",
+        fields("env-iter")
+    );
+    assert!(
+        fields("var-iter").contains("when_iter"),
+        "{:?}",
+        fields("var-iter")
+    );
+    assert!(
+        fields("env-when").contains("when"),
+        "{:?}",
+        fields("env-when")
+    );
+    assert!(
+        fields("literal-iter").is_empty(),
+        "{:?}",
+        fields("literal-iter")
+    );
+}
+
+/// A rule an `extends:`'d ruleset, a nested config or an extended template
+/// shaped is marked, so its fixes never write alint's configuration; the
+/// user's own rules, drop-ins included, are not. Every local file the
+/// configuration came from is recorded.
+#[test]
+fn extended_and_nested_rules_are_marked_and_config_files_recorded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
+    std::fs::create_dir_all(root.join(".alint.d")).unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    let rule =
+        |id: &str| format!("  - {{id: {id}, kind: file_exists, paths: {id}.md, level: warning}}\n");
+    std::fs::write(
+        root.join("vendor/policy.yml"),
+        format!(
+            "version: 1\nrules:\n{}{}templates:\n  - {{id: tpl, kind: file_exists, \
+             paths: t.md, level: warning}}\n",
+            rule("inherited"),
+            rule("overridden")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".alint.yml"),
+        format!(
+            "version: 1\nnested_configs: true\nextends: [./vendor/policy.yml]\nrules:\n{}\
+             \x20 - {{id: overridden, level: error}}\n\
+             \x20 - {{id: from-template, extends_template: tpl}}\n",
+            rule("own")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".alint.d/10-team.yml"),
+        format!("version: 1\nrules:\n{}", rule("drop-in")),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pkg/.alint.yml"),
+        format!("version: 1\nrules:\n{}", rule("nested")),
+    )
+    .unwrap();
+
+    let config = load(&root.join(".alint.yml")).unwrap();
+    let marked: std::collections::BTreeMap<&str, bool> = config
+        .rules
+        .iter()
+        .map(|spec| (spec.id.as_str(), spec.extended_source))
+        .collect();
+    let expected: std::collections::BTreeMap<&str, bool> = [
+        ("inherited", true),
+        ("overridden", true),
+        ("from-template", true),
+        ("own", false),
+        ("drop-in", false),
+    ]
+    .into_iter()
+    .collect();
+    for (id, extended) in &expected {
+        assert_eq!(marked.get(id), Some(extended), "{id}: {marked:?}");
+    }
+    let nested = config
+        .rules
+        .iter()
+        .find(|spec| spec.id.contains("nested"))
+        .expect("the nested rule loads");
+    assert!(nested.extended_source, "{}", nested.id);
+
+    let canonical = |rel: &str| root.join(rel).canonicalize().unwrap();
+    let mut files = config.config_files.clone();
+    files.sort();
+    let mut want = vec![
+        canonical(".alint.yml"),
+        canonical(".alint.d/10-team.yml"),
+        canonical("vendor/policy.yml"),
+    ];
+    want.sort();
+    assert_eq!(files, want);
 }

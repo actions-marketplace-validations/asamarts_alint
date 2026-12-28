@@ -11,12 +11,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{AnalysisTime, AnalysisTimeUnavailable};
 
-type ProcessEnvironment = BTreeMap<String, String>;
+pub(crate) type ProcessEnvironment = BTreeMap<String, String>;
 type ScopedEnvironmentRegistry = Mutex<HashMap<PathBuf, Arc<ProcessEnvironment>>>;
 
 static SCOPED_PROCESS_ENVIRONMENTS: LazyLock<ScopedEnvironmentRegistry> =
@@ -86,11 +87,19 @@ const GIT_LOCAL_ENV_VARS: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 
-fn clear_git_repository_env(
+/// The ceiling a scoped environment may set: it only narrows discovery, and
+/// the embedder sets it to keep discovery inside its own sandbox (`alint
+/// test` sets the sandbox's parent).
+const SCOPED_CEILING: &str = "GIT_CEILING_DIRECTORIES";
+
+pub(crate) fn clear_git_repository_env(
     command: &mut Command,
     scoped_environment: Option<&ProcessEnvironment>,
 ) {
     for name in GIT_LOCAL_ENV_VARS {
+        if *name == SCOPED_CEILING && scoped_environment.is_some() {
+            continue;
+        }
         // `Command::env_remove` forces Rust to copy the complete process
         // environment at spawn time, even when the named variable is absent.
         // Preserve the direct-inheritance fast path without weakening scoped
@@ -105,8 +114,55 @@ fn clear_git_repository_env(
     }
 }
 
-fn git_command(root: &Path) -> Command {
+/// Whether this process may run no Git command ([`deny_for_process`]).
+static DENIED: AtomicBool = AtomicBool::new(false);
+
+/// Run no Git command in this process from now on. Git runs the commands a
+/// repository's own `.git/config` names (`core.fsmonitor` when it reads the
+/// index, `gpg.program` to verify a signature), so `alint --no-spawn` and
+/// `--untrusted` call this before they read a config. Each helper in this module then reads as
+/// Git finding no repository: a rule that needs Git reports an analysis
+/// failure instead of running it.
+pub fn deny_for_process() {
+    DENIED.store(true, Ordering::Relaxed);
+}
+
+/// The environment of every Git command alint-core's unit tests run, those
+/// of the code under test included: no system or global configuration file,
+/// and no global excludes or attributes file (`$XDG_CONFIG_HOME/git/ignore`,
+/// which `GIT_CONFIG_GLOBAL` does not cover; a path below the null device
+/// reads as no file). A test's repository then reads the same on every
+/// machine: a host whose global excludes listed `*.txt` hid the files tests
+/// wrote, and `git add` refused them.
+#[cfg(test)]
+pub(crate) const TEST_GIT_ENVIRONMENT: [(&str, &str); 3] = {
+    const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
+        ("XDG_CONFIG_HOME", NULL_DEVICE),
+    ]
+};
+
+/// A `git` command for a unit test's own setup, in [`TEST_GIT_ENVIRONMENT`].
+#[cfg(test)]
+pub(crate) fn test_git() -> Command {
     let mut command = Command::new("git");
+    command.envs(TEST_GIT_ENVIRONMENT);
+    command
+}
+
+/// A Git command for `root`, naming the repository alint found for it
+/// ([`repository::find_repository`]) with `--git-dir` and `--work-tree`, so
+/// Git discovers none: a directory shaped like a bare repository is content,
+/// never a repository, whatever the Git version. `None` when there is no
+/// repository to name; the caller then reads the result as Git's failure to
+/// find one, and no Git command runs; so it is after
+/// [`deny_for_process`].
+fn git_command(root: &Path) -> Option<Command> {
+    if DENIED.load(Ordering::Relaxed) {
+        return None;
+    }
     let environment = SCOPED_PROCESS_ENVIRONMENTS
         .lock()
         .ok()
@@ -117,27 +173,46 @@ fn git_command(root: &Path) -> Command {
             let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
             environments.get(&key).cloned()
         });
+    // Only a scoped environment sets a ceiling (`alint test`'s sandbox); the
+    // host's is cleared below, as before.
+    let ceiling = environment
+        .as_deref()
+        .and_then(|environment| environment.get(SCOPED_CEILING))
+        .map(String::as_str);
+    let repository = repository::find_repository(root, ceiling, environment.as_deref())?;
+    let mut command = Command::new("git");
     if let Some(environment) = environment.as_deref() {
         command.env_clear().envs(environment);
     }
     clear_git_repository_env(&mut command, environment.as_deref());
+    #[cfg(test)]
+    command.envs(TEST_GIT_ENVIRONMENT);
     // Repository paths are byte-exact inputs, never user-authored pathspecs;
     // replacement refs are clone-local state, never repository history; log
     // display preferences must not invoke signature verifiers or alter stdout.
+    // `safe.bareRepository` is moot with the repository named; it stays as
+    // defense in depth.
     command.args([
         "--literal-pathspecs",
         "--no-replace-objects",
         "-c",
         "log.showSignature=false",
+        "-c",
+        "safe.bareRepository=explicit",
     ]);
-    command
+    command.args(repository.args());
+    Some(command)
 }
+
 /// Resolve the current HEAD commit's committer timestamp.
 ///
 /// The command emits only `%ct`; raw Git stderr is deliberately excluded from
 /// the stable error returned to rule evaluation and machine formats.
 pub fn head_commit_time(root: &Path) -> Result<AnalysisTime, AnalysisTimeUnavailable> {
-    let mut command = git_command(root);
+    // No repository reads as Git's failure to find one.
+    let Some(mut command) = git_command(root) else {
+        return Err(AnalysisTimeUnavailable::HeadUnavailable);
+    };
     let output = command
         .arg("-C")
         .arg(root)
@@ -207,7 +282,7 @@ pub fn collect_tracked_paths(root: &Path) -> Option<HashSet<PathBuf>> {
     // exotic bytes round-trip correctly. `--full-name` would force
     // repo-root-relative paths, but we want CWD-relative — git's
     // default with `-C <dir>` already gives that.
-    let output = git_command(root)
+    let output = git_command(root)?
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z"])
@@ -279,7 +354,9 @@ pub fn untrack_path(root: &Path, rel_path: &Path, dry_run: bool) -> UntrackOutco
         Some(tracked) if !tracked.contains(rel_path) => return UntrackOutcome::NotTracked,
         Some(_) => {}
     }
-    let mut cmd = git_command(root);
+    let Some(mut cmd) = git_command(root) else {
+        return UntrackOutcome::NotAGitRepo;
+    };
     cmd.arg("-C").arg(root).args(["rm", "--cached", "--quiet"]);
     if dry_run {
         cmd.arg("--dry-run");
@@ -297,16 +374,21 @@ pub fn untrack_path(root: &Path, rel_path: &Path, dry_run: bool) -> UntrackOutco
 /// relative to `root`.
 ///
 /// `base` selects the diff:
-/// - `Some("main")` — `git diff --name-only --relative main...HEAD`
+/// - `Some("main")` — `git diff --raw --relative main...HEAD`
 ///   (three-dot — diff against the merge-base of `main` and
 ///   `HEAD`). Right shape for PR-check use cases.
-/// - `None` — the union of `git diff --cached --name-only --relative`
+/// - `None` — the union of `git diff --cached --raw --relative`
 ///   and `git ls-files --modified --others --exclude-standard` from
 ///   `root`. This includes staged, unstaged, and untracked changes,
 ///   which is the right shape for pre-commit / local-dev use cases.
 ///   Deleted files are also returned (they're in the diff but not on
 ///   disk, so the engine's intersect-with-walked-index step filters
 ///   them out naturally).
+///
+/// A rename is listed under both its old and its new path (`--no-renames`):
+/// git's rename detection would list only the new one, and a rule that reads
+/// the old path (one that requires it, or a selector it fell out of) would
+/// not see it change.
 ///
 /// Returns `None` on the same conditions as
 /// [`collect_tracked_paths`]: `git` not on PATH, `root` outside
@@ -316,20 +398,88 @@ pub fn untrack_path(root: &Path, rel_path: &Path, dry_run: bool) -> UntrackOutco
 /// `alint check --changed` errors out rather than fall back, so
 /// the user's "diff-only" intent isn't silently broken).
 pub fn collect_changed_paths(root: &Path, base: Option<&str>) -> Option<HashSet<PathBuf>> {
-    // Two distinct invocations: ref-based diff vs. working-tree
-    // status. Both emit NUL-separated output so paths with
-    // newlines / non-UTF-8 bytes round-trip.
-    let outputs = if let Some(base) = base {
-        // Defense-in-depth, matching `diff_name_only`: reject a `base`
+    collect_changed_set(root, base).map(|set| set.paths)
+}
+
+/// What `--changed` reads from Git: the changed paths, and which of them Git
+/// lists as a directory, with no file below it listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangedSet {
+    /// The changed paths, root-relative, as [`collect_changed_paths`] lists
+    /// them.
+    pub paths: HashSet<PathBuf>,
+    /// Those of [`Self::paths`] Git lists as a directory: a submodule (a
+    /// gitlink, mode `160000`) added, moved or removed, and an untracked
+    /// repository, which `ls-files --others` lists as `sub/`. What changed
+    /// below one, Git does not say.
+    pub directories: HashSet<PathBuf>,
+}
+
+impl ChangedSet {
+    /// A changed set of `paths`, `directories` among them.
+    #[must_use]
+    pub fn new(paths: HashSet<PathBuf>, directories: HashSet<PathBuf>) -> Self {
+        Self { paths, directories }
+    }
+
+    /// Add the entries of `git diff --raw -z --no-renames` output: each a
+    /// `:<old mode> <new mode> <old id> <new id> <status>` field, then its
+    /// path (two paths for a rename or copy, which `--no-renames` leaves out).
+    /// A path with the gitlink mode on either side is a directory. A field
+    /// that does not parse is taken as a path, so no change is lost.
+    fn add_raw_diff(&mut self, stdout: &[u8]) {
+        let mut chunks = stdout.split(|&b| b == 0).filter(|chunk| !chunk.is_empty());
+        while let Some(chunk) = chunks.next() {
+            let Some(fields) = chunk.strip_prefix(b":") else {
+                self.paths.insert(path_from_git_chunk(chunk));
+                continue;
+            };
+            let mut fields = fields.split(|&b| b == b' ');
+            let modes = [fields.next(), fields.next()];
+            let gitlink = modes.contains(&Some(GITLINK_MODE.as_bytes()));
+            // The old and new object ids, then the status.
+            let paths = match fields.nth(2).and_then(|status| status.first()) {
+                Some(b'R' | b'C') => 2,
+                _ => 1,
+            };
+            for chunk in chunks.by_ref().take(paths) {
+                let path = path_from_git_chunk(chunk);
+                if gitlink {
+                    self.directories.insert(path.clone());
+                }
+                self.paths.insert(path);
+            }
+        }
+    }
+}
+
+/// The mode Git gives a gitlink, a submodule's entry in its superproject.
+const GITLINK_MODE: &str = "160000";
+
+/// [`collect_changed_paths`], with the paths Git lists as a directory marked
+/// ([`ChangedSet::directories`]).
+///
+/// The working tree's set (`base` `None`) also reads `git diff-files --raw`,
+/// in parallel with the rest, for which of the paths `ls-files --modified`
+/// lists are submodules: a submodule whose checked-out commit moved, or whose
+/// directory was removed, before `git add`.
+pub fn collect_changed_set(root: &Path, base: Option<&str>) -> Option<ChangedSet> {
+    // Distinct invocations: ref-based diff vs. working-tree status. All emit
+    // NUL-separated output so paths with newlines / non-UTF-8 bytes
+    // round-trip.
+    let mut set = ChangedSet::default();
+    if let Some(base) = base {
+        // Defense-in-depth, matching `diff_range`: reject a `base`
         // starting with `-` explicitly (treat as "no changed-set"), in
         // addition to the `--end-of-options` guard below.
         if base.starts_with('-') {
             return None;
         }
-        let output = git_command(root)
+        let output = git_command(root)?
             .arg("-C")
             .arg(root)
-            .args(["diff", "--name-only", "--relative", "-z"])
+            .args(["diff", "--raw", "--no-renames", "--relative", "-z"])
             // `--end-of-options` so a `base`/`since` starting with `-`
             // can't be parsed as a git OPTION (e.g. `--output=…`, which
             // would write/truncate an arbitrary file).
@@ -337,31 +487,61 @@ pub fn collect_changed_paths(root: &Path, base: Option<&str>) -> Option<HashSet<
             .arg(format!("{base}...HEAD"))
             .output()
             .ok()?;
-        vec![output]
-    } else {
-        // `ls-files --modified` compares the worktree with the index, so a
-        // staged edit disappears from it. Union the index-vs-HEAD diff with
-        // the working-tree/untracked set; otherwise a pre-commit hook can
-        // silently check zero files after the framework stashes unstaged
-        // changes. `--cached` also works for an unborn HEAD.
-        //
-        // The two reads are independent, so the staged diff runs in the
-        // background while `ls-files` runs: one process's latency instead of
-        // two, on every `--changed` run. A staged list too big for the pipe
-        // buffer (64 KiB on Linux, 4 KiB on Windows) makes the child wait for
-        // `ls-files` to finish, which is no slower than running them in turn.
-        // `wait_with_output` then drains both pipes, so the child can't wedge,
-        // and it is always reaped, even when `ls-files` fails to spawn.
-        let staged = git_command(root)
+        if !output.status.success() {
+            return None;
+        }
+        set.add_raw_diff(&output.stdout);
+        return Some(set);
+    }
+    // `ls-files --modified` compares the worktree with the index, so a
+    // staged edit disappears from it. Union the index-vs-HEAD diff with the
+    // working-tree/untracked set; otherwise a pre-commit hook can silently
+    // check zero files after the framework stashes unstaged changes.
+    // `--cached` also works for an unborn HEAD.
+    //
+    // The reads are independent, so the staged diff and `diff-files` run in
+    // the background while `ls-files` runs: one process's latency instead of
+    // three, on every `--changed` run. A list too big for the pipe buffer
+    // (64 KiB on Linux, 4 KiB on Windows) makes its child wait for `ls-files`
+    // to finish, which is no slower than running them in turn.
+    // `wait_with_output` then drains both pipes, so a child can't wedge, and
+    // each is always reaped, even when a later one fails to spawn.
+    let spawn = |args: &[&str]| {
+        git_command(root)?
             .arg("-C")
             .arg(root)
-            .args(["diff", "--cached", "--name-only", "--relative", "-z"])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
-        let working = git_command(root)
+            .ok()
+    };
+    let staged = spawn(&[
+        "diff",
+        "--cached",
+        "--raw",
+        "--no-renames",
+        "--relative",
+        "-z",
+    ])?;
+    // Plumbing, so no user configuration renames or colours its entries; it
+    // only marks which of the paths `ls-files --modified` lists are
+    // submodules, and adds none. `ls-files` lists a submodule whose checked-out
+    // commit moved or that was deleted, even when its `.gitmodules` entry says
+    // `ignore = all`, but not one whose work tree alone holds edits. `dirty`
+    // lists the same, overriding that entry, and runs no `git status` in each
+    // submodule's work tree, as `none` would on every run to find edits
+    // `ls-files` does not list.
+    let unstaged = spawn(&[
+        "diff-files",
+        "--raw",
+        "--relative",
+        "--ignore-submodules=dirty",
+        "-z",
+    ]);
+    let working = git_command(root).map(|mut command| {
+        command
             .arg("-C")
             .arg(root)
             .args([
@@ -371,23 +551,37 @@ pub fn collect_changed_paths(root: &Path, base: Option<&str>) -> Option<HashSet<
                 "--exclude-standard",
                 "-z",
             ])
-            .output();
-        let staged = staged.wait_with_output().ok()?;
-        vec![staged, working.ok()?]
-    };
-    if outputs.iter().any(|output| !output.status.success()) {
+            .output()
+    });
+    let staged_out = staged.wait_with_output().ok();
+    let unstaged_out = unstaged.and_then(|c| c.wait_with_output().ok());
+    let staged = staged_out?;
+    let unstaged = unstaged_out?;
+    let working = working?.ok()?;
+    if [&staged, &unstaged, &working]
+        .iter()
+        .any(|output| !output.status.success())
+    {
         return None;
     }
-    let mut out = HashSet::new();
-    for output in outputs {
-        for chunk in output.stdout.split(|&b| b == 0) {
-            if chunk.is_empty() {
-                continue;
-            }
-            out.insert(path_from_git_chunk(chunk));
+    set.add_raw_diff(&staged.stdout);
+    let mut submodules = ChangedSet::default();
+    submodules.add_raw_diff(&unstaged.stdout);
+    for chunk in working.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
         }
+        // An untracked repository is listed as `sub/`, and none of its files.
+        // Strip the trailing `/` so `set.paths` and `set.directories` hold the
+        // same canonical relative path shape as `add_raw_diff`.
+        let is_untracked_dir = chunk.ends_with(b"/");
+        let path = path_from_git_chunk(chunk.strip_suffix(b"/").unwrap_or(chunk));
+        if is_untracked_dir || submodules.directories.contains(&path) {
+            set.directories.insert(path.clone());
+        }
+        set.paths.insert(path);
     }
-    Some(out)
+    Some(set)
 }
 
 /// Like [`collect_changed_paths`] with a `base` ref, but distinguishes
@@ -400,11 +594,28 @@ pub fn collect_changed_paths(root: &Path, base: Option<&str>) -> Option<HashSet<
 /// - `Ok(None)`       — the repository or Git executable is unavailable.
 /// - `Err(BadRange)`  — in a repo, but `<since>` didn't resolve (e.g.
 ///   a shallow-clone gotcha). The caller surfaces a fetch-depth hint.
+///
+/// A rename is listed under both its paths, as [`collect_changed_paths`]
+/// lists it.
 pub fn collect_changed_paths_checked(
     root: &Path,
     since: &str,
 ) -> Result<Option<HashSet<PathBuf>>, CommitRangeError> {
-    diff_name_only(root, since, None)
+    collect_changed_set_checked(root, since).map(|set| set.map(|set| set.paths))
+}
+
+/// [`collect_changed_paths_checked`], with the submodules the range added,
+/// moved or removed marked ([`ChangedSet::directories`]).
+pub fn collect_changed_set_checked(
+    root: &Path,
+    since: &str,
+) -> Result<Option<ChangedSet>, CommitRangeError> {
+    let Some(output) = diff_range(root, since, None)? else {
+        return Ok(None);
+    };
+    let mut set = ChangedSet::default();
+    set.add_raw_diff(&output);
+    Ok(Some(set))
 }
 
 /// Like [`collect_changed_paths_checked`] but restricted to a git
@@ -412,26 +623,50 @@ pub fn collect_changed_paths_checked(
 /// Same posture: `Ok(None)` outside a repo / `git` missing,
 /// `Err(BadRange)` on an unresolvable `since`. Used by
 /// `changeset_requires_path` to find files *added* in `<since>...HEAD`.
+///
+/// Unlike the unfiltered set, this one detects renames: under
+/// `--diff-filter=A` a file moved from one path to another is not an added
+/// file, where with `--no-renames` its new path would be one. Detection is
+/// `--find-renames` whatever the user's `diff.renames` says: with `false` a
+/// move would count as an addition, and with `copies` a new file copied from
+/// a modified one would be listed as a copy (`C`), not an addition.
 pub fn collect_changed_paths_filtered(
     root: &Path,
     since: &str,
     diff_filter: &str,
 ) -> Result<Option<HashSet<PathBuf>>, CommitRangeError> {
-    diff_name_only(root, since, Some(diff_filter))
+    let Some(output) = diff_range(root, since, Some(diff_filter))? else {
+        return Ok(None);
+    };
+    let mut out = HashSet::new();
+    for chunk in output.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        // Preserve a non-UTF-8 changed path instead of collapsing the whole set
+        // to `None` (which the caller maps to an empty changed-set, silently
+        // no-opping every `changed_since`-scoped rule — a fail-open lint bypass).
+        // Same decode the top-level `--changed` collector uses (M6).
+        out.insert(path_from_git_chunk(chunk));
+    }
+    Ok(Some(out))
 }
 
-/// Shared `git diff --name-only --relative -z <since>...HEAD`
-/// (optionally `--diff-filter=<…>`), with the git-repo probe and NUL
-/// parsing both [`collect_changed_paths_checked`] and
-/// [`collect_changed_paths_filtered`] need.
-fn diff_name_only(
+/// Shared `git diff --relative -z <since>...HEAD`, with the git-repo probe
+/// both [`collect_changed_set_checked`] and [`collect_changed_paths_filtered`]
+/// need: its output, `--raw` unfiltered, and `--name-only` under a
+/// `--diff-filter=<…>`.
+fn diff_range(
     root: &Path,
     since: &str,
     diff_filter: Option<&str>,
-) -> Result<Option<HashSet<PathBuf>>, CommitRangeError> {
+) -> Result<Option<Vec<u8>>, CommitRangeError> {
     // Probe: are we in a git repo at all? If not, silent None —
     // matching the advisory posture of the rest of this module.
-    let Ok(probe) = git_command(root)
+    let Some(mut probe) = git_command(root) else {
+        return Ok(None);
+    };
+    let Ok(probe) = probe
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--git-dir"])
@@ -442,18 +677,27 @@ fn diff_name_only(
     if !probe.status.success() {
         return Ok(None);
     }
-    let mut cmd = git_command(root);
-    cmd.arg("-C")
-        .arg(root)
-        .args(["diff", "--name-only", "--relative", "-z"]);
+    let Some(mut cmd) = git_command(root) else {
+        return Ok(None);
+    };
+    cmd.arg("-C").arg(root).args(["diff", "--relative", "-z"]);
     if since.starts_with('-') {
         return Err(CommitRangeError::BadRange {
             stderr: format!("`since` must not start with '-' (got {since:?})"),
         });
     }
-    if let Some(filter) = diff_filter {
-        cmd.arg(format!("--diff-filter={filter}"));
-    }
+    // The unfiltered set lists a rename under both paths, as
+    // `collect_changed_paths` does; a filtered one detects renames, so `A` is
+    // what the range added, not what it moved. `--find-renames` sets the
+    // detection itself, renames and no copies, over the user's `diff.renames`.
+    match diff_filter {
+        Some(filter) => cmd.args([
+            "--name-only".to_string(),
+            "--find-renames".to_string(),
+            format!("--diff-filter={filter}"),
+        ]),
+        None => cmd.args(["--raw", "--no-renames"]),
+    };
     // `--end-of-options`: a config-controlled `since` starting with `-`
     // (e.g. `--output=…`) must never be parsed as a git OPTION — that
     // would write/truncate an arbitrary out-of-tree file. Force it into
@@ -467,18 +711,7 @@ fn diff_name_only(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(CommitRangeError::BadRange { stderr });
     }
-    let mut out = HashSet::new();
-    for chunk in output.stdout.split(|&b| b == 0) {
-        if chunk.is_empty() {
-            continue;
-        }
-        // Preserve a non-UTF-8 changed path instead of collapsing the whole set
-        // to `None` (which the caller maps to an empty changed-set, silently
-        // no-opping every `changed_since`-scoped rule — a fail-open lint bypass).
-        // Same decode the top-level `--changed` collector uses (M6).
-        out.insert(path_from_git_chunk(chunk));
-    }
-    Ok(Some(out))
+    Ok(Some(output.stdout))
 }
 
 /// HEAD's commit message, as a single string with newlines
@@ -495,7 +728,7 @@ fn diff_name_only(
 /// unavailability before dispatch; `None` remains valid for an unborn HEAD or
 /// an operation-specific failure.
 pub fn head_commit_message(root: &Path) -> Option<String> {
-    let output = git_command(root)
+    let output = git_command(root)?
         .arg("-C")
         .arg(root)
         .args(["log", "-1", "--format=%B"])
@@ -528,7 +761,7 @@ pub fn head_commit_message(root: &Path) -> Option<String> {
 /// [`commit_messages_in_range`] so a single commit round-trips
 /// through the shared commit-log parser.
 pub fn head_commit_record(root: &Path) -> Option<CommitRecord> {
-    let output = git_command(root)
+    let output = git_command(root)?
         .arg("-C")
         .arg(root)
         .args([
@@ -560,6 +793,11 @@ pub struct CommitRecord {
     /// Author email (`git log %ae`).
     pub author_email: String,
 }
+
+/// What a [`CommitRangeError::BadRange`] carries in place of git's message
+/// when the ref may be secret: git quotes the ref, or only part of it.
+pub const BAD_RANGE_MESSAGE_LEFT_OUT: &str =
+    "git's message is left out because the ref may be secret";
 
 /// Errors that distinguish an invalid range from an unavailable repository.
 /// The engine gates repository availability from capability metadata; the rule
@@ -616,7 +854,10 @@ pub fn commit_messages_in_range(
     // First check `git rev-parse` (no range syntax) confirms repository
     // availability. If it fails, return the distinct `Ok(None)` shape that
     // engine capability routing promotes before normal rule dispatch.
-    let probe = git_command(root)
+    let Some(mut probe) = git_command(root) else {
+        return Ok(None);
+    };
+    let probe = probe
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--git-dir"])
@@ -637,7 +878,9 @@ pub fn commit_messages_in_range(
         });
     }
     let range = format!("{since}..HEAD");
-    let mut cmd = git_command(root);
+    let Some(mut cmd) = git_command(root) else {
+        return Ok(None);
+    };
     cmd.arg("-C").arg(root).args([
         "log",
         "--reverse",
@@ -725,10 +968,10 @@ fn parse_commit_log(stdout: &[u8]) -> Vec<CommitRecord> {
 /// trust is the user's GPG config / `.git/allowed_signers`, not this
 /// rule's job.
 pub fn verify_commit(root: &Path, sha: &str) -> Option<bool> {
-    let output = git_command(root)
+    let output = git_command(root)?
         .arg("-C")
         .arg(root)
-        .args(["verify-commit", sha])
+        .args(["verify-commit", "--end-of-options", sha])
         .output()
         .ok()?;
     Some(output.status.success())
@@ -781,7 +1024,7 @@ fn blame_lines_with_ignore_revs(
     rel_path: &Path,
     use_default_ignore_revs: bool,
 ) -> Option<Vec<BlameLine>> {
-    let mut command = git_command(root);
+    let mut command = git_command(root)?;
     command
         // Clone-local/global ignore lists are ambient machine state. A command-line
         // empty file name clears their revisions before the repository convention
@@ -924,7 +1167,10 @@ fn default_ignore_revs_is_tracked_regular(root: &Path) -> bool {
     {
         return false;
     }
-    git_command(root)
+    let Some(mut command) = git_command(root) else {
+        return false;
+    };
+    command
         .arg("-C")
         .arg(root)
         .args([
@@ -1011,8 +1257,17 @@ pub fn dir_has_tracked_files<S>(
 where
     S: std::hash::BuildHasher,
 {
-    tracked.iter().any(|p| p.starts_with(dir_rel))
+    if dir_rel.as_os_str().is_empty() {
+        return !tracked.is_empty();
+    }
+    tracked
+        .iter()
+        .any(|p| p != dir_rel && p.starts_with(dir_rel))
 }
+
+#[path = "git_repository.rs"]
+mod repository;
+pub use repository::{owned_by_current_user, repository_top, repository_top_with};
 
 #[cfg(test)]
 #[path = "git_tests.rs"]

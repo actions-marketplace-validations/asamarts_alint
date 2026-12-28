@@ -12,6 +12,9 @@ use crate::{Error, Result, RuleResult};
 use schemars::JsonSchema;
 use serde::{Serialize, Serializer};
 
+/// The schema of `rule.plan`, the resolved plan of a rule that reads relations.
+mod plan_schema;
+
 #[cfg(test)]
 thread_local! {
     static RECORDERS_CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -948,7 +951,7 @@ fn trace_rule_payload_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sch
             "id": { "type": "string" },
             "rule_kind": { "type": "string" },
             "categories": { "type": "array", "items": { "type": "string" } },
-            "summary": { "type": "string" },
+            "summary": { "type": ["string", "null"] },
             "capabilities": {
                 "type": "array",
                 "items": {
@@ -1000,6 +1003,7 @@ fn trace_rule_payload_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sch
             "conditional": { "type": "boolean" },
             "fixable": { "type": "boolean" },
             "fix": { "type": ["string", "null"] },
+            "plan": plan_schema::plan(),
             "analysis_time": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1100,7 +1104,7 @@ pub fn rule_trace_schema() -> serde_json::Value {
         .expect("derived trace schema is an object");
     object.insert(
         "$id".to_string(),
-        "https://raw.githubusercontent.com/asamarts/alint/main/schemas/experimental/rule-trace.json"
+        "https://raw.githubusercontent.com/zeropier/alint/main/schemas/experimental/rule-trace.json"
             .into(),
     );
     object.insert("title".to_string(), "alint experimental rule trace".into());
@@ -1946,6 +1950,13 @@ mod tests {
             trace.stages.last().map(|stage| stage.reason),
             Some(TraceReason::OutcomeAnalysisFailure)
         );
+    }
+
+    #[test]
+    fn rule_trace_schema_accepts_null_rule_summary() {
+        let schema = rule_trace_schema();
+        let summary_type = &schema["properties"]["rule"]["properties"]["summary"]["type"];
+        assert_eq!(summary_type, &serde_json::json!(["string", "null"]));
     }
 
     fn passing_result() -> RuleResult {

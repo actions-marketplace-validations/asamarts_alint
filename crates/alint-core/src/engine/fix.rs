@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::CONFIGURATION_MASK;
 use crate::error::{Error, Result};
 use crate::facts::evaluate_facts_with_environment;
 use crate::located_fix::{self, LocatedEdit};
@@ -375,12 +376,31 @@ impl Engine {
             let mut stuck: Vec<&str> = last_applied_rules.iter().map(Arc::as_ref).collect();
             stuck.sort_unstable();
             stuck.dedup();
+            let safe_stuck: Vec<String> = stuck
+                .into_iter()
+                .map(|id| {
+                    let mut out = String::with_capacity(id.len());
+                    for c in id.chars() {
+                        let cp = c as u32;
+                        if c.is_control()
+                            || (0x80..=0x9f).contains(&cp)
+                            || crate::invisible::is_deceptive_on_display(c)
+                        {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, "\\u{{{cp:x}}}");
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                    out
+                })
+                .collect();
             eprintln!(
                 "alint: error: fix did not settle after {MAX_PASSES} passes; these rules were \
                  still applying (a non-convergent config whose fixes undo each other, or a very \
                  slow one): {}. re-run `alint fix` to continue if it is only slow, or `alint \
                  check` to see what remains.",
-                stuck.join(", ")
+                safe_stuck.join(", ")
             );
         }
         let mut report = FixReport {
@@ -493,10 +513,12 @@ impl Engine {
                 }),
                 FixEdit::DeleteFile { path } => {
                     let target = root.join(&path);
-                    let old = std::fs::read(&target).map_err(|source| Error::Io {
-                        path: target,
-                        source,
-                    })?;
+                    let old =
+                        crate::bounded_file::read_regular_capped(&target, crate::MAX_ANALYZE_BYTES)
+                            .map_err(|source| Error::Io {
+                                path: target,
+                                source,
+                            })?;
                     staged.push(StagedFix {
                         path,
                         old,
@@ -506,7 +528,11 @@ impl Engine {
                 }
                 FixEdit::RenameFile { from, to } => {
                     let source_path = root.join(&from);
-                    let old = std::fs::read(&source_path).map_err(|source| Error::Io {
+                    let old = crate::bounded_file::read_regular_capped(
+                        &source_path,
+                        crate::MAX_ANALYZE_BYTES,
+                    )
+                    .map_err(|source| Error::Io {
                         path: source_path,
                         source,
                     })?;
@@ -517,16 +543,17 @@ impl Engine {
                         kind: StagedKind::Rename { from },
                     });
                 }
-                // A chmod: content is unchanged, so `old`/`new` are the current
-                // bytes and the diff renders the mode change from the recorded pair.
+                // A chmod: content is unchanged and diff rendering only inspects
+                // the mode pair, so leave `old`/`new` empty without reading the
+                // file into memory.
                 FixEdit::SetMode { path, mode } => {
-                    let target = root.join(&path);
                     #[cfg(unix)]
                     let old_mode = {
                         use std::os::unix::fs::PermissionsExt as _;
+                        let target = root.join(&path);
                         std::fs::metadata(&target)
                             .map_err(|source| Error::Io {
-                                path: target.clone(),
+                                path: target,
                                 source,
                             })?
                             .permissions()
@@ -534,14 +561,10 @@ impl Engine {
                     };
                     #[cfg(not(unix))]
                     let old_mode = 0u32;
-                    let content = std::fs::read(&target).map_err(|source| Error::Io {
-                        path: target,
-                        source,
-                    })?;
                     staged.push(StagedFix {
                         path,
-                        new: content.clone(),
-                        old: content,
+                        new: Vec::new(),
+                        old: Vec::new(),
                         kind: StagedKind::Chmod {
                             old_mode,
                             new_mode: mode,
@@ -576,63 +599,6 @@ impl Engine {
         Ok((report, staged))
     }
 
-    /// `--dry-run` has no re-walk to discover that a fix will not stick, so
-    /// predict the known cases the real `fix` demotes after its re-check: a
-    /// would-be-`Applied` create (`file_create`) whose target the walk would
-    /// not index (gitignored, `ignore:`d) or that lies outside the rule's
-    /// `paths:`. Those become the same unresolved skip the real run reports.
-    /// Other ways a fix can fail its re-check (a cascade through another
-    /// rule, content a fixer writes that the rule still rejects) are only
-    /// found by running it; `docs/site/cli/fix.md` documents the limit.
-    pub(super) fn predict_unresolved_creates(
-        &self,
-        root: &Path,
-        index: &FileIndex,
-        walk_opts: &crate::WalkOptions,
-        report: &mut FixReport,
-    ) {
-        for rr in &mut report.results {
-            let Some(entry) = self.entries.iter().find(|e| e.rule.id() == &*rr.rule_id) else {
-                continue;
-            };
-            let Some(fixer) = entry.rule.fixer() else {
-                continue;
-            };
-            for it in &mut rr.items {
-                let FixStatus::Applied(summary) = &it.status else {
-                    continue;
-                };
-                let Some(FixEdit::CreateFile { path, .. }) =
-                    fixer.fix_edit(&it.violation, &[], root)
-                else {
-                    continue;
-                };
-                let target: PathBuf = path
-                    .components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .collect();
-                let why = if crate::walker::would_walk_skip(root, walk_opts, &target, false) {
-                    format!(
-                        "{} is excluded from the walk (.gitignore / `ignore:`), so the rule \
-                         would never see it",
-                        target.display()
-                    )
-                } else if entry
-                    .rule
-                    .path_scope()
-                    .is_some_and(|scope| !scope.matches(&target, index))
-                {
-                    format!("{} is outside the rule's `paths:`", target.display())
-                } else {
-                    continue;
-                };
-                it.status = FixStatus::unresolved(format!(
-                    "fix would run ({summary}) but would not resolve the violation: {why}"
-                ));
-            }
-        }
-    }
-
     /// Remove remediation-only identity from sensitive findings after every
     /// fixer has finished and before a fix report crosses the public API.
     pub(super) fn sanitize_fix_report(report: &mut FixReport) {
@@ -654,6 +620,13 @@ impl Engine {
         let mut targets = HashSet::new();
         for result in &report.results {
             let fixer = self.fixer_for(&result.rule_id);
+            // A rule an `extends:`'d ruleset shaped reads no `content_from`
+            // outside the root, whatever `allow_out_of_root` says.
+            let allow_out_of_root = self
+                .entries
+                .iter()
+                .find(|e| e.rule.id() == &*result.rule_id)
+                .is_some_and(RuleEntry::fix_may_leave_root);
             for item in &result.items {
                 if !item.violation.is_sensitive() {
                     continue;
@@ -668,10 +641,26 @@ impl Engine {
                     .violation
                     .path
                     .as_deref()
-                    .and_then(|path| std::fs::read(root.join(path)).ok())
+                    .and_then(|path| {
+                        crate::bounded_file::read_regular_capped(
+                            &root.join(path),
+                            crate::MAX_ANALYZE_BYTES,
+                        )
+                        .ok()
+                    })
                     .unwrap_or_default();
                 if let Some(edit) = fixer.fix_edit(&item.violation, &bytes, root) {
                     Self::insert_fix_targets(root, &edit, &mut targets);
+                }
+                // The editor form never leaves the root; a create the rule's
+                // `allow_out_of_root` lets out of it is named here.
+                if let Some((path, _)) =
+                    fixer.created_file(&item.violation, root, allow_out_of_root)
+                {
+                    targets.insert(Self::normalized_write_target(root, &path));
+                }
+                if let Some(dir) = fixer.created_dir() {
+                    targets.insert(Self::normalized_write_target(root, dir));
                 }
             }
         }
@@ -703,14 +692,53 @@ impl Engine {
         crate::rule::resolve_write_target(&absolute)
     }
 
+    /// `file` as the engine's stderr warnings print it: `<redacted>` when it
+    /// is one of `hidden` (resolved as [`Self::normalized_write_target`]).
+    pub(super) fn shown_path(root: &Path, hidden: &HashSet<PathBuf>, file: &Path) -> String {
+        if hidden.contains(&Self::normalized_write_target(root, file)) {
+            CONFIGURATION_MASK.to_string()
+        } else {
+            file.display().to_string()
+        }
+    }
+
     pub(super) fn has_sensitive_manifest_scope(rule: &dyn Rule) -> bool {
         rule.path_scope()
             .or_else(|| rule.as_per_file().map(PerFileRule::path_scope))
             .is_some_and(|scope| scope.sensitive_manifest_sources().next().is_some())
+            || rule
+                .trigger_scope()
+                .is_some_and(crate::relation::TriggerScope::has_sensitive_manifest_scope)
+    }
+
+    /// Whether a relation the rule reads (a `constraint` rule's `input:`)
+    /// takes a value from the environment (`{{env.X}}`), or reads a selector
+    /// or relation that does
+    /// ([`crate::relation::plan::NamedRelation::reads_environment`]): the
+    /// environment may have chosen its rows, and so the paths and values a
+    /// finding names, so its results are redacted as a rule's whose own
+    /// `paths:` the environment wrote.
+    pub(super) fn reads_environment_relation(rule: &dyn Rule) -> bool {
+        rule.relation_inputs().is_some_and(|(plan, inputs)| {
+            inputs.iter().any(|&id| plan.relation(id).reads_environment)
+        })
+    }
+
+    /// Whether the rule's findings hold evidence that stays redacted: its
+    /// configuration is sensitive ([`crate::RuleSpec::has_sensitive_evidence`])
+    /// or a relation it reads takes a value from the environment.
+    pub(super) fn has_sensitive_evidence(entry: &RuleEntry) -> bool {
+        entry
+            .spec
+            .as_deref()
+            .is_some_and(crate::RuleSpec::has_sensitive_evidence)
+            || Self::reads_environment_relation(entry.rule.as_ref())
     }
 
     pub(super) fn has_sensitive_path_selection(&self, entry: &RuleEntry) -> bool {
-        if Self::has_sensitive_manifest_scope(entry.rule.as_ref()) {
+        if Self::has_sensitive_manifest_scope(entry.rule.as_ref())
+            || Self::reads_environment_relation(entry.rule.as_ref())
+        {
             return true;
         }
         let Some(spec) = entry.spec.as_deref() else {
@@ -721,15 +749,29 @@ impl Engine {
         };
         spec.field_is_environment_derived("paths")
             || spec.field_is_environment_derived("scope_filter")
-            || (meta.nested_rules && spec.field_is_environment_derived("require"))
-            || meta
-                .selectors
-                .iter()
-                .any(|selector| spec.field_is_environment_derived(&selector.name))
+            // A nested kind reports the iterated entries its `require:` fails
+            // on and its `when_iter:` keeps.
+            || (meta.nested_rules
+                && (spec.field_is_environment_derived("require")
+                    || spec.field_is_environment_derived("when_iter")))
+            // A selector names a path into its field (`targets.files`,
+            // `source.file`, `require.forbidden_edges[].to`); the environment
+            // marks the top-level field.
+            || meta.selectors.iter().any(|selector| {
+                selector
+                    .name
+                    .split(['.', '['])
+                    .next()
+                    .is_some_and(|field| spec.field_is_environment_derived(field))
+            })
     }
 
     pub(super) fn redact_result_for_entry(&self, index: usize, result: &mut RuleResult) {
         let entry = &self.entries[index];
+        // Paths first: a redaction marker leaves out a path alint hides.
+        if self.has_sensitive_path_selection(entry) {
+            result.redact_sensitive_paths();
+        }
         if Self::has_sensitive_manifest_scope(entry.rule.as_ref()) {
             result.redact_manifest_scope();
         }
@@ -740,15 +782,8 @@ impl Engine {
         {
             result.redact_policy_url();
         }
-        if entry
-            .spec
-            .as_deref()
-            .is_some_and(crate::RuleSpec::has_sensitive_evidence)
-        {
+        if Self::has_sensitive_evidence(entry) {
             result.redact_sensitive();
-        }
-        if self.has_sensitive_path_selection(entry) {
-            result.redact_sensitive_paths();
         }
         result.sanitize_sensitive_metadata();
     }
@@ -759,12 +794,15 @@ impl Engine {
         root: &Path,
         targets: &mut HashSet<PathBuf>,
     ) {
-        let explicit = entry.spec.as_deref().is_some_and(|spec| spec.sensitive);
+        let explicit = Self::has_sensitive_evidence(entry);
         for finding in result.violations.iter().chain(&result.notes) {
-            if (explicit || finding.is_sensitive())
-                && let Some(path) = finding.path.as_deref()
-            {
-                targets.insert(Self::normalized_write_target(root, path));
+            if explicit || finding.is_sensitive() {
+                if let Some(path) = finding.path.as_deref() {
+                    targets.insert(Self::normalized_write_target(root, path));
+                }
+                for related in &finding.related_locations {
+                    targets.insert(Self::normalized_write_target(root, &related.path));
+                }
             }
         }
         for failure in &result.analysis_failures {
@@ -790,9 +828,10 @@ impl Engine {
     /// that; the F4 tripwire in `fix` (the fixpoint driver) asserts it in debug.
     /// `file_bytes` is `None` (no re-read); the discriminator is the rule's
     /// `baseline_key` or, absent one, the path (or the message for a pathless
-    /// violation).
+    /// violation). A hidden path takes part too: the baseline leaves it out of
+    /// what it writes, but two hidden-path findings of one rule stay apart here.
     pub(super) fn violation_key(rule_id: &str, v: &Violation) -> String {
-        crate::baseline::fingerprint(rule_id, v, None)
+        crate::baseline::path_identity_fingerprint(rule_id, v, None)
     }
 
     // `created` (2b) is the eighth parameter; the signature stays flat rather than
@@ -828,14 +867,14 @@ impl Engine {
             facts: &fact_values,
             vars: &self.vars,
             iter: None,
-            env: None,
+            env: self.when_environment(),
         };
         let git_required = self.git_requirements(index, &when_env)?;
         let git_tracked = Self::collect_git_tracked_if_needed(root, &git_required);
         let git_available = git_tracked.is_some();
         let git_blame = self.build_blame_cache_if_needed(root, git_tracked.as_ref());
         let filtered_index = self.build_filtered_index(index, Some(created));
-        let git_tracked_indexes = self.build_git_tracked_indexes(index, git_tracked.as_ref());
+        let git_tracked_indexes = self.build_git_tracked_indexes(root, index, git_tracked.as_ref());
         let full_ctx = Context {
             root,
             index,
@@ -846,7 +885,16 @@ impl Engine {
             git_blame: git_blame.as_ref(),
             analysis_time,
             process_environment: self.process_environment.as_ref(),
+            condition_environment: self.condition_environment.as_ref(),
             trace: None,
+            structured_cache: None,
+            findings_per_rule_limit: Some(
+                self.relation_limits
+                    .get(crate::relation::LimitKind::FindingsPerRule),
+            ),
+            findings_per_rule_redacted: self
+                .relation_limits
+                .is_redacted(crate::relation::LimitKind::FindingsPerRule),
         };
         let filtered_ctx = filtered_index.as_ref().map(|fi| Context {
             root,
@@ -858,7 +906,16 @@ impl Engine {
             git_blame: git_blame.as_ref(),
             analysis_time,
             process_environment: self.process_environment.as_ref(),
+            condition_environment: self.condition_environment.as_ref(),
             trace: None,
+            structured_cache: None,
+            findings_per_rule_limit: Some(
+                self.relation_limits
+                    .get(crate::relation::LimitKind::FindingsPerRule),
+            ),
+            findings_per_rule_redacted: self
+                .relation_limits
+                .is_redacted(crate::relation::LimitKind::FindingsPerRule),
         });
         let git_file_only_ctx = git_tracked_indexes
             .as_ref()
@@ -873,7 +930,16 @@ impl Engine {
                 git_blame: git_blame.as_ref(),
                 analysis_time,
                 process_environment: self.process_environment.as_ref(),
+                condition_environment: self.condition_environment.as_ref(),
                 trace: None,
+                structured_cache: None,
+                findings_per_rule_limit: Some(
+                    self.relation_limits
+                        .get(crate::relation::LimitKind::FindingsPerRule),
+                ),
+                findings_per_rule_redacted: self
+                    .relation_limits
+                    .is_redacted(crate::relation::LimitKind::FindingsPerRule),
             });
         let git_dir_aware_ctx = git_tracked_indexes
             .as_ref()
@@ -888,7 +954,16 @@ impl Engine {
                 git_blame: git_blame.as_ref(),
                 analysis_time,
                 process_environment: self.process_environment.as_ref(),
+                condition_environment: self.condition_environment.as_ref(),
                 trace: None,
+                structured_cache: None,
+                findings_per_rule_limit: Some(
+                    self.relation_limits
+                        .get(crate::relation::LimitKind::FindingsPerRule),
+                ),
+                findings_per_rule_redacted: self
+                    .relation_limits
+                    .is_redacted(crate::relation::LimitKind::FindingsPerRule),
             });
         // Compose mode for a real (non-dry-run) pass: content fixers route
         // their whole-file writes into this buffer instead of hitting disk, so
@@ -897,24 +972,26 @@ impl Engine {
         // `--dry-run` pass has no buffer and writes nothing, exactly as before.
         let compose_buf: Option<RefCell<BTreeMap<PathBuf, Vec<u8>>>> =
             (!dry_run).then(|| RefCell::new(BTreeMap::new()));
-        let mut fix_ctx = FixContext {
-            root,
-            dry_run,
-            fix_size_limit: self.fix_size_limit,
-            // Set per-entry inside the loop below, so each fixer confines its
-            // config-declared paths against the OWNING rule's permission.
-            allow_out_of_root: false,
-            compose: compose_buf.as_ref(),
-            stage_ops,
-            process_environment: self.process_environment.as_ref(),
-        };
+        // `allow_out_of_root` is set per entry inside the loop below, so each
+        // fixer confines its config-declared paths against the OWNING rule's
+        // permission.
+        let mut fix_ctx = FixContext::new(root, dry_run)
+            .with_fix_size_limit(self.fix_size_limit)
+            .with_compose(compose_buf.as_ref())
+            .with_stage_ops(stage_ops)
+            .with_process_environment(self.process_environment.as_ref())
+            .with_config_files(&self.config_files)
+            .with_environment_config_files(&self.environment_config_files)
+            .with_index(Some(index));
 
         // Same dependency resolution as `run`, so a fix pass respects per-rule
         // diff and manifest scoping without touching false `when:` rules.
         if git_available {
             self.resolve_changed_paths(root, index, &when_env)?;
         }
-        self.resolve_manifest_paths(root, index, &when_env, Some(created))?;
+        // The pass's `--changed` gates, with the files this run created.
+        let pass = self.changed_pass(index, Some(created));
+        self.resolve_manifest_paths(root, &when_env, &pass)?;
         // Propagate BOTH resolved caches onto every alternate index the fix loop
         // may `pick_ctx` (see `run`): the `--changed` filtered index and the
         // git-tracked file-only / dir-aware indexes, so `fix` respects manifest
@@ -939,6 +1016,17 @@ impl Engine {
             }
         }
         let manifest_gates = self.manifest_gates_by_entry(index, &when_env)?;
+        // The relations the rules read are evaluated once a pass, as `check`
+        // evaluates them, before the first rule (or, in a pass that writes,
+        // just before the first rule that reads one, when a fix before it may
+        // let go of what they read), and what they take of the run's bytes is
+        // recorded then: what a rule may hold to place its findings is what
+        // it is in `check`, not what the relations of the rules before it
+        // took.
+        let relations_at =
+            super::fix_caches::relations_at(&self.entries, !dry_run && stage_ops.is_none());
+        // Whether a fix of this pass removed or moved a file, or may have.
+        let mut moved = false;
         // A `has_ancestor` marker lookup on the `--changed` index must see unchanged
         // files too. Only the changed-set index shares the full tree's file set
         // (the git-tracked indexes are deliberately subsets and must not), and only
@@ -946,7 +1034,7 @@ impl Engine {
         // building the set is a pass over the full index that other `--changed`
         // runs should not pay.
         if let Some(fi) = filtered_index.as_ref()
-            && self.needs_tree_files(index, Some(created), true)
+            && self.needs_tree_files(&pass, true)
         {
             fi.share_tree_files_from(index);
         }
@@ -956,6 +1044,11 @@ impl Engine {
         // notes that never enter a fix report. A staged diff omits these files
         // so unchanged secret bytes cannot leak through a sibling edit.
         let mut sensitive_paths = HashSet::new();
+        // The resolved files of findings whose path is `<redacted>` in reports
+        // (`paths_sensitive` below) plus any environment-chosen config files:
+        // the engine's stderr warnings leave them out the same way.
+        let mut hidden_paths: HashSet<PathBuf> =
+            self.environment_config_files.iter().cloned().collect();
         // Accumulator for the located-edit regime, filled by fixers that opt in
         // via `collects_located_edits` and applied once per file after the loop.
         // Phase 0 stays empty (no shipped fixer opts in), so the located pass is
@@ -977,6 +1070,12 @@ impl Engine {
         // classification. Unused (empty) when no fix-baseline is active.
         let mut fp_cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
         for (rule_index, entry) in self.entries.iter().enumerate() {
+            // Nothing is cleared first: what the rules before decoded stays
+            // theirs (relations key their decodes apart), and what a fix made
+            // untrue is gone already (below).
+            if relations_at == Some(rule_index) {
+                self.evaluate_read_relations(&full_ctx, &when_env, &pass);
+            }
             // Skip a rule scoped ENTIRELY outside the changed set (plus files this
             // run created), exactly as `check --changed` does, so `fix` and `check`
             // run the same rules and agree. A rule with SOME in-scope target still
@@ -985,8 +1084,7 @@ impl Engine {
             // dropped (the old silent behavior, which made `fix` exit 0 while
             // `check` reported them and exited 1). `Some(created)` keeps a rule
             // alive for a file a fix in scope created (its cascade must finish).
-            let skipped_for_changed =
-                self.skip_for_changed(entry.rule.as_ref(), full_ctx.index, Some(created));
+            let skipped_for_changed = self.skip_for_changed(entry.rule.as_ref(), &pass);
             if skipped_for_changed && !entry.expect_matches() {
                 continue;
             }
@@ -1095,7 +1193,7 @@ impl Engine {
                     git_dir_aware_ctx.as_ref(),
                 );
                 if stage_ops.is_some() {
-                    let explicit = entry.spec.as_deref().is_some_and(|spec| spec.sensitive);
+                    let explicit = Self::has_sensitive_evidence(entry);
                     entry
                         .rule
                         .visit_sensitive_paths(explicit, ctx, &mut |path| {
@@ -1121,12 +1219,29 @@ impl Engine {
                 false,
             );
             if Self::has_sensitive_manifest_scope(entry.rule.as_ref()) {
+                // Paths first, as in `redact_result_for_entry`: a redaction
+                // marker leaves out a path alint hides.
+                evaluated.redact_sensitive_paths();
                 evaluated.redact_manifest_scope();
             }
             if stage_ops.is_some() {
                 Self::record_sensitive_result_paths(entry, &evaluated, root, &mut sensitive_paths);
             }
-            let violations = evaluated.violations;
+            // A path the rule's configuration reads from the environment is
+            // `<redacted>` in every report, so the fixers' stderr warnings must
+            // not print it either. Mark the findings now (the report pass below
+            // marks them again) so a located fixer, which gets no context, sees
+            // it on them, and note the files for the engine's own warnings.
+            let paths_sensitive = self.has_sensitive_path_selection(entry);
+            let mut violations = evaluated.violations;
+            if paths_sensitive {
+                for violation in &mut violations {
+                    violation.mark_path_sensitive();
+                    if let Some(path) = violation.path.as_deref() {
+                        hidden_paths.insert(Self::normalized_write_target(root, path));
+                    }
+                }
+            }
             if !evaluated.analysis_failures.is_empty() {
                 push_fix_result(
                     &mut results,
@@ -1156,18 +1271,17 @@ impl Engine {
                         is_fixable: false,
                     }],
                 };
+                // The report pass redacts every finding of a rule whose
+                // configuration is sensitive, so `baseline` and `check` saw
+                // these as sensitive: fingerprint them the same way.
+                let result_sensitive = Self::has_sensitive_evidence(entry);
                 let mut applied = crate::baseline::apply(&single, bl, |rid, v| {
-                    let bytes = match v.path.as_ref() {
-                        Some(p) => fp_cache
-                            .entry(p.to_path_buf())
-                            .or_insert_with(|| {
-                                let full = root.join(p);
-                                let size = std::fs::metadata(&full).map_or(0, |m| m.len());
-                                crate::read_capped_or_skip(&full, size)
-                            })
-                            .as_deref(),
-                        None => None,
-                    };
+                    if result_sensitive && !v.is_sensitive() {
+                        let mut redacted = v.clone();
+                        redacted.mark_sensitive(rid);
+                        return crate::baseline::fingerprint(rid, &redacted, None);
+                    }
+                    let bytes = crate::baseline::fingerprint_content(root, v, &mut fp_cache);
                     crate::baseline::fingerprint(rid, v, bytes)
                 });
                 if !applied.suppressed.is_empty() {
@@ -1223,6 +1337,27 @@ impl Engine {
                 entry.rule.fixer()
             };
             fix_ctx.allow_out_of_root = entry.allow_out_of_root;
+            fix_ctx.paths_sensitive = paths_sensitive;
+            // A rule an `extends:`'d ruleset or a nested config shaped never
+            // writes alint's configuration, nor outside the root.
+            fix_ctx.extended_source = entry
+                .spec
+                .as_deref()
+                .is_some_and(|spec| spec.extended_source);
+            // The walk answers which paths a symlink is on only while the tree
+            // keeps its shape: from the first rule of a writing pass that may
+            // move or remove a file, the path checks ask the disk instead.
+            if fixer.is_some()
+                && !dry_run
+                && stage_ops.is_none()
+                && !entry
+                    .spec
+                    .as_deref()
+                    .and_then(|spec| spec.fix.as_ref())
+                    .is_some_and(crate::config::FixSpec::keeps_paths_in_place)
+            {
+                fix_ctx.index = None;
+            }
             // Located-edit fixers (Phase 1+) route through the batched
             // located_fix path instead of `apply`: collect their byte-range
             // edits per file (size-guarded via read_for_fix -- invariant 4 on
@@ -1277,6 +1412,9 @@ impl Engine {
                 }
                 for (file, file_violations) in by_file {
                     let sensitive = file_violations.iter().any(Violation::is_sensitive);
+                    if file_violations.iter().any(Violation::path_is_sensitive) {
+                        hidden_paths.insert(Self::normalized_write_target(root, &file));
+                    }
                     let abs = root.join(&file);
                     let bytes = match read_for_fix(&abs, &file, &fix_ctx) {
                         Ok(ReadForFix::Bytes(b)) => b,
@@ -1398,13 +1536,21 @@ impl Engine {
                         // A withheld fix (its target is outside the --changed set) is
                         // a Suggestion carrying the proposed edit when the fixer has
                         // one; an editless op (`git_untrack`, no `fix_edit`) still
-                        // suggests with `edit: None`, not a decline.
-                        FixStatus::Suggested {
-                            summary: format!(
-                                "{} (outside --changed scope; not auto-applied)",
-                                f.describe()
-                            ),
-                            edit: f.fix_edit(&v, &[], fix_ctx.root),
+                        // suggests with `edit: None`, not a decline. Security write
+                        // refusals (`.git/`, extended-source config files) still win
+                        // and decline rather than surfacing a forbidden edit.
+                        let edit = f.fix_edit(&v, &[], fix_ctx.root);
+                        if let Some(reason) = edit.as_ref().and_then(|e| edit_refusal(&fix_ctx, e))
+                        {
+                            FixStatus::declined(reason)
+                        } else {
+                            FixStatus::Suggested {
+                                summary: format!(
+                                    "{} (outside --changed scope; not auto-applied)",
+                                    f.describe()
+                                ),
+                                edit,
+                            }
                         }
                     }
                     // Applied tier at the current threshold: run the fixer.
@@ -1429,14 +1575,20 @@ impl Engine {
                     // misleading "not applicable here" decline, since it IS
                     // applicable via `--unsafe-fixes` (F1 audit).
                     Some(f) if f.applicability().suggested_at(threshold) => {
-                        let hint = if f.applicability() == Applicability::Unsafe {
-                            " (requires --unsafe-fixes)"
+                        let edit = f.fix_edit(&v, &[], fix_ctx.root);
+                        if let Some(reason) = edit.as_ref().and_then(|e| edit_refusal(&fix_ctx, e))
+                        {
+                            FixStatus::declined(reason)
                         } else {
-                            " (suggestion only; not auto-applied)"
-                        };
-                        FixStatus::Suggested {
-                            summary: format!("{}{hint}", f.describe()),
-                            edit: f.fix_edit(&v, &[], fix_ctx.root),
+                            let hint = if f.applicability() == Applicability::Unsafe {
+                                " (requires --unsafe-fixes)"
+                            } else {
+                                " (suggestion only; not auto-applied)"
+                            };
+                            FixStatus::Suggested {
+                                summary: format!("{}{hint}", f.describe()),
+                                edit,
+                            }
                         }
                     }
                     // A fixer whose tier neither applies nor is suggested here
@@ -1450,6 +1602,25 @@ impl Engine {
                     violation: v,
                     status,
                 });
+            }
+            // A fix may have created, removed, or moved a file on disk already
+            // (content edits wait in the compose buffer), so a later rule must
+            // not read from the caches what that made untrue: the caches let
+            // go of it, and each later rule reads it again as it needs it.
+            // What the pass's relations took stays recorded, so every rule of
+            // the pass places its findings against the same amount, as in
+            // `check`. A staged pass (`fix --diff`) writes nothing to disk
+            // (whole-file fixes go to the stage sink, content edits to the
+            // compose buffer, and no rule reads either), so what the caches
+            // hold stays true there.
+            if !dry_run
+                && stage_ops.is_none()
+                && let Some(landed) = super::fix_caches::Landed::of(
+                    entry.spec.as_deref().and_then(|spec| spec.fix.as_ref()),
+                    &items,
+                )
+            {
+                landed.let_go(index, &mut moved);
             }
             push_fix_result(
                 &mut results,
@@ -1478,9 +1649,16 @@ impl Engine {
         // rerun / the Phase-1 fixpoint. Never splice into bytes the offsets do
         // not index.
         if !located_batches.is_empty() {
+            // A file's batch mixes rules. Each rule's own read above already
+            // refused what its provenance may not edit, so the last rule's
+            // flags must not leak across unrelated rules here.
+            fix_ctx.extended_source = false;
+            fix_ctx.allow_out_of_root = false;
             let mut located_items: BTreeMap<usize, Vec<FixItem>> = BTreeMap::new();
             for (file, batch) in located_batches {
                 let abs = root.join(&file);
+                let is_hidden = hidden_paths.contains(&Self::normalized_write_target(root, &file));
+                fix_ctx.paths_sensitive = is_hidden;
                 let deferred = located_deferred.contains(&file);
                 let current = match read_for_fix(&abs, &file, &fix_ctx) {
                     Ok(ReadForFix::Bytes(b)) => Some(b),
@@ -1508,14 +1686,16 @@ impl Engine {
                     // them onto the (whole-file-changed) current bytes would
                     // corrupt. Rather than silently omit them (a consumer applying
                     // the previewed patch would keep the violation), warn. Full
-                    // multi-pass `--diff` fidelity is a follow-up.
+                    // multi-pass `--diff` fidelity is a follow-up. `check` stages
+                    // the same way for the fixes it attaches to SARIF, `agent` and
+                    // `json --include-fixes`, so the warning does not name `--diff`.
                     if stage_ops.is_some() {
                         eprintln!(
-                            "alint: warning: --diff preview omits {} located edit(s) in {} \
+                            "alint: warning: the fix preview omits {} located edit(s) in {} \
                              that a later fix pass would apply (a whole-file fix changed the \
                              file first); run `alint fix` to apply them.",
                             batch.len(),
-                            file.display()
+                            Self::shown_path(root, &hidden_paths, &file)
                         );
                     }
                     continue;
@@ -1527,11 +1707,21 @@ impl Engine {
                 // `--dry-run` reports the outcomes but writes nothing: skip the
                 // stage entirely (commit_write in a dry run has no compose buffer
                 // and would write straight to disk, exactly what dry-run forbids).
-                if !dry_run
-                    && batch_changed
-                    && let Err(source) = fix_ctx.commit_write(&abs, &new_bytes)
-                {
-                    eprintln!("alint: could not stage {}: {source}", file.display());
+                let stage_err = if !dry_run && batch_changed {
+                    fix_ctx.commit_write(&abs, &new_bytes).err()
+                } else {
+                    None
+                };
+                if let Some(source) = &stage_err {
+                    if is_hidden {
+                        // The I/O error names the file as well.
+                        eprintln!(
+                            "alint: could not stage {CONFIGURATION_MASK}: {}",
+                            source.kind()
+                        );
+                    } else {
+                        eprintln!("alint: could not stage {}: {source}", file.display());
+                    }
                 }
                 for (edit, outcome) in outcomes {
                     let status = located_status(
@@ -1567,20 +1757,35 @@ impl Engine {
                     // MIXED real+identity batch (Phase-2 pre-req 2); the per-edit
                     // check subsumes it -- disjoint edits cannot cancel, so an
                     // unchanged file means every edit was an identity.
+                    let shown_file = if is_hidden || edit.sensitive {
+                        CONFIGURATION_MASK.to_string()
+                    } else {
+                        file.display().to_string()
+                    };
                     let status = if is_identity && matches!(status, FixStatus::Applied(_)) {
                         FixStatus::declined(format!(
-                            "{}: located edit at {range_key} left its span unchanged",
-                            file.display()
+                            "{shown_file}: located edit at {range_key} left its span unchanged"
                         ))
+                    } else if let Some(source) = &stage_err
+                        && matches!(status, FixStatus::Applied(_))
+                    {
+                        if is_hidden || edit.sensitive {
+                            FixStatus::errored(format!(
+                                "{FIX_ERROR_PREFIX} file could not be written"
+                            ))
+                        } else {
+                            FixStatus::errored(format!("{FIX_ERROR_PREFIX} {source}"))
+                        }
                     } else {
                         status
                     };
-                    let mut violation = Violation::new(format!(
-                        "located edit at {range_key} in {}",
-                        file.display()
-                    ))
-                    .with_path(file.clone())
-                    .with_baseline_key(range_key.clone());
+                    let mut violation =
+                        Violation::new(format!("located edit at {range_key} in {shown_file}"))
+                            .with_path(file.clone())
+                            .with_baseline_key(range_key.clone());
+                    if is_hidden {
+                        violation.mark_path_sensitive();
+                    }
                     if edit.sensitive {
                         violation.mark_sensitive(&format!(
                             "fix\0{}\0{}\0{range_key}",
@@ -1626,10 +1831,37 @@ impl Engine {
             && let Some(buf) = &compose_buf
         {
             let mut failed: Vec<PathBuf> = Vec::new();
+            let root_real = root.canonicalize().ok();
             for (target, bytes) in buf.borrow().iter() {
-                if let Err(source) = write_atomic(target, bytes) {
+                // `commit_write` refused a Git directory before buffering; the
+                // keys are resolved, so check again where the write lands.
+                let below_root = root_real
+                    .as_deref()
+                    .and_then(|real| target.strip_prefix(real).ok())
+                    .unwrap_or(target);
+                let written = if crate::pathsafe::reaches_git_directory_walked(
+                    root,
+                    below_root,
+                    fix_ctx.index,
+                ) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        crate::git_directory_refusal(below_root),
+                    ))
+                } else {
+                    write_atomic(target, bytes)
+                };
+                if let Err(source) = written {
                     if reported.borrow_mut().insert(target.clone()) {
-                        eprintln!("alint: could not write {}: {source}", target.display());
+                        if hidden_paths.contains(target) {
+                            // The I/O error names the file as well.
+                            eprintln!(
+                                "alint: could not write {CONFIGURATION_MASK}: {}",
+                                source.kind()
+                            );
+                        } else {
+                            eprintln!("alint: could not write {}: {source}", target.display());
+                        }
                     }
                     failed.push(target.clone());
                 }
@@ -1662,6 +1894,22 @@ impl Engine {
                 }
             }
         }
+        // A preview reports a create into a missing directory from the fixer
+        // and decides here, where it sees every create of the pass.
+        if dry_run || stage_ops.is_some() {
+            let declined = self.decline_creates_into_missing_directories(root, &mut results);
+            if let Some(sink) = stage_ops {
+                let mut sink = sink.borrow_mut();
+                for path in declined {
+                    let staged = sink.iter().position(
+                        |edit| matches!(edit, FixEdit::CreateFile { path: created, .. } if *created == path),
+                    );
+                    if let Some(at) = staged {
+                        sink.remove(at);
+                    }
+                }
+            }
+        }
         // Redact only after all fixers have run: remediation needs the original
         // evidence, while every public fix report must be safe. Explicit and
         // environment-derived configuration apply to the whole owning result;
@@ -1671,32 +1919,97 @@ impl Engine {
                 .entries
                 .iter()
                 .find(|entry| entry.rule.id() == result.rule_id.as_ref());
-            let result_sensitive = entry
-                .and_then(|entry| entry.spec.as_deref())
-                .is_some_and(crate::RuleSpec::has_sensitive_evidence);
+            let result_sensitive = entry.is_some_and(Self::has_sensitive_evidence);
             let sensitive_paths =
                 entry.is_some_and(|entry| self.has_sensitive_path_selection(entry));
+            let extended_source = entry
+                .and_then(|entry| entry.spec.as_deref())
+                .is_some_and(|spec| spec.extended_source);
             for failure in &mut result.analysis_failures {
+                let hits_env_config = extended_source
+                    && !self.environment_config_files.is_empty()
+                    && failure.path.as_deref().is_some_and(|path| {
+                        crate::pathsafe::reaches_specific_config_walked(
+                            root,
+                            path,
+                            &self.environment_config_files,
+                            None,
+                        )
+                    });
+                if sensitive_paths || hits_env_config {
+                    failure.mark_path_sensitive();
+                }
+                if hits_env_config && let Some(path) = failure.path.as_deref() {
+                    let raw = path.display().to_string();
+                    let slash = raw.replace('\\', "/");
+                    if raw.len() < 4 {
+                        failure.message = format!("analysis failed on {CONFIGURATION_MASK}").into();
+                    } else if failure.message.contains(&raw) || failure.message.contains(&slash) {
+                        failure.message = failure
+                            .message
+                            .replace(&raw, CONFIGURATION_MASK)
+                            .replace(&slash, CONFIGURATION_MASK)
+                            .into();
+                    }
+                }
                 if result_sensitive {
                     failure.redact_message(&result.rule_id);
                 }
-                if sensitive_paths {
-                    failure.mark_path_sensitive();
-                }
             }
             for item in &mut result.items {
+                let path_was_sensitive = item.violation.path_is_sensitive();
+                let hits_env_config = extended_source
+                    && !self.environment_config_files.is_empty()
+                    && item.violation.path.as_deref().is_some_and(|path| {
+                        crate::pathsafe::reaches_specific_config_walked(
+                            root,
+                            path,
+                            &self.environment_config_files,
+                            None,
+                        )
+                    });
+                if sensitive_paths || hits_env_config {
+                    item.violation.mark_path_sensitive();
+                }
+                if hits_env_config && let Some(path) = item.violation.path.as_deref() {
+                    let raw = path.display().to_string();
+                    let slash = raw.replace('\\', "/");
+                    if raw.len() < 4 {
+                        // Never substring-replace short (1-3 char) env-chosen
+                        // config filenames across built-in violation templates:
+                        // doing so mutates fixed words (e.g. "line" -> "l<redacted>e")
+                        // and creates a deterministic substring oracle.
+                        item.violation.message =
+                            format!("violation on {CONFIGURATION_MASK}").into();
+                    } else if item.violation.message.contains(&raw)
+                        || item.violation.message.contains(&slash)
+                    {
+                        let replaced = item
+                            .violation
+                            .message
+                            .replace(&raw, CONFIGURATION_MASK)
+                            .replace(&slash, CONFIGURATION_MASK);
+                        item.violation.message = replaced.into();
+                    }
+                }
                 if result_sensitive {
                     item.violation.redact_message(&result.rule_id);
                 }
-                if sensitive_paths {
-                    item.violation.mark_path_sensitive();
-                }
-                if item.violation.is_sensitive() {
-                    let path = item
-                        .violation
-                        .path
-                        .as_deref()
-                        .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+                let already_masked_config_refusal = hits_env_config
+                    && !sensitive_paths
+                    && !path_was_sensitive
+                    && matches!(
+                        &item.status,
+                        FixStatus::Skipped { reason, .. }
+                            if reason.contains("<redacted> is an alint configuration file")
+                    );
+                if item.violation.is_sensitive()
+                    || (item.violation.path_is_sensitive() && !already_masked_config_refusal)
+                {
+                    let path = crate::rule::locator_path(
+                        item.violation.path.as_deref(),
+                        item.violation.path_is_sensitive(),
+                    );
                     let locator = format!("fix\0{}\0{path}", result.rule_id);
                     item.status = item.status.clone().redact_detail(&locator);
                 }
@@ -1714,5 +2027,18 @@ impl Engine {
             compose_buf.map_or_else(BTreeMap::new, RefCell::into_inner),
             sensitive_paths,
         ))
+    }
+}
+
+fn edit_refusal(fix_ctx: &FixContext<'_>, edit: &FixEdit) -> Option<String> {
+    match edit {
+        FixEdit::SetContent { path, .. }
+        | FixEdit::CreateFile { path, .. }
+        | FixEdit::DeleteFile { path }
+        | FixEdit::ReplaceRange { path, .. }
+        | FixEdit::SetMode { path, .. } => fix_ctx.write_refusal(&fix_ctx.root.join(path)),
+        FixEdit::RenameFile { from, to } => fix_ctx
+            .write_refusal(&fix_ctx.root.join(from))
+            .or_else(|| fix_ctx.write_refusal(&fix_ctx.root.join(to))),
     }
 }

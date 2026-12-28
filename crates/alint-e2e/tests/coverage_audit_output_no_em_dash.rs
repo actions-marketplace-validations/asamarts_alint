@@ -13,7 +13,9 @@
 //!     and `*.stderr`), which capture alint's stdout/stderr byte-for-byte;
 //!   * both committed schema copies (`schemas/v1/config.json` and the
 //!     in-crate `crates/alint-dsl/schemas/v1/config.json`), whose
-//!     `description` strings derive from the rule-option doc-comments.
+//!     `description` strings derive from the rule-option doc-comments, and
+//!     the draft version 2 schema (`schemas/v2/config.json`), which adds its
+//!     own.
 //!
 //! Out of scope (kept as-is): code comments, rustdoc on non-schema items,
 //! test-only strings, `docs/rules.md`, the CHANGELOG, and intentional
@@ -67,6 +69,7 @@ fn config_schema_descriptions_have_no_em_dash() {
     for rel in [
         "schemas/v1/config.json",
         "crates/alint-dsl/schemas/v1/config.json",
+        "schemas/v2/config.json",
     ] {
         let path = workspace_root().join(rel);
         let text =
@@ -84,7 +87,7 @@ fn config_schema_descriptions_have_no_em_dash() {
 #[test]
 fn bundled_rule_messages_have_no_em_dash() {
     let root = workspace_root();
-    let rulesets = root.join("crates/alint-dsl/rulesets/v1");
+    let rulesets = root.join("crates/alint-dsl/rulesets");
     let mut offenders = Vec::new();
     scan_bundled_messages(&root, &rulesets, &mut offenders);
     offenders.sort();
@@ -109,8 +112,8 @@ fn scan_bundled_messages(
             scan_bundled_messages(root, &path, offenders);
         } else if path.extension().and_then(|s| s.to_str()) == Some("yml") {
             let text = std::fs::read_to_string(&path).expect("read bundled ruleset");
-            let value: yaml_serde::Value =
-                yaml_serde::from_str(&text).expect("parse bundled ruleset");
+            let value: ayaml::Value =
+                alint_core::yaml::from_str(&text).expect("parse bundled ruleset");
             scan_message_fields(root, &path, &value, None, offenders);
         }
     }
@@ -119,15 +122,15 @@ fn scan_bundled_messages(
 fn scan_message_fields(
     root: &std::path::Path,
     path: &std::path::Path,
-    value: &yaml_serde::Value,
+    value: &ayaml::Value,
     inherited_id: Option<&str>,
     offenders: &mut Vec<String>,
 ) {
     match value {
-        yaml_serde::Value::Mapping(map) => {
+        ayaml::Value::Mapping(map) => {
             let id = value
                 .get("id")
-                .and_then(yaml_serde::Value::as_str)
+                .and_then(ayaml::Value::as_str)
                 .or(inherited_id);
             for (key, child) in map {
                 if key.as_str() == Some("message")
@@ -144,7 +147,7 @@ fn scan_message_fields(
                 scan_message_fields(root, path, child, id, offenders);
             }
         }
-        yaml_serde::Value::Sequence(items) => {
+        ayaml::Value::Sequence(items) => {
             for item in items {
                 scan_message_fields(root, path, item, inherited_id, offenders);
             }
@@ -155,7 +158,7 @@ fn scan_message_fields(
 
 #[test]
 fn bundled_message_scan_reaches_nested_rules() {
-    let value: yaml_serde::Value = yaml_serde::from_str(
+    let value: ayaml::Value = alint_core::yaml::from_str(
         "rules:\n  - id: parent\n    require:\n      - kind: file_exists\n        message: \"nested \\u2014 offender\"\n",
     )
     .unwrap();

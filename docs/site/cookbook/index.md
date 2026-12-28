@@ -31,7 +31,7 @@ extends:
   - alint://bundled/hygiene/lockfiles@v1                 # Cargo.lock only at root
 ```
 
-Language-specific rulesets (`rust`, `node`, `python`, `go`) are gated by facts (`when: facts.is_<lang>`) and silently no-op in projects where they don't apply, so layering them is cheap.
+Language-specific rulesets (`rust`, `node`, `python`, `go`) are gated by facts (`when: facts.has_<lang>`) and silently no-op in projects where they don't apply, so layering them is cheap.
 
 ## 3. Override a bundled rule without restating its body
 
@@ -166,11 +166,9 @@ rules:
       - kind: file_min_lines
         paths: "{path}/README.md"
         min_lines: 5
-        level: warning
 
       - kind: file_exists
         paths: ["{path}/LICENSE", "{path}/LICENSE.md"]
-        level: warning
 ```
 
 ## 9. Nested `.alint.yml` for subtree-specific rules
@@ -227,7 +225,7 @@ rules:
       file_remove: {}
 ```
 
-Preview with `alint fix --dry-run`; apply with `alint fix`. Content-editing fixers honour `fix_size_limit` (default 1 MiB) and skip oversize files rather than rewriting them.
+Preview with `alint fix --dry-run`; apply safe fixes (`file_trim_trailing_whitespace`, `file_append_final_newline`) with `alint fix`. `file_remove` defaults to `unsafe` applicability (deleting files is irreversible), so apply it with `alint fix --unsafe-fixes` or opt in per rule with `file_remove: { applicability: safe }`. Content-editing fixers honour `fix_size_limit` (default 1 MiB) and skip oversize files rather than rewriting them.
 
 ## 11. Conditional rules gated on repo facts
 
@@ -318,32 +316,26 @@ rules:
 
 ### Keep `.env` keys aligned with `.env.example`
 
-Use `cross_file` with `set_equals` when two flat files must declare the same keys. This rule
-makes `.env.example` authoritative, extracts only declaration names, and ignores declaration
-order and values:
+Use `key_parity` when files must declare the same keys as a reference. This rule makes
+`.env.example` authoritative and compares key names only, never values:
 
 ```yaml
 version: 1
 rules:
   - id: env-key-parity
-    kind: cross_file
-    source:
-      file: .env.example
-      extract:
-        regex: '(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*='
-    targets:
-      - file: .env
-        extract:
-          regex: '(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*='
-    relation: set_equals
+    kind: key_parity
+    reference: .env.example
+    peers: .env
+    allow_missing_peers: true
     level: error
 ```
 
-The line-start anchor excludes commented examples, and capture group 1 returns the key rather
-than its value. `set_equals` compares case-sensitive unique sets: declaration order does not
-matter, but duplicate declarations are not flagged. Keep the missing-target check strict when
-`.env` must exist; if CI does not materialize `.env`, run this rule only in the environment that
-does or point the target at a generated environment file.
+`.env` is usually gitignored, and a `peers` path without glob characters is read from disk
+anyway. `allow_missing_peers: true` turns an absent `.env` (in CI, say) into an informational
+note; drop it where `.env` must exist. `direction: missing` reports only keys `.env` lacks, for
+setups that allow local-only keys. Findings quote key names, never values. The same shape keeps
+locale files in step: `reference: locales/en.json` with `peers: "locales/*.json"`, plus
+`strip_root: true` for Rails-style files and `plurals: cldr` for plural groups.
 
 ## 13. Ban risky characters / files outright
 
@@ -391,12 +383,13 @@ extends:
   # debug residue, AI-affirmation prose, model-attributed TODOs.
   - alint://bundled/agent-hygiene@v1
   # AGENTS.md / CLAUDE.md / .cursorrules hygiene (existence, stub
-  # guard, bloat guard, stale-path heuristic). Fact-gated, safe
-  # no-op when no agent-context file is present.
+  # guard, bloat guard, stale-path verification). Content checks are
+  # fact-gated; `agent-context-recommended` emits one non-blocking
+  # `info` nudge (exit 0) when no agent-context file is present.
   - alint://bundled/agent-context@v1
 ```
 
-Layer with the language-ecosystem rulesets if your stack matches one. They're all `when: facts.is_<lang>` gated, so extending them costs nothing in projects where they don't apply:
+Layer with the language-ecosystem rulesets if your stack matches one. They're all `when: facts.has_<lang>` gated, so extending them costs nothing in projects where they don't apply:
 
 ```yaml
 version: 1

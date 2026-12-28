@@ -1,0 +1,57 @@
+{
+  "kind": "rule-inventory",
+  "relations": [
+    {
+      "name": "ranges",
+      "source": 0
+    },
+    {
+      "name": "titles",
+      "source": 1
+    },
+    {
+      "name": "pinned",
+      "source": 1
+    }
+  ],
+  "rules": [
+    {
+      "categories": [
+        "existence"
+      ],
+      "conditional": false,
+      "expect_matches": false,
+      "fixable": false,
+      "id": "has-readme",
+      "kind": "file_exists",
+      "level": "error",
+      "policy_url": null
+    }
+  ],
+  "schema_version": 1,
+  "selectors": [
+    {
+      "name": "manifests",
+      "source": 0
+    },
+    {
+      "name": "docs",
+      "source": 1
+    }
+  ],
+  "sources": [
+    {
+      "aliases": [
+        {
+          "alias": "deps",
+          "in": 1
+        }
+      ],
+      "path": "deps.yml"
+    },
+    {
+      "aliases": [],
+      "path": ".alint.yml"
+    }
+  ]
+}

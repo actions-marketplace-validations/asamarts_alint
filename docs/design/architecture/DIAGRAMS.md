@@ -106,6 +106,7 @@ graph TB
 ```mermaid
 graph TB
   subgraph AlintTooling["`Dev + build tooling`"]
+    AlintTooling.Consumer["alint-witforge-consumer"]
     AlintTooling.E2e["alint-e2e"]
     AlintTooling.Xtask["xtask"]
     AlintTooling.Bench["alint-bench"]
@@ -137,6 +138,7 @@ graph TB
   AlintTooling.Bench -.-> AlintCli.Dsl
   AlintTooling.Bench -.-> AlintCli.Output
   AlintTooling.Bench -.-> AlintCli.Rules
+  AlintTooling.Consumer -.-> AlintCli.Core
   AlintTooling.E2e -.-> AlintCli.Core
   AlintTooling.E2e -.-> AlintCli.Dsl
   AlintTooling.E2e -.-> AlintCli.Output
@@ -314,7 +316,7 @@ graph LR
   AlintCliAlintBin["alint"]
   AlintCliCore["alint-core"]
   AlintCliRules["alint-rules"]
-  AlintCliAlintBin -. "`parallel walk (ignore crate WalkBuilder.build_parallel)`" .-> AlintCliCore
+  AlintCliAlintBin -. "`owned parallel walk (rayon::scope + ignore::gitignore)`" .-> AlintCliCore
   AlintCliCore -. "`honor .gitignore/.ignore + ignore: globs`" .-> AlintCliCore
   AlintCliCore -. "`merge thread-local FileEntry vecs + deterministic sort`" .-> AlintCliCore
   AlintCliCore -. "`build lazy indices: path set, parent->children, git-tracked`" .-> AlintCliCore

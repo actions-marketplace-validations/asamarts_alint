@@ -185,7 +185,7 @@ fn from_spec_accepts_canonical_manifests() {
 #[test]
 fn deserialize_single_string_form() {
     let yaml = "has_ancestor: Cargo.toml\n";
-    let spec: ScopeFilterSpec = yaml_serde::from_str(yaml).unwrap();
+    let spec: ScopeFilterSpec = crate::yaml::from_str(yaml).unwrap();
     assert_eq!(spec.has_ancestor, Some(vec!["Cargo.toml".to_string()]));
     assert_eq!(spec.changed_since, None);
 }
@@ -193,7 +193,7 @@ fn deserialize_single_string_form() {
 #[test]
 fn deserialize_changed_since_only_form() {
     let yaml = "changed_since: origin/main\n";
-    let spec: ScopeFilterSpec = yaml_serde::from_str(yaml).unwrap();
+    let spec: ScopeFilterSpec = crate::yaml::from_str(yaml).unwrap();
     assert_eq!(spec.has_ancestor, None);
     assert_eq!(spec.changed_since.as_deref(), Some("origin/main"));
 }
@@ -201,7 +201,7 @@ fn deserialize_changed_since_only_form() {
 #[test]
 fn deserialize_list_form() {
     let yaml = "has_ancestor:\n  - pom.xml\n  - build.gradle\n";
-    let spec: ScopeFilterSpec = yaml_serde::from_str(yaml).unwrap();
+    let spec: ScopeFilterSpec = crate::yaml::from_str(yaml).unwrap();
     assert_eq!(
         spec.has_ancestor,
         Some(vec!["pom.xml".to_string(), "build.gradle".to_string()]),
@@ -211,7 +211,7 @@ fn deserialize_list_form() {
 #[test]
 fn deserialize_rejects_unknown_field() {
     let yaml = "has_ancestor: Cargo.toml\nunknown: x\n";
-    assert!(yaml_serde::from_str::<ScopeFilterSpec>(yaml).is_err());
+    assert!(crate::yaml::from_str::<ScopeFilterSpec>(yaml).is_err());
 }
 
 // ── changed_since ─────────────────────────────────────────
@@ -301,7 +301,7 @@ fn from_spec_accepts_changed_since_only() {
 /// Build a filter from `scope_filter:` YAML (the real deserialise + validate
 /// path), so the manifest predicate is constructed exactly as production.
 fn manifest_filter(yaml: &str) -> ScopeFilter {
-    let spec: ScopeFilterSpec = yaml_serde::from_str(yaml).expect("scope_filter parses");
+    let spec: ScopeFilterSpec = crate::yaml::from_str(yaml).expect("scope_filter parses");
     ScopeFilter::from_spec("r", spec).expect("from_spec ok")
 }
 
@@ -785,7 +785,7 @@ fn from_spec_accepts_manifest_only() {
 
 #[test]
 fn from_spec_rejects_source_escaping_root() {
-    let spec: ScopeFilterSpec = yaml_serde::from_str(
+    let spec: ScopeFilterSpec = crate::yaml::from_str(
         "exclude_manifest_paths:\n  source: ../outside.json\n  extract: { json: \"$.x[*]\" }",
     )
     .unwrap();
@@ -832,7 +832,7 @@ fn distinct_derive_targets_do_not_share_a_cache_key() {
 fn from_spec_rejects_nul_in_derive_target() {
     // A double-quoted YAML `"a\0b"` decodes to a literal NUL, which would
     // break the NUL-delimited cache key's injectivity -> rejected at build.
-    let spec: ScopeFilterSpec = yaml_serde::from_str(
+    let spec: ScopeFilterSpec = crate::yaml::from_str(
             "include_manifest_paths:\n  source: m.json\n  extract: { json: \"$.x[*]\" }\n  derive_target: { from: \"x\", to: \"a\\0b\" }",
         )
         .expect("scope_filter parses");
@@ -946,6 +946,38 @@ fn read_manifest_confined_refuses_escaping_symlink() {
     assert!(failure.message.contains("outside"), "{}", failure.message);
 }
 
+/// No rule reads a Git directory: a manifest `source` naming one is a load
+/// error, and one a symlink leads into is refused at read.
+#[cfg(unix)]
+#[test]
+fn a_scope_manifest_in_a_git_directory_is_never_read() {
+    for source in [".git/config", "sub/.GIT/x.json"] {
+        let spec: ScopeFilterSpec = crate::yaml::from_str(&format!(
+            "include_manifest_paths:\n  source: {source}\n  extract: {{ json: \"$[*]\" }}"
+        ))
+        .unwrap();
+        let error = ScopeFilter::from_spec("r", spec).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "rule \"r\": scope_filter manifest `source` {source} is in a Git directory; \
+                 rules never read there"
+            )
+        );
+    }
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), "[\"secret\"]").unwrap();
+    std::os::unix::fs::symlink(".git/config", root.join("m.json")).unwrap();
+    let failure = read_manifest_confined(root, Path::new("m.json")).unwrap_err();
+    assert_eq!(failure.kind, AnalysisFailureKind::ResourceRead);
+    assert_eq!(
+        failure.message,
+        "scope manifest is in a Git directory; rules never read there"
+    );
+}
+
 #[test]
 fn manifest_set_copies_onto_the_filtered_changed_index() {
     // The `--changed` fix: the engine resolves manifests against the full
@@ -996,4 +1028,84 @@ fn changed_since_diff_copies_onto_the_filtered_changed_index() {
             .contains(Path::new("a.rs")),
         "the changed_since diff is visible on the filtered index after the copy"
     );
+}
+
+#[test]
+fn derive_target_resolves_sibling_paths_relative_to_manifest_dir() {
+    let f = manifest_filter(
+        "include_manifest_paths:\n  source: packages/web/manifest.json\n  extract: { json: \"$.deps[*]\" }\n  derive_target: { from: \"^@local/(.+)$\", to: \"../$1\" }",
+    );
+    let set = f.manifest_predicates()[0]
+        .resolve_set(r#"{"deps": ["@local/shared", "@local/../../escape"]}"#)
+        .unwrap();
+    assert!(
+        set.contains(&PathBuf::from("packages/shared")),
+        "relative sibling target derived from regex must resolve under manifest dir: {set:?}"
+    );
+    assert_eq!(
+        set.len(),
+        1,
+        "escaping derived path must be dropped: {set:?}"
+    );
+}
+
+#[test]
+fn literal_leading_bang_entry_after_dot_slash_is_not_treated_as_negation() {
+    let f = manifest_filter(
+        "include_manifest_paths:\n  source: manifest.json\n  extract: { json: \"$.paths[*]\" }",
+    );
+    let entries = f.manifest_predicates()[0]
+        .resolve_entries_with_context(None, r#"{"paths": ["./!important", "!ignored"]}"#)
+        .unwrap();
+    let set = ManifestSet::from_entries(entries);
+    assert!(
+        set.contains_file(Path::new("!important/file.txt")),
+        "literal `./!important` must be positive, not a negation"
+    );
+    assert!(!set.contains_file(Path::new("ignored/file.txt")));
+}
+
+#[test]
+fn resolve_set_extracts_from_dotenv_properties_ini_hcl_and_xml() {
+    let dotenv = manifest_filter(
+        "include_manifest_paths:\n  source: .env\n  extract: { dotenv: \"$.SRC_DIR\" }",
+    );
+    let set = dotenv.manifest_predicates()[0]
+        .resolve_set("SRC_DIR=packages/api\n")
+        .unwrap();
+    assert!(set.contains(&PathBuf::from("packages/api")), "{set:?}");
+
+    let props = manifest_filter(
+        "include_manifest_paths:\n  source: app.properties\n  extract: { properties: \"$['src.dir']\" }",
+    );
+    let set = props.manifest_predicates()[0]
+        .resolve_set("src.dir=services/auth\n")
+        .unwrap();
+    assert!(set.contains(&PathBuf::from("services/auth")), "{set:?}");
+
+    let ini = manifest_filter(
+        "include_manifest_paths:\n  source: setup.ini\n  extract: { ini: \"$['paths']['include']\" }",
+    );
+    let set = ini.manifest_predicates()[0]
+        .resolve_set("[paths]\ninclude = libs/core\n")
+        .unwrap();
+    assert!(set.contains(&PathBuf::from("libs/core")), "{set:?}");
+
+    let hcl = manifest_filter(
+        "include_manifest_paths:\n  source: modules.hcl\n  extract: { hcl: \"$.modules[*]\" }",
+    );
+    let set = hcl.manifest_predicates()[0]
+        .resolve_set("modules = [\"infra/net\", \"infra/db\"]\n")
+        .unwrap();
+    assert!(set.contains(&PathBuf::from("infra/net")), "{set:?}");
+    assert!(set.contains(&PathBuf::from("infra/db")), "{set:?}");
+
+    let xml = manifest_filter(
+        "include_manifest_paths:\n  source: App.csproj\n  extract: { xml: \"$.Project.ItemGroup.Compile..['@Include']\" }",
+    );
+    let set = xml.manifest_predicates()[0]
+        .resolve_set("<Project><ItemGroup><Compile Include=\"src/A.cs\"/><Compile Include=\"src/B.cs\"/></ItemGroup></Project>")
+        .unwrap();
+    assert!(set.contains(&PathBuf::from("src/A.cs")), "{set:?}");
+    assert!(set.contains(&PathBuf::from("src/B.cs")), "{set:?}");
 }

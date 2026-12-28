@@ -478,7 +478,7 @@ pub enum PolicyTestParseError {
     #[error("policy-test YAML uses explicit `null`; omit optional fields instead")]
     ExplicitNull,
     #[error("policy-test YAML parse error: {0}")]
-    Yaml(#[from] yaml_serde::Error),
+    Yaml(#[from] alint_core::yaml::Error),
     #[error("policy-test document must be a YAML mapping")]
     NotMapping,
     #[error("policy-test document must declare integer `test_version: 1`")]
@@ -511,11 +511,12 @@ pub fn has_policy_test_discriminator(input: &str) -> bool {
     if has_top_level_marker {
         return true;
     }
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let yaml_guards = alint_core::yaml_depth::scan_guards(input);
     if !yaml_guards.flow_within_limit() || !yaml_guards.expansion_within_limit(input) {
         return false;
     }
-    yaml_serde::from_str::<yaml_serde::Value>(input).is_ok_and(|value| {
+    alint_core::yaml::from_str::<ayaml::Value>(input).is_ok_and(|value| {
         value
             .as_mapping()
             .is_some_and(|mapping| mapping.contains_key("test_version"))
@@ -524,7 +525,11 @@ pub fn has_policy_test_discriminator(input: &str) -> bool {
 
 impl PolicyTest {
     /// Parse one v1 document after shared YAML complexity guards and version dispatch.
+    ///
+    /// One leading byte order mark is dropped, as for a config and a data file:
+    /// ayaml reads one before `---` or `%YAML` as content.
     pub fn from_yaml(input: &str) -> Result<Self, PolicyTestParseError> {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let yaml_guards = alint_core::yaml_depth::scan_guards(input);
         if !yaml_guards.flow_within_limit() {
             return Err(PolicyTestParseError::FlowDepth(
@@ -534,7 +539,7 @@ impl PolicyTest {
         if !yaml_guards.expansion_within_limit(input) {
             return Err(PolicyTestParseError::AliasExpansion);
         }
-        let value: yaml_serde::Value = yaml_serde::from_str(input)?;
+        let value: ayaml::Value = alint_core::yaml::from_str(input)?;
         if contains_tag(&value) {
             return Err(PolicyTestParseError::ExplicitTag);
         }
@@ -544,7 +549,7 @@ impl PolicyTest {
         let mapping = value.as_mapping().ok_or(PolicyTestParseError::NotMapping)?;
         let version = mapping
             .get("test_version")
-            .and_then(yaml_serde::Value::as_u64)
+            .and_then(ayaml::Value::as_u64)
             .ok_or(PolicyTestParseError::MissingVersion)?;
         if version != u64::from(POLICY_TEST_VERSION) {
             return Err(PolicyTestParseError::UnsupportedVersion {
@@ -552,7 +557,11 @@ impl PolicyTest {
                 supported: POLICY_TEST_VERSION,
             });
         }
-        yaml_serde::from_value(value).map_err(PolicyTestParseError::Yaml)
+        // alint-core's API takes its own YAML value (ADR-0038); Serde carries
+        // the parser's across unchanged.
+        let value = <alint_core::yaml::Value as serde::Deserialize>::deserialize(value)
+            .expect("a parser value reads as alint-core's");
+        alint_core::yaml::from_value(value).map_err(PolicyTestParseError::Yaml)
     }
 
     /// Return every definition error in deterministic document order.
@@ -1288,25 +1297,25 @@ fn validate_range(
     }
 }
 
-fn contains_tag(value: &yaml_serde::Value) -> bool {
+fn contains_tag(value: &ayaml::Value) -> bool {
     match value {
-        yaml_serde::Value::Tagged(_) => true,
-        yaml_serde::Value::Sequence(values) => values.iter().any(contains_tag),
-        yaml_serde::Value::Mapping(values) => values
+        ayaml::Value::Tagged(_) => true,
+        ayaml::Value::Sequence(values) => values.iter().any(contains_tag),
+        ayaml::Value::Mapping(values) => values
             .iter()
             .any(|(key, value)| contains_tag(key) || contains_tag(value)),
         _ => false,
     }
 }
 
-fn contains_null(value: &yaml_serde::Value) -> bool {
+fn contains_null(value: &ayaml::Value) -> bool {
     match value {
-        yaml_serde::Value::Null => true,
-        yaml_serde::Value::Sequence(values) => values.iter().any(contains_null),
-        yaml_serde::Value::Mapping(values) => values
+        ayaml::Value::Null => true,
+        ayaml::Value::Sequence(values) => values.iter().any(contains_null),
+        ayaml::Value::Mapping(values) => values
             .iter()
             .any(|(key, value)| contains_null(key) || contains_null(value)),
-        yaml_serde::Value::Tagged(value) => contains_null(&value.value),
+        ayaml::Value::Tagged(value) => contains_null(&value.value),
         _ => false,
     }
 }
@@ -1367,6 +1376,7 @@ fn remove_null_schemas(value: &mut serde_json::Value) {
 
 fn package_path_schema() -> serde_json::Value {
     serde_json::json!({
+        "type": "string",
         "minLength": 1,
         "allOf": [
             {"not": {"pattern": "^(?:/|[A-Za-z]:)"}},
@@ -1475,6 +1485,58 @@ fn customize_git_schema(root: &mut serde_json::Value, path_schema: &serde_json::
             }
         }
     }
+    // Mirror `validate_policy_git`: forbid combining `commits` with `add`/
+    // `add_force`, and forbid staging or committing when `init` is false.
+    root["$defs"]["PolicyGit"]["allOf"] = serde_json::json!([
+        {
+            "not": {
+                "allOf": [
+                    {
+                        "required": ["commits"],
+                        "properties": { "commits": { "minItems": 1 } }
+                    },
+                    {
+                        "anyOf": [
+                            {
+                                "required": ["add"],
+                                "properties": { "add": { "minItems": 1 } }
+                            },
+                            {
+                                "required": ["add_force"],
+                                "properties": { "add_force": { "minItems": 1 } }
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "not": {
+                "allOf": [
+                    {
+                        "required": ["init"],
+                        "properties": { "init": { "const": false } }
+                    },
+                    {
+                        "anyOf": [
+                            {
+                                "required": ["add"],
+                                "properties": { "add": { "minItems": 1 } }
+                            },
+                            {
+                                "required": ["add_force"],
+                                "properties": { "add_force": { "minItems": 1 } }
+                            },
+                            {
+                                "required": ["commits"],
+                                "properties": { "commits": { "minItems": 1 } }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    ]);
     for field in ["message", "date"] {
         root["$defs"]["PolicyDetailedCommit"]["properties"][field]["pattern"] =
             serde_json::Value::String(r"^[^\u0000]+$".to_string());
@@ -1493,7 +1555,7 @@ fn customize_policy_root_schema(root: &mut serde_json::Value, path_schema: &serd
     root["properties"]["tags"]["uniqueItems"] = serde_json::Value::Bool(true);
     root["properties"]["tags"]["items"]["pattern"] = serde_json::Value::String(r"\S".to_string());
     for field in ["kind", "title"] {
-        root["$defs"]["PolicyTestDocs"]["properties"][field]["pattern"] =
+        root["$defs"]["PolicyDocsExample"]["properties"][field]["pattern"] =
             serde_json::Value::String(r"\S".to_string());
     }
     root["properties"]["snapshot"]
@@ -1590,6 +1652,20 @@ expect:
         ));
     }
 
+    /// YAML-6: a byte order mark before `---` or `%YAML` was read as content
+    /// ("unexpected content after document"); one leading mark is dropped, as
+    /// for a config and a data file.
+    #[test]
+    fn a_leading_byte_order_mark_before_a_document_marker_is_dropped() {
+        for head in ["\u{feff}---\n", "\u{feff}%YAML 1.2\n---\n"] {
+            let yaml = format!("{head}{}", valid_yaml());
+            assert!(PolicyTest::from_yaml(&yaml).is_ok(), "{yaml:?}");
+            assert!(has_policy_test_discriminator(&format!(
+                "{head}{{test_version: 1}}\n"
+            )));
+        }
+    }
+
     #[test]
     fn rejects_missing_version_tags_and_complex_flow() {
         assert!(matches!(
@@ -1609,6 +1685,39 @@ expect:
             PolicyTest::from_yaml(&bomb),
             Err(PolicyTestParseError::FlowDepth(_))
         ));
+    }
+
+    /// API-3 and YAML-1b: a step that is not a step's name was refused for its
+    /// shape alone, as "expected a unit enum variant"; the error lists the
+    /// steps and says what it found.
+    #[test]
+    fn a_step_is_one_of_the_steps_names() {
+        for (step, found) in [
+            ("{check: 1}", "a mapping"),
+            ("{check: [fix]}", "a mapping"),
+            ("1", "integer `1`"),
+            ("[check]", "a sequence"),
+            ("true", "boolean `true`"),
+        ] {
+            let yaml = valid_yaml().replace("when: [check]", &format!("when: [{step}]"));
+            let error = PolicyTest::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "policy-test YAML parse error: when[0]: expected one of `check`, `fix`, \
+                     `fix_unsafe`, `fix_dry_run`, `check_changed`, found {found}"
+                )),
+                "{step}: {error}"
+            );
+        }
+        let yaml = format!("{}expect_tree_mode: {{contains: 1}}\n", valid_yaml());
+        let error = PolicyTest::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "policy-test YAML parse error: expect_tree_mode: expected `strict` or \
+                 `contains`, found a mapping"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1809,6 +1918,96 @@ docs: { title: "", case: pass, kind: "" }
                 .filter(|diagnostic| diagnostic.code == ValidationCode::InvalidDocsMetadata)
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn policy_test_schema_rejects_blank_docs_non_string_git_paths_invalid_git_combos_and_has_no_orphan_defs()
+     {
+        // Every `$defs` entry must be referenced (catches typos like `PolicyTestDocs`).
+        fn collect_refs(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if let Some(name) = map
+                        .get("$ref")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|r| r.strip_prefix("#/$defs/"))
+                    {
+                        out.insert(name.to_string());
+                    }
+                    for (k, child) in map {
+                        if k != "$defs" {
+                            collect_refs(child, out);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|i| collect_refs(i, out)),
+                _ => {}
+            }
+        }
+        let schema_value = serde_json::to_value(policy_test_schema()).unwrap();
+        let validator = jsonschema::validator_for(&schema_value).expect("schema compiles");
+        let defs = schema_value["$defs"].as_object().unwrap();
+        let mut reachable = std::collections::BTreeSet::new();
+        collect_refs(&schema_value, &mut reachable);
+        let mut queue: Vec<String> = reachable.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            let def = defs
+                .get(&name)
+                .unwrap_or_else(|| panic!("dangling $ref to $defs/{name}"));
+            let mut nested = std::collections::BTreeSet::new();
+            collect_refs(def, &mut nested);
+            for dep in nested {
+                if reachable.insert(dep.clone()) {
+                    queue.push(dep);
+                }
+            }
+        }
+        let orphans: Vec<&String> = defs
+            .keys()
+            .filter(|name| !reachable.contains(*name))
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "unreferenced $defs in policy-test.json: {orphans:?}"
+        );
+
+        let base = |extra_given: &str, extra_root: &str| {
+            let yaml = format!(
+                "test_version: 1\nname: demo\ngiven:\n  tree: {{ a.txt: x }}\n  config: \"version: 1\\nrules: []\\n\"\n{extra_given}when: [check]\nexpect:\n  - exit: success\n    violations: []\n{extra_root}"
+            );
+            let val: ayaml::Value = alint_core::yaml::from_str(&yaml).unwrap();
+            serde_json::to_value(val).unwrap()
+        };
+
+        assert!(
+            !validator.is_valid(&base(
+                "",
+                "docs: { title: \"   \", kind: \"   \", case: fail }\n"
+            )),
+            "whitespace docs.title/docs.kind must fail schema validation"
+        );
+        assert!(
+            !validator.is_valid(&base("  git:\n    init: true\n    add: [123]\n", "")),
+            "non-string given.git.add items must fail schema validation"
+        );
+        assert!(
+            !validator.is_valid(&base(
+                "  git:\n    init: true\n    add: [\".\"]\n    commits: [\"init\"]\n",
+                ""
+            )),
+            "combining given.git.commits with add must fail schema validation"
+        );
+        assert!(
+            !validator.is_valid(&base("  git:\n    init: false\n    add: [\".\"]\n", "")),
+            "given.git.init: false with add must fail schema validation"
+        );
+        assert!(
+            validator.is_valid(&base(
+                "  git:\n    init: true\n    commits: [\"init\"]\n",
+                "docs: { title: \"Example\", kind: \"file_exists\", case: pass }\n"
+            )),
+            "valid git commits and docs metadata must pass schema validation"
         );
     }
 }

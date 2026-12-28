@@ -79,7 +79,7 @@ impl Rule for GitBlameAgeRule {
         let Some(blame_cache) = ctx.git_blame else {
             return Ok(violations);
         };
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -242,18 +242,7 @@ mod tests {
         let r = rule(r"\bTODO\b", 30, None);
         let idx = index(&["src/main.rs"]);
         let analysis_time = analysis_time();
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: Some(&analysis_time),
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx).with_analysis_time(Some(&analysis_time));
         let v = r.evaluate(&ctx).unwrap();
         assert!(v.is_empty(), "expected silent no-op, got {v:?}");
     }
@@ -267,18 +256,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlameCache::new(tmp.path().to_path_buf());
         let analysis_time = analysis_time();
-        let ctx = Context {
-            root: tmp.path(),
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: Some(&cache),
-            analysis_time: Some(&analysis_time),
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(tmp.path(), &idx)
+            .with_git_blame(Some(&cache))
+            .with_analysis_time(Some(&analysis_time));
         let v = r.evaluate(&ctx).unwrap();
         assert!(v.is_empty());
     }
@@ -293,7 +273,7 @@ pattern: 'TODO'
 max_age_days: 0
 level: warning
 ";
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).unwrap_err();
         assert!(
             err.to_string().contains("max_age_days"),
@@ -311,7 +291,7 @@ pattern: '[unterminated'
 max_age_days: 7
 level: warning
 ";
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         assert!(build(&spec).is_err());
     }
 
@@ -327,7 +307,7 @@ level: warning
 fix:
   file_remove: {}
 ";
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).unwrap_err();
         assert!(err.to_string().contains("no fix"), "unexpected: {err}");
     }
@@ -341,7 +321,7 @@ pattern: 'TODO'
 max_age_days: 7
 level: warning
 ";
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).unwrap_err();
         assert!(err.to_string().contains("paths"), "unexpected: {err}");
     }
@@ -367,7 +347,7 @@ scope_filter:
   has_ancestor: marker.lock
 level: warning
 ";
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let r = build(&spec).unwrap();
         assert!(
             r.path_scope()
@@ -380,18 +360,9 @@ level: warning
         let tmp = tempfile::tempdir().unwrap();
         let cache = BlameCache::new(tmp.path().to_path_buf());
         let analysis_time = analysis_time();
-        let ctx = Context {
-            root: tmp.path(),
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: Some(&cache),
-            analysis_time: Some(&analysis_time),
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(tmp.path(), &idx)
+            .with_git_blame(Some(&cache))
+            .with_analysis_time(Some(&analysis_time));
         let v = r.evaluate(&ctx).unwrap();
         assert!(v.is_empty(), "no blame data → no violations: {v:?}");
     }

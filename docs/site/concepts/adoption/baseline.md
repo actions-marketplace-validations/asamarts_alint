@@ -55,6 +55,14 @@ The crux of a usable baseline is a stable identity for each violation. alint fin
 
 So inserting or deleting unrelated lines never churns the baseline. **Editing the offending line** re-keys a line-anchored finding, so it counts as new and the gate catches it, but a structured-query or whole-file finding keeps its identity across unrelated edits. The baseline survives ordinary refactoring without stale-entry noise, and never masks a genuinely new problem.
 
+A finding whose path alint hides (`<redacted>`, because a field that chooses files was [read from the environment](/docs/configuration/variable-interpolation/)) is the exception: from v0.22 its fingerprint leaves out the path and the content, so a rule's hidden-path findings share one fingerprint and the baseline matches them by count.
+
+A baseline file written by v0.21 or earlier recorded each of these findings under a fingerprint of its path. v0.22 still matched that form, but v0.23 does not: those entries show as stale and their findings as new. Regenerate the file once. Because `alint baseline` counts the findings as new, the run needs `--accept-new`.
+
+From v0.24, when `alint check --baseline` loads a baseline whose `alint_version` header is below 0.22 and at least one hidden-path entry matches nothing while live hidden-path findings remain, alint prints a one-line hint reminding you to regenerate it with `alint baseline --accept-new`.
+
+From v0.24, `{path}` and `{dir}` path tokens in `for_each_file`, `for_each_dir`, `every_matching_has`, and `unique_by` always render with `/` separators on every platform (matching Linux and macOS). If a baseline was generated on Windows in v0.23 or earlier and contains findings from nested `for_each_file`, `for_each_dir`, `every_matching_has`, or `unique_by` rules referencing `{path}` or `{dir}`, regenerate it once with `alint baseline --accept-new` so its fingerprints match across all operating systems.
+
 ## The baseline file
 
 `.alint-baseline.json` is **JSON Lines**: a header, then one sorted entry per grandfathered finding.
@@ -66,6 +74,8 @@ So inserting or deleting unrelated lines never churns the baseline. **Editing th
 ```
 
 One entry per line (not a JSON array) is deliberately **merge-friendly**, and the sorted order makes an unchanged tree regenerate byte-for-byte. Only `fingerprint` and `count` are matched; `rule_id`, `path`, and `message` are advisory, there so a reviewer reading the diff can see what is being grandfathered. The `count` is a **budget**: identical findings collapse into one entry, and if the tree later holds *more* occurrences than recorded, the excess is reported as new; if *fewer*, the remainder is pruned as stale.
+
+From v0.24 (ADR-0049, amending the `fingerprint` + `count`-only rule above), non-hidden entries whose fingerprint can repeat across distinct files (such as `constraint` findings) also record an optional `paths` array of the visible paths they suppressed. On subsequent runs, alint suppresses those paths first before filling any remaining count in deterministic order, so adding a new repeat that sorts earlier leaves the unchanged baselined findings suppressed and keeps their SARIF occurrence fingerprints stable. Existing baseline files without `paths` continue to work unchanged, and hidden-path entries never store `paths`.
 
 ## Keeping the baseline honest
 

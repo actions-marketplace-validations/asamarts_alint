@@ -97,7 +97,8 @@ pub(super) enum Relation {
     SetEquals,
     /// Whole-file byte identity (optional `skip_header_lines`).
     Identical,
-    /// Each extracted source path must exist on disk (file or dir).
+    /// Each extracted source path must resolve to a file or dir in the walked
+    /// tree.
     Resolves,
     /// Each SOURCE member (a filesystem path from `source.file` / `source.files`,
     /// templated by `register_as`) must be an element of every target's list (the
@@ -137,65 +138,56 @@ pub(crate) enum Normalize {
 }
 
 impl Normalize {
+    /// The shared transform (`alint_core::relation::StringTransform`), so a
+    /// relation's `transform:` and this `normalize:` cannot drift.
     fn apply(self, v: &str) -> String {
-        match self {
-            Self::None => v.to_string(),
-            Self::Trim => v.trim().to_string(),
-            Self::Lower => v.trim().to_lowercase(),
-            // Leading `.`-token, leading non-digits stripped. The trailing
-            // `trim_end` keeps normalisation idempotent: `trim()` runs before
-            // the split, so the pre-`.` token can still carry trailing
-            // whitespace (e.g. `"0 ."` -> token `"0 "`) that a second pass
-            // would strip — found by `normalize_transforms_are_idempotent`.
-            // (Trailing non-whitespace like `-dev` is intentionally kept, so
-            // released behaviour is unchanged for real version strings.)
-            Self::SemverMajor => v
-                .trim()
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .trim_start_matches(|c: char| !c.is_ascii_digit())
-                .trim_end()
-                .to_string(),
-            Self::SemverMinor => semver_minor(v),
-        }
-    }
-}
-
-/// Leading digits of a semver token after stripping a non-digit
-/// prefix (`pnpm@11` → `11`, `>=22` → `22`, `36-dev` → `36`).
-fn token_digits(tok: &str) -> String {
-    tok.trim_start_matches(|c: char| !c.is_ascii_digit())
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect()
-}
-
-/// The `MAJOR.MINOR` band of a version string.
-fn semver_minor(v: &str) -> String {
-    let mut it = v.trim().split('.');
-    let major = token_digits(it.next().unwrap_or(""));
-    if major.is_empty() {
-        return String::new();
-    }
-    match it.next().map(token_digits).filter(|m| !m.is_empty()) {
-        Some(minor) => format!("{major}.{minor}"),
-        None => major,
+        use alint_core::relation::StringTransform;
+        let transform = match self {
+            Self::None => return v.to_string(),
+            Self::Trim => StringTransform::Trim,
+            Self::Lower => StringTransform::Lower,
+            Self::SemverMajor => StringTransform::SemverMajor,
+            Self::SemverMinor => StringTransform::SemverMinor,
+        };
+        transform.apply(v)
     }
 }
 
 /// `normalize:` accepts a single transform (`trim`) or an ordered
-/// list (`[trim, semver-minor]`), applied left-to-right. A scalar
-/// vs a sequence are structurally distinct, so an untagged enum
-/// decodes them unambiguously.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(
-    untagged,
-    expecting = "a normalize transform (`none`, `trim`, `lower`, `semver-major`, or `semver-minor`), or a list of them"
-)]
+/// list (`[trim, semver-minor]`), applied left-to-right.
+// The schema describes it as an untagged enum; the decoder (`Deserialize`
+// below) picks the variant by the value's shape and takes a transform only as
+// its name.
+#[derive(Debug, Clone, schemars::JsonSchema)]
+#[serde(untagged)]
 pub(super) enum NormalizeSpec {
     One(Normalize),
     Many(Vec<Normalize>),
+}
+
+/// What a `normalize:` that is neither a string nor a list holds.
+const NORMALIZE_EXPECTING: &str = "a normalize transform (`none`, `trim`, `lower`, `semver-major`, \
+     or `semver-minor`), or a list of them";
+
+impl<'de> Deserialize<'de> for NormalizeSpec {
+    /// A string is one transform and a list several, each decoded through
+    /// alint's checked decoder. A serde `untagged` enum would read a transform
+    /// from serde's buffered copy of the value, which takes a one-entry map
+    /// (`{trim: ~}`) for `trim`.
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = alint_core::yaml::Value::deserialize(deserializer)?;
+        let decoded = if value.as_str().is_some() {
+            alint_core::yaml::from_value(value).map(Self::One)
+        } else if value.as_sequence().is_some() {
+            alint_core::yaml::from_value(value).map(Self::Many)
+        } else {
+            return Err(D::Error::custom(NORMALIZE_EXPECTING));
+        };
+        decoded.map_err(D::Error::custom)
+    }
 }
 
 impl Default for NormalizeSpec {
@@ -231,13 +223,13 @@ pub(super) struct Options {
     /// `{ files: <glob>, extract }` whose matches are unioned into one set.
     pub(super) source: SourceSpec,
     /// The file(s) compared against the source, one relation check per target.
-    /// Absent for `resolves` (the target is the filesystem).
+    /// Absent for `resolves` (the target is the walked tree).
     #[serde(default)]
     pub(super) targets: Option<TargetsSpec>,
     /// The assertion checked between the source and each target: `equals`
     /// (default), `subset`, `superset`, `set_equals`, `identical` (whole file
-    /// byte-for-byte), or `resolves` (each path the source extracts exists on
-    /// disk).
+    /// byte-for-byte), or `resolves` (each path the source extracts resolves
+    /// in the walked tree).
     #[serde(default)]
     pub(super) relation: Relation,
     /// A normalize transform, or an ordered list of transforms applied
@@ -354,6 +346,11 @@ pub(super) fn resolve_targets(ts: TargetsSpec, cfg: &impl Fn(String) -> Error) -
                 // match the normalized violation path (audit F2). A lexical escape
                 // keeps the raw string (read confinement then reports it out-of-root).
                 let file = std::path::Path::new(&t.file);
+                if let Some(message) =
+                    crate::pathsafe::git_directory_read_option(&format!("targets[{i}].file"), file)
+                {
+                    return Err(cfg(message));
+                }
                 let file = crate::pathsafe::normalize_confined(file).map_or(t.file, |p| {
                     // git's canonical diff spelling is always `/`-separated, even on
                     // Windows -- but `to_string_lossy()` on the normalized `PathBuf`
@@ -507,20 +504,39 @@ mod tests {
     fn untagged_enums_name_accepted_forms_not_internal_enum() {
         // A value matching no variant reports the accepted forms (via
         // `#[serde(expecting)]`), not the internal untagged-enum name.
-        let n = yaml_serde::from_str::<NormalizeSpec>("42")
+        let n = alint_core::yaml::from_str::<NormalizeSpec>("42")
             .unwrap_err()
             .to_string();
         assert!(
             n.contains("a normalize transform") && !n.contains("NormalizeSpec"),
             "NormalizeSpec: {n}"
         );
-        let t = yaml_serde::from_str::<TargetsSpec>("42")
+        let t = alint_core::yaml::from_str::<TargetsSpec>("42")
             .unwrap_err()
             .to_string();
         assert!(
             t.contains("{ files, extract }") && !t.contains("TargetsSpec"),
             "TargetsSpec: {t}"
         );
+    }
+
+    #[test]
+    fn a_normalize_transform_is_taken_only_as_a_string() {
+        // An untagged `NormalizeSpec` read a transform from serde's buffered
+        // copy of the value, which took `{trim: ~}` for `trim`.
+        for written in [
+            "{trim: ~}",
+            "[{trim: ~}]",
+            "!trim ~",
+            "[lower, {trim: null}]",
+        ] {
+            alint_core::yaml::from_str::<NormalizeSpec>(written).expect_err(written);
+        }
+        for (written, count) in [("trim", 1), ("[trim, semver-minor]", 2), ("none", 0)] {
+            let spec = alint_core::yaml::from_str::<NormalizeSpec>(written)
+                .unwrap_or_else(|error| panic!("{written}: {error}"));
+            assert_eq!(spec.into_list().len(), count, "{written}");
+        }
     }
 
     proptest! {
@@ -567,6 +583,11 @@ mod tests {
                 prop_assert!(parts.next().is_none(), "at most MAJOR.MINOR");
             }
         }
+    }
+
+    /// The band `semver-minor` keeps (the shared transform's).
+    fn semver_minor(value: &str) -> String {
+        Normalize::SemverMinor.apply(value)
     }
 
     #[test]

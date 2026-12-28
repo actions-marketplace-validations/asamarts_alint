@@ -20,7 +20,7 @@ extends:
   - alint://bundled/oss-baseline@v1
 ```
 
-The schema is also published in the alint repo at [`schemas/v1/config.json`](https://github.com/asamarts/alint/blob/main/schemas/v1/config.json).
+The schema is also published in the alint repo at [`schemas/v1/config.json`](https://github.com/zeropier/alint/blob/main/schemas/v1/config.json).
 
 ## Top-level fields
 
@@ -34,8 +34,11 @@ root version; if present, it must equal the root version.
 version: 1
 ```
 
-Each source is checked before it is merged. A future v2 consumer may read v1 or v2 sources; a v1
-consumer never accepts v2.
+Each source is checked before it is merged. `version: 2` is experimental: it adds named selectors
+and relations, and may change in any release until one declares it stable (see
+[Version 2 (experimental)](/docs/configuration/version-2/)). A version 2 config may extend version
+1 and version 2 local files and compiled-in bundled rulesets (`alint://bundled/...`); a version 1
+config never extends a version 2 source.
 
 ### `requires`
 
@@ -82,6 +85,42 @@ extends:
 
 Bundled and HTTPS configs cannot themselves declare `extends:`, because relative-path resolution in a fetched body has no principled base. Nest extends locally instead.
 
+A scheme matches in any case (`HTTPS://` is an HTTPS entry). Plain `http://` is refused, and so is
+any other `<scheme>://` (`ftp://`, `file://`, `ssh://`, `git+https://`): it is a load error
+naming the scheme, never a local path. Errors show a URL without its userinfo, query and fragment.
+
+### `trusted_extends`
+
+Optional list of SRI-pinned `https://` URLs from `extends:` that are explicitly permitted to declare `ignore:` patterns and read `env.*` (or environment-derived `vars.*`) inside `when:` / `when_iter:` or templates. Top-level only (accepted in the root `.alint.yml` and `.alint.d/` drop-ins; rejected inside `extends:` and nested configs).
+
+```yaml
+trusted_extends:
+  - "https://example.com/rules.yml#sha256-abc123..."
+```
+
+Each entry must match an `https://...#sha256-...` entry in `extends:`. Listing a URL under `trusted_extends:` never allows process-spawning rules/fixes, `custom:` facts, `allow_out_of_root:`, `baseline:`, `limits:`, or fixes writing alint's own configuration files. See [Composition and trust](/docs/concepts/composition/composition-and-trust/).
+
+### `templates`
+
+Optional list of reusable rule templates that rules instantiate with `extends_template: <template-id>` and optional `vars:`. Templates factor out repeated rule shapes without duplicating every field; `{{vars.X}}` placeholders expand at template instantiation time.
+
+```yaml
+templates:
+  - id: sources-need-headers
+    kind: pair
+    primary: "{{vars.dir}}/**/*.c"
+    partner: "{dir}/{stem}.h"
+    level: error
+
+rules:
+  - id: lib-headers
+    extends_template: sources-need-headers
+    vars:
+      dir: src
+```
+
+See [Rule templates](/docs/configuration/templates/) for full expansion and scoping semantics.
+
 ### `ignore`
 
 Extra glob patterns to exclude from the walk, on top of `.gitignore`. Same gitignore-style syntax. Use this for repo-specific exclusions you don't want in `.gitignore` itself (because they're an alint concern, not a git concern):
@@ -112,7 +151,7 @@ The full implications (including how absence-style rules interpret "tracked" vs 
 
 ### `vars`
 
-Free-form string variables, referenced from `when:` clauses as bare `vars.<name>`. To substitute a variable into a rule's own fields (a `pattern`, a `message`), use a [`templates:`](/docs/configuration/templates/) block, whose `{{vars.<name>}}` placeholders are filled per instance; a plain, non-template rule does not expand `{{vars.<name>}}` in its fields.
+Free-form string variables, referenced from `when:` clauses as bare `vars.<name>`. Duplicate keys inside `vars:` are rejected as config errors, matching every other YAML mapping in `.alint.yml`. To substitute a variable into a rule's own fields (a `pattern`, a `message`), use a [`templates:`](/docs/configuration/templates/) block, whose `{{vars.<name>}}` placeholders are filled per instance; a plain, non-template rule does not expand `{{vars.<name>}}` in its fields.
 
 ```yaml
 vars:
@@ -160,6 +199,7 @@ Available fact kinds: `any_file_exists`, `all_files_exist`, `count_files`, `file
 map accepts exactly one RFC 9535 JSONPath for `json`, `yaml`, `toml`, `xml`, `dotenv`,
 `properties`, `ini`, or `hcl`, and applies the pattern to each selected string instead.
 Non-string selections, malformed input, and missing paths are non-matches.
+For JSON extraction, numbers outside the finite IEEE-754 `f64` range (such as `1e400`) also fail JSON parsing and therefore evaluate as non-matches (`false`).
 Against raw content, `^` and `$` anchor to the whole file, not to each line; see
 [Regex patterns and anchors](/docs/configuration/patterns/).
 
@@ -325,7 +365,7 @@ rules:
     level: warning
 ```
 
-Each predicate takes a **`source:`** (the manifest file, always repo-root-confined; its declared paths resolve relative to its own directory), an **`extract:`** (the shared `{ json | toml | yaml: <JSONPath> }` / `{ lines }` / `{ regex }` extractor `registry_paths_resolve` and `file_graph` also use), an optional **`derive_target: { from, to }`** regex mapping applied to each extracted path (a string that does not match `from` is dropped), and, for `include_manifest_paths:` only, **`expect_nonempty:`** (default `true`) to warn when a successfully resolved set is empty. A missing, unreadable, malformed, or over-limit source and a structured query selecting a non-string node are typed analysis failures for every active owning rule; they never become an empty set or a fallback to full scope. Non-literal string entries are dropped with an informational note. This guards the *declared* set; `expect_matches: true` separately asserts that the final effective scope contains a file.
+Each predicate takes a **`source:`** (the manifest file, always repo-root-confined; its declared paths resolve relative to its own directory), an **`extract:`** (the shared `{ json | toml | yaml | xml | dotenv | properties | ini | hcl: <JSONPath> }` / `{ lines }` / `{ regex }` / `{ whole_file }` extractor `registry_paths_resolve` and `file_graph` also use), an optional **`derive_target: { from, to }`** regex mapping applied to each extracted path (a string that does not match `from` is dropped), and, for `include_manifest_paths:` only, **`expect_nonempty:`** (default `true`) to warn when a successfully resolved set is empty. A missing, unreadable, malformed, or over-limit source and a structured query selecting a non-string node are typed analysis failures for every active owning rule; they never become an empty set or a fallback to full scope. Non-literal string entries are dropped with an informational note. This guards the *declared* set; `expect_matches: true` separately asserts that the final effective scope contains a file.
 
 Membership is **directory-aware**: a declared file matches itself; a declared directory (a workspace member) matches every file under it, respecting component boundaries (`crates/a` does not match `crates/ab`). A **glob** member is expanded, so `members = ["crates/*"]` scopes every file under each matching `crates/<x>` directory. A **negated** member (`!packages/internal`, the pnpm / npm workspaces exclusion form) excludes what it matches; members are applied in declared order and the last one matching a file decides. This ordered reading matches npm workspaces. pnpm applies `!` entries as excludes regardless of position, so the two agree when exclusions come last, the usual style. Cargo has no `!` form in `members`; its separate `exclude` list is a second extraction, for example an `exclude_manifest_paths` predicate over `$.workspace.exclude[*]`. The set is extracted once per run and cached, like `changed_since:`. A manifest **value** gates *which* files a rule sees, never *what* it decides about a file: content rules never read the manifest, extraction is pure parsing (no spawn, safe inside an `extends:`-provided rule), and `alint explain <rule>` prints the resolved set.
 
@@ -368,13 +408,13 @@ rules:
     level: error
 ```
 
-Guardrails: nested configs may only declare `version:` and `rules:`; every nested rule must have at least one scope field; absolute paths and `..`-prefixed globs are rejected; rule-id collisions across configs error with a clear message.
+Guardrails: nested configs may only declare `version:`, optional `requires:`, and `rules:` (every other top-level key is rejected at load time); every nested rule must have at least one scope field; absolute paths and `..`-prefixed globs are rejected; rule-id collisions across configs error with a clear message.
 
 Only the user's top-level config may set `nested_configs: true`. Nested configs themselves cannot spawn further nested discovery (one level of opt-in, intentionally).
 
 ### `allow_out_of_root`
 
-By default alint confines every config-declared path to the repository root: a rule can never read or resolve a path outside the tree it was pointed at. `allow_out_of_root:` is a deliberate, top-level-only opt-in to relax that for *reads*, when a trusted config needs to reference an external file (a shared JSON schema, a manifest in a sibling checkout).
+By default alint confines every config-declared path to the repository root: a rule can never read, write, or resolve a path outside the tree it was pointed at. `allow_out_of_root:` is a deliberate, top-level-only opt-in to relax that for your own rules' reads and fixes (and, with `allow_out_of_root: true`, local `extends:` entries outside the root), when a trusted config needs to reference an external file (a shared JSON schema, a manifest in a sibling checkout).
 
 ```yaml
 allow_out_of_root: true            # every rule may read out-of-root paths
@@ -390,7 +430,23 @@ allow_out_of_root:
 
 Absent or `false` keeps the secure default (full confinement).
 
-**Security.** Like the spawning-rule trust gate, `allow_out_of_root:` is honored **only** from your own top-level config: any `extends:`'d ruleset that declares it is a load-time error, so adopting a published ruleset can never grant it out-of-tree reads. It currently applies to the read kinds `json_schema_passes` (`schema_path:`), `pair_hash` (`target:`), and `registry_paths_resolve` (`source:`); a permitted read emits an informational note so the escape is never silent. Resolve/index existence checks stay confined regardless.
+**Security.** Like the spawning-rule trust gate, `allow_out_of_root:` is honored **only** from your own top-level config: any `extends:`'d ruleset that declares it is a load-time error, so adopting a published ruleset can never grant it out-of-tree access. For check-time reads it currently applies to `json_schema_passes` (`schema_path:`), `pair_hash` (`target:`), and `registry_paths_resolve` (`source:`); a permitted read emits an informational note so the escape is never silent. Resolve/index existence checks stay confined regardless, and paths in a Git directory are always refused.
+
+The option grants your own rules only: the rules your top-level config (and its `.alint.d/`
+drop-ins) declares. A rule an `extends:`'d ruleset or a nested config shaped (it declared the rule,
+contributed a field to it, or defined its template) is always confined, whatever the option says:
+`true`, a `kinds:` list naming its kind, and a `rules:` list naming its id all leave it reading only
+inside the root, and overriding such a rule by id in your own config does not make it yours. Its
+check-time read of an out-of-root path reports that the path escapes the repo root.
+
+The option also lets your own rules' fixes leave the root, for the rules it names: a
+`file_create` or `dir_create` target, a `content_from:` or `sync_from` source, and the other paths
+a fix names. A fix of a rule an `extends:`'d ruleset or a nested config shaped never writes or
+reads outside the root, and is reported skipped.
+
+A config that sets the option fails to load under `--untrusted`, in a language server workspace
+that is not trusted, and in a policy test (`alint test`): a repository you do not trust could
+otherwise copy a file from outside it into itself.
 
 ### `baseline`
 
@@ -401,6 +457,57 @@ baseline: .alint-baseline.json
 ```
 
 A `--baseline <path>` flag overrides this key. There is **no silent auto-detect**: a baseline suppresses findings only when it is explicitly opted in (via this key or the flag), never because a baseline file merely exists on disk. Write and refresh the file with `alint baseline`. See [Baseline mode](/docs/concepts/adoption/baseline/) for the full workflow, the fingerprinting semantics, and which output formats are baseline-aware.
+
+### `limits` (runtime caps)
+
+Optional runtime safety budgets that bound per-rule findings and structured-decode key-path memory.
+
+```yaml
+limits:
+  findings_per_rule: 10000          # default 10,000; allowed range 1..=1,000,000
+  key_path_bytes_per_decode: 33554432  # default 32 MiB; allowed range 1..=16 GiB (17,179,869,184)
+```
+
+- **`findings_per_rule`** *(default `10,000`, range `1..=1,000,000`)*: caps emitted findings per rule for `key_parity`, `constraint`, and `no_duplicate_keys`. When a rule reaches the cap, alint emits one non-baselinable analysis failure naming the limit rather than allocating unbounded findings.
+- **`key_path_bytes_per_decode`** *(default `33,554,432` [32 MiB], range `1..=17,179,869,184` [16 GiB])*: caps cumulative retained key-path string bytes per structured decode in `key_parity` and `version: 2` relation readers.
+
+**Security.** `limits:` is top-level only: it is accepted in your root `.alint.yml` and `.alint.d/` drop-ins, and refused at load time in `extends:` rulesets and nested configs so an inherited source cannot raise memory or finding caps. See [Limits](#limits) below for fixed load-time bounds.
+
+## Limits
+
+A config is untrusted for what it costs to load, so loading it is bounded:
+
+- each source (the root, an `extends:` target, a drop-in, a nested config) may be at most 32 MiB
+  (33,554,432 bytes). A larger one fails with "input exceeds the maximum supported size for a
+  structured document (33554432 bytes)" and its path. A source must be a regular file (or a
+  symlink to one): a FIFO or a device is refused unread. One byte order mark that starts a
+  source is dropped, before `---` or `%YAML` too;
+- YAML nests at most 128 levels deep, and aliases may expand a source only so far;
+- an `ignore:` pattern listed more than once, in one source or in several (as when `extends:`
+  reaches one source by two paths), is kept once. The merged config may hold at most 1,048,576
+  entries in all (rules, templates, facts, vars, `ignore:` patterns, the `vars.` reads in an
+  untrusted remote's `when:`, and version 2 selectors and relations);
+- an `extends:` list's entries and the `.alint.d/` drop-ins may load and merge at most 4,194,304
+  entries in all (rules, templates, facts, vars, `ignore:` patterns, the `vars.` reads in an
+  untrusted remote's `when:`, and each version 2 source, selector and relation): an
+  entry is charged the source it loads, before `only:` or `except:` narrows it, and each merge, an
+  entry's or a drop-in's, what it brings in, each at least one entry, and one more for each rule
+  or template it merges onto an earlier one of its id, in its own source too. A rule or template
+  that an earlier entry naming the same source, with the same `only:` and `except:`, wrote last is
+  the exception: it is not merged again (a consecutive repeat of the same entry still counts as one
+  entry). A list that repeats a source loads it
+  once (a remote source named by other URLs with one hash, and a bundled ruleset named with other
+  `only:` or `except:` lists, too) and is charged for each entry that merges it. A flat list of
+  distinct sources that override none of each other's rules or templates, and repeat no id within
+  one source, stays within the bound while they hold at most 2,097,152 entries in all (an empty
+  source counting as one), twice the merged config's limit above;
+- the `extends:` entries may merge at most 64 MiB (67,108,864 bytes) of sources in all. Each
+  entry is charged its source's size: its text, or what its YAML aliases expand to if that is
+  larger, and for a source that extends others, what it merged too. A list reaches the bound at
+  64 entries naming a 1 MiB source, in other spellings or with other filters;
+- all the [`extends_template:`](/docs/configuration/templates/) instances of a config may expand
+  to at most 64 MiB, and no rendered string may be longer than 32 MiB. An error names the budget
+  and the rule.
 
 ## See also
 

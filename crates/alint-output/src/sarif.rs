@@ -14,6 +14,7 @@ use std::io::Write;
 use alint_core::{Level, NoteKind, Report, Violation};
 use serde::Serialize;
 
+use crate::occurrence::{OccurrenceKey, occurrence_fingerprint, occurrences};
 use crate::{BaselineMarks, ResultMarks};
 
 /// `partialFingerprints` key carrying alint's baseline fingerprint, so GitHub
@@ -54,7 +55,11 @@ pub fn write_sarif_with_baseline(
 /// Quality use. GitHub Code Scanning can then correlate alerts across runs even
 /// without `--baseline`. No `baselineState` is emitted (no baseline is in
 /// effect). `None` (generic dispatch / callers with no file access) emits no
-/// fingerprints, matching [`write_sarif`].
+/// fingerprints, matching [`write_sarif`]. Results that share a fingerprint
+/// are numbered by the path, line and column they show, then rule and
+/// message, and each after the first carries one derived from it and its
+/// number, as GitLab output derives it, so that each finding stays its own
+/// alert.
 pub fn write_sarif_with_fingerprints(
     report: &Report,
     fingerprints: Option<&[Vec<String>]>,
@@ -106,6 +111,10 @@ fn build_sarif(
     let mut results = Vec::new();
     let mut notifications = Vec::new();
     let mut execution_successful = true;
+    // Each result with a fingerprint, for `number_repeated_fingerprints`: its
+    // index in `results`, its fingerprint, and where it stands among those that
+    // share it: whether it is live (a baselined one first), then its key.
+    let mut numbered: Vec<(usize, &str, (bool, OccurrenceKey<'_>))> = Vec::new();
 
     for (idx, rr) in report.results.iter().enumerate() {
         rules.push(SarifRule {
@@ -113,33 +122,38 @@ fn build_sarif(
             short_description: SarifText {
                 text: format!("alint rule `{}`", rr.rule_id),
             },
-            help_uri: rr.policy_url.as_deref().map(str::to_string),
+            help_uri: rr.policy_url.as_deref().and_then(valid_sarif_help_uri),
         });
 
         let marks: Option<&ResultMarks> = baseline.and_then(|b| b.per_result.get(idx));
 
         // Live (new) findings — drive the exit code; tagged `new` under a baseline.
-        for (vi, v) in rr.violations.iter().enumerate() {
-            let mut res = base_result(rr.rule_id.as_ref(), rr.level, v, config_uri);
-            // `partialFingerprints` carries the canonical `violation_fingerprint`
-            // so GitHub Code Scanning correlates alerts across runs. The value is
-            // the baseline marks' fingerprint when a baseline is in effect, else
-            // the pre-computed source the CLI supplies for the no-baseline path;
-            // both are the same canonical identity. `baselineState: new` is
-            // baseline-specific, so it stays gated on an active baseline while the
-            // fingerprint is emitted either way.
-            let fp = marks.and_then(|m| m.live_fingerprints.get(vi)).or_else(|| {
-                fingerprints
-                    .and_then(|f| f.get(idx))
-                    .and_then(|r| r.get(vi))
-            });
-            if let Some(fp) = fp {
-                if baseline.is_some() {
-                    res.baseline_state = Some("new");
+        // Skip `Level::Off` rules: SARIF 2.1.0 §3.27.10 forbids `level: "none"`
+        // on failure results (`kind: "fail"` / omitted default).
+        if rr.level != Level::Off {
+            for (vi, v) in rr.violations.iter().enumerate() {
+                let mut res = base_result(rr.rule_id.as_ref(), rr.level, v, config_uri);
+                // `partialFingerprints` carries the canonical `violation_fingerprint`
+                // so GitHub Code Scanning correlates alerts across runs. The value is
+                // the baseline marks' fingerprint when a baseline is in effect, else
+                // the pre-computed source the CLI supplies for the no-baseline path;
+                // both are the same canonical identity. `baselineState: new` is
+                // baseline-specific, so it stays gated on an active baseline while the
+                // fingerprint is emitted either way.
+                let fp = marks.and_then(|m| m.live_fingerprints.get(vi)).or_else(|| {
+                    fingerprints
+                        .and_then(|f| f.get(idx))
+                        .and_then(|r| r.get(vi))
+                });
+                if let Some(fp) = fp {
+                    if baseline.is_some() {
+                        res.baseline_state = Some("new");
+                    }
+                    res.partial_fingerprints = Some(fingerprint_map(fp));
+                    numbered.push((results.len(), fp, (true, OccurrenceKey::of(&rr.rule_id, v))));
                 }
-                res.partial_fingerprints = Some(fingerprint_map(fp));
+                results.push(res);
             }
-            results.push(res);
         }
 
         for note in &rr.notes {
@@ -188,16 +202,25 @@ fn build_sarif(
 
         // Baselined findings — marked, not removed, so Code Scanning dismisses
         // (rather than closes-then-reopens) the alert.
-        if let Some(m) = marks {
+        if rr.level != Level::Off
+            && let Some(m) = marks
+        {
             for sf in &m.suppressed {
                 let mut res = base_result(rr.rule_id.as_ref(), rr.level, &sf.violation, config_uri);
                 res.suppressions = vec![SarifSuppression { kind: "external" }];
                 res.baseline_state = Some("unchanged");
                 res.partial_fingerprints = Some(fingerprint_map(&sf.fingerprint));
+                numbered.push((
+                    results.len(),
+                    &sf.fingerprint,
+                    (false, OccurrenceKey::of(&rr.rule_id, &sf.violation)),
+                ));
                 results.push(res);
             }
         }
     }
+
+    number_repeated_fingerprints(&mut results, &numbered);
 
     Sarif {
         schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
@@ -206,7 +229,7 @@ fn build_sarif(
             tool: SarifTool {
                 driver: SarifDriver {
                     name: "alint",
-                    information_uri: "https://github.com/asamarts/alint",
+                    information_uri: "https://github.com/zeropier/alint",
                     version: env!("CARGO_PKG_VERSION"),
                     rules,
                 },
@@ -340,19 +363,52 @@ fn base_result(rule_id: &str, level: Level, v: &Violation, config_uri: &str) -> 
     }
 }
 
+/// Accept only `http://` or `https://` URLs with a non-empty authority as
+/// SARIF `helpUri`, percent-encoding characters disallowed in RFC 3986 URIs.
+/// Redacted placeholders (`"<redacted>"`) and non-HTTP schemes (`javascript:`)
+/// are omitted so `helpUri` always satisfies SARIF 2.1.0's `"format": "uri"`.
+fn valid_sarif_help_uri(raw: &str) -> Option<String> {
+    let rest = raw
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &raw[8..])
+        .or_else(|| {
+            raw.get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("http://"))
+                .map(|_| &raw[7..])
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_graphic()
+            && !matches!(
+                byte,
+                b'<' | b'>' | b'"' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+            )
+        {
+            out.push(char::from(byte));
+        } else {
+            push_percent_encoded_byte(&mut out, byte);
+        }
+    }
+    Some(out)
+}
+
 fn finding_locations(v: &Violation, config_uri: &str) -> Vec<SarifLocation> {
-    let region = (!v.path_is_sensitive())
-        .then(|| {
-            v.range.as_ref().map(source_range_to_sarif).or_else(|| {
-                (v.line.is_some() || v.column.is_some()).then_some(SarifRegion {
-                    start_line: v.line,
-                    start_column: v.column,
-                    end_line: None,
-                    end_column: None,
-                })
-            })
+    let line = v.report_line().filter(|&n| n > 0);
+    let column = v.report_column().filter(|&n| n > 0);
+    let region = v.report_range().map(source_range_to_sarif).or_else(|| {
+        (line.is_some() || column.is_some()).then_some(SarifRegion {
+            // SARIF 2.1.0 §3.30.6: if `startColumn` is present, `startLine` SHALL be present.
+            start_line: line.or(column.is_some().then_some(1)),
+            start_column: column,
+            end_line: None,
+            end_column: None,
         })
-        .flatten();
+    });
     let (uri, region) = if let Some(path) = v.report_path() {
         (path_to_uri(path), region)
     } else {
@@ -361,8 +417,8 @@ fn finding_locations(v: &Violation, config_uri: &str) -> Vec<SarifLocation> {
             config_uri.to_string(),
             region.or_else(|| {
                 Some(SarifRegion {
-                    start_line: Some(v.line.unwrap_or(1)),
-                    start_column: v.column,
+                    start_line: Some(line.unwrap_or(1)),
+                    start_column: column,
                     end_line: None,
                     end_column: None,
                 })
@@ -387,7 +443,9 @@ fn finding_related_locations(v: &Violation, config_uri: &str) -> Vec<SarifRelate
     locations.extend(
         v.related_locations
             .iter()
-            .map(|related| SarifRelatedLocation {
+            .enumerate()
+            .map(|(index, related)| SarifRelatedLocation {
+                id: index + 1,
                 physical_location: SarifPhysicalLocation {
                     artifact_location: SarifArtifactLocation {
                         uri: path_to_uri(&related.path),
@@ -400,7 +458,9 @@ fn finding_related_locations(v: &Violation, config_uri: &str) -> Vec<SarifRelate
             }),
     );
     if v.related_locations_omitted > 0 {
+        let next_id = locations.len() + 1;
         locations.push(SarifRelatedLocation {
+            id: next_id,
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation {
                     uri: config_uri.to_string(),
@@ -417,10 +477,10 @@ fn finding_related_locations(v: &Violation, config_uri: &str) -> Vec<SarifRelate
 
 fn source_range_to_sarif(range: &alint_core::SourceRange) -> SarifRegion {
     SarifRegion {
-        start_line: Some(range.start_line()),
-        start_column: Some(range.start_column()),
-        end_line: Some(range.end_line()),
-        end_column: Some(range.end_column()),
+        start_line: Some(range.start_line().max(1)),
+        start_column: Some(range.start_column().max(1)),
+        end_line: Some(range.end_line().max(1)),
+        end_column: Some(range.end_column().max(1)),
     }
 }
 fn analysis_failure_locations(
@@ -430,18 +490,16 @@ fn analysis_failure_locations(
     let path = failure.report_path();
     let pathless = path.is_none();
     let uri = path.map_or_else(|| config_uri.to_string(), path_to_uri);
+    let line = failure.line.filter(|&n| n > 0);
+    let column = failure.column.filter(|&n| n > 0);
     let region = (!failure.path_is_sensitive())
         .then(|| {
-            (pathless || failure.line.is_some() || failure.column.is_some()).then_some(
-                SarifRegion {
-                    start_line: failure
-                        .line
-                        .or((pathless || failure.column.is_some()).then_some(1)),
-                    start_column: failure.column,
-                    end_line: None,
-                    end_column: None,
-                },
-            )
+            (pathless || line.is_some() || column.is_some()).then_some(SarifRegion {
+                start_line: line.or((pathless || column.is_some()).then_some(1)),
+                start_column: column,
+                end_line: None,
+                end_column: None,
+            })
         })
         .flatten();
     vec![SarifLocation {
@@ -475,10 +533,10 @@ fn build_fixes(rule_id: &str, v: &Violation) -> Vec<SarifFix> {
     for pe in &v.proposed_edits {
         let r = &pe.region;
         let deleted_region = SarifRegion {
-            start_line: Some(r.start_line),
-            start_column: Some(r.start_column),
-            end_line: Some(r.end_line),
-            end_column: Some(r.end_column),
+            start_line: Some(r.start_line.max(1)),
+            start_column: Some(r.start_column.max(1)),
+            end_line: Some(r.end_line.max(1)),
+            end_column: Some(r.end_column.max(1)),
         };
         let inserted_content = (!pe.inserted.is_empty()).then(|| SarifText {
             text: pe.inserted.clone(),
@@ -504,6 +562,41 @@ fn build_fixes(rule_id: &str, v: &Violation) -> Vec<SarifFix> {
         },
         artifact_changes,
     }]
+}
+
+/// Give every result whose fingerprint another result of the run carries a
+/// fingerprint of its own (ADR-0047), as GitLab output does: the canonical
+/// fingerprint is free of paths for some findings (a `constraint` rule's
+/// `unique` without `determines` gives one per repeated row, at different
+/// files), and GitHub Code Scanning may merge results that share one into a
+/// single alert. The results that share a fingerprint are numbered in an
+/// order the results decide, not the order they are written in: the baselined
+/// ones first, then the live ones, each by the path, line and column they
+/// show, then rule and message ([`OccurrenceKey`]). Under ADR-0049, a baseline
+/// entry with preferred visible `paths` suppresses those paths before filling
+/// any remaining count in deterministic order, so adding a new visible repeat
+/// that sorts earlier leaves the unchanged baselined findings in the baselined
+/// bucket and preserves their occurrence numbers. Older baselines without
+/// `paths`, and hidden-path entries (ADR-0030), continue to suppress by count
+/// in deterministic order. The first keeps the canonical fingerprint, the identity
+/// the baseline gives the finding; the Nth (N > 0) gets
+/// [`occurrence_fingerprint`]. A run with no repeat is written unchanged.
+fn number_repeated_fingerprints(
+    results: &mut [SarifResult],
+    numbered: &[(usize, &str, (bool, OccurrenceKey<'_>))],
+) {
+    let findings: Vec<(&str, (bool, OccurrenceKey<'_>))> = numbered
+        .iter()
+        .map(|&(_, fingerprint, key)| (fingerprint, key))
+        .collect();
+    for (&(at, fingerprint, _), occurrence) in numbered.iter().zip(occurrences(&findings)) {
+        if occurrence > 0 {
+            results[at].partial_fingerprints = Some(fingerprint_map(&occurrence_fingerprint(
+                fingerprint,
+                occurrence,
+            )));
+        }
+    }
 }
 
 fn fingerprint_map(fp: &str) -> BTreeMap<&'static str, String> {
@@ -655,6 +748,7 @@ struct SarifLocation {
 
 #[derive(Serialize)]
 struct SarifRelatedLocation {
+    id: usize,
     #[serde(rename = "physicalLocation")]
     physical_location: SarifPhysicalLocation,
     message: SarifText,
@@ -689,8 +783,7 @@ struct SarifRegion {
 mod tests {
     use super::*;
     use alint_core::{
-        EditRegion, FindingDisposition, ProposedEdit, RelatedLocation, Report, RuleResult,
-        SourceRange, Violation,
+        EditRegion, ProposedEdit, RelatedLocation, Report, RuleResult, SourceRange, Violation,
     };
     use serde_json::Value;
     use std::path::{Path, PathBuf};
@@ -963,8 +1056,9 @@ mod tests {
         };
         let v = render(&report);
         let results = v["runs"][0]["results"].as_array().unwrap();
-        assert_eq!(results[0]["level"], "none");
-        assert_eq!(results[1]["level"], "note");
+        assert_eq!(results.len(), 1, "Level::Off violation must be skipped");
+        assert_eq!(results[0]["ruleId"], "info");
+        assert_eq!(results[0]["level"], "note");
     }
 
     #[test]
@@ -974,23 +1068,11 @@ mod tests {
                 rule_id: "r".into(),
                 level: Level::Error,
                 policy_url: None,
-                violations: vec![Violation {
-                    path: Some(Path::new("src/lib.rs").into()),
-                    message: "m".into(),
-                    line: Some(7),
-                    column: Some(3),
-                    range: None,
-                    related_locations: Vec::new(),
-                    related_locations_omitted: 0,
-                    disposition: FindingDisposition::default(),
-                    baseline_key: None,
-                    fix_key: None,
-                    sensitive: false,
-                    is_fixable: false,
-                    not_fixable: false,
-                    proposed_edits: Vec::new(),
-                    path_sensitive: false,
-                }],
+                violations: vec![
+                    Violation::new("m")
+                        .with_path(Path::new("src/lib.rs"))
+                        .with_location(7, 3),
+                ],
                 notes: Vec::new(),
                 is_fixable: false,
                 analysis_failures: Vec::new(),
@@ -1336,5 +1418,586 @@ mod tests {
         assert_eq!(by_msg("a1")["partialFingerprints"]["alint/v1"], "fp-a1");
         assert_eq!(by_msg("b1")["ruleId"], "rule-b");
         assert_eq!(by_msg("b1")["partialFingerprints"]["alint/v1"], "fp-b1");
+    }
+
+    /// A report whose every finding has its own fingerprint, under a baseline
+    /// and without one.
+    fn unrepeated_fingerprints() -> (Report, Vec<Vec<String>>, crate::BaselineMarks) {
+        use crate::{BaselineMarks, ResultMarks, SuppressedFinding};
+        let report = Report {
+            results: vec![
+                RuleResult {
+                    rule_id: "rule-a".into(),
+                    level: Level::Error,
+                    policy_url: None,
+                    violations: vec![
+                        Violation::new("a1").with_path(Path::new("a.txt")),
+                        Violation::new("a2").with_path(Path::new("b.txt")),
+                    ],
+                    notes: Vec::new(),
+                    is_fixable: false,
+                    analysis_failures: Vec::new(),
+                },
+                RuleResult {
+                    rule_id: "rule-b".into(),
+                    level: Level::Warning,
+                    policy_url: None,
+                    violations: vec![Violation::new("b1")],
+                    notes: Vec::new(),
+                    is_fixable: false,
+                    analysis_failures: Vec::new(),
+                },
+            ],
+        };
+        let fingerprints = vec![
+            vec!["fp-a1".to_string(), "fp-a2".to_string()],
+            vec!["fp-b1".to_string()],
+        ];
+        let marks = BaselineMarks {
+            per_result: vec![
+                ResultMarks {
+                    live_fingerprints: fingerprints[0].clone(),
+                    suppressed: vec![SuppressedFinding {
+                        violation: Violation::new("a0").with_path(Path::new("c.txt")),
+                        fingerprint: "fp-a0".into(),
+                    }],
+                },
+                ResultMarks {
+                    live_fingerprints: fingerprints[1].clone(),
+                    suppressed: Vec::new(),
+                },
+            ],
+            suppressed_total: 1,
+        };
+        (report, fingerprints, marks)
+    }
+
+    /// The SARIF a baselined run of [`unrepeated_fingerprints`] wrote before
+    /// repeated fingerprints were told apart, `{version}` for alint's.
+    const UNREPEATED_BASELINED: &str = r#"{
+  "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "alint",
+          "informationUri": "https://github.com/zeropier/alint",
+          "version": "{version}",
+          "rules": [
+            {
+              "id": "rule-a",
+              "shortDescription": {
+                "text": "alint rule `rule-a`"
+              }
+            },
+            {
+              "id": "rule-b",
+              "shortDescription": {
+                "text": "alint rule `rule-b`"
+              }
+            }
+          ]
+        }
+      },
+      "columnKind": "unicodeCodePoints",
+      "results": [
+        {
+          "ruleId": "rule-a",
+          "level": "error",
+          "message": {
+            "text": "a1"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "a.txt"
+                }
+              }
+            }
+          ],
+          "baselineState": "new",
+          "partialFingerprints": {
+            "alint/v1": "fp-a1"
+          }
+        },
+        {
+          "ruleId": "rule-a",
+          "level": "error",
+          "message": {
+            "text": "a2"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "b.txt"
+                }
+              }
+            }
+          ],
+          "baselineState": "new",
+          "partialFingerprints": {
+            "alint/v1": "fp-a2"
+          }
+        },
+        {
+          "ruleId": "rule-a",
+          "level": "error",
+          "message": {
+            "text": "a0"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "c.txt"
+                }
+              }
+            }
+          ],
+          "suppressions": [
+            {
+              "kind": "external"
+            }
+          ],
+          "baselineState": "unchanged",
+          "partialFingerprints": {
+            "alint/v1": "fp-a0"
+          }
+        },
+        {
+          "ruleId": "rule-b",
+          "level": "warning",
+          "message": {
+            "text": "b1"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": ".alint.yml"
+                },
+                "region": {
+                  "startLine": 1
+                }
+              }
+            }
+          ],
+          "baselineState": "new",
+          "partialFingerprints": {
+            "alint/v1": "fp-b1"
+          }
+        }
+      ]
+    }
+  ]
+}
+"#;
+
+    /// A run whose findings each carry their own fingerprint is written as it
+    /// was before repeats were told apart, byte for byte, and each result
+    /// keeps the fingerprint it was given.
+    #[test]
+    fn a_run_without_repeated_fingerprints_is_unchanged() {
+        let (report, fingerprints, marks) = unrepeated_fingerprints();
+        let mut baselined = Vec::new();
+        write_sarif_with_baseline(&report, Some(&marks), &mut baselined).unwrap();
+        assert_eq!(
+            String::from_utf8(baselined).unwrap(),
+            UNREPEATED_BASELINED.replace("{version}", env!("CARGO_PKG_VERSION"))
+        );
+        let mut plain = Vec::new();
+        write_sarif_with_fingerprints(&report, Some(&fingerprints), &mut plain).unwrap();
+        let plain: Value = serde_json::from_slice(&plain).unwrap();
+        let shown: Vec<&str> = plain["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result["partialFingerprints"]["alint/v1"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, ["fp-a1", "fp-a2", "fp-b1"]);
+    }
+
+    /// Findings at different files can share a fingerprint, which is free of
+    /// paths for a `constraint` finding: each repeat within a run gets its
+    /// own, derived from the fingerprint and its number as GitLab derives it,
+    /// so Code Scanning keeps every finding as its own alert. The first keeps
+    /// the fingerprint it shares with the baseline and GitLab.
+    #[test]
+    fn a_repeated_fingerprint_gets_an_occurrence_of_its_own() {
+        let finding =
+            |message: &'static str, path: &str| Violation::new(message).with_path(Path::new(path));
+        let report = Report {
+            results: vec![RuleResult {
+                rule_id: "names-unique".into(),
+                level: Level::Error,
+                policy_url: None,
+                violations: vec![
+                    finding("`name` \"x\" is not unique", "b/package.json"),
+                    finding("`name` \"x\" is not unique", "c/package.json"),
+                    finding("`name` \"y\" is not unique", "d/package.json"),
+                    finding("`name` \"x\" is not unique", "e/package.json"),
+                ],
+                notes: Vec::new(),
+                is_fixable: false,
+                analysis_failures: Vec::new(),
+            }],
+        };
+        let fingerprints = vec![vec![
+            "fp-x".to_string(),
+            "fp-x".to_string(),
+            "fp-y".to_string(),
+            "fp-x".to_string(),
+        ]];
+        let shown = |sarif: &[u8]| -> Vec<String> {
+            let sarif: Value = serde_json::from_slice(sarif).unwrap();
+            sarif["runs"][0]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|result| {
+                    result["partialFingerprints"]["alint/v1"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        let mut sarif = Vec::new();
+        write_sarif_with_fingerprints(&report, Some(&fingerprints), &mut sarif).unwrap();
+        let sarif = shown(&sarif);
+        // GitLab's fingerprints for the same findings, in the same order.
+        let mut gitlab = Vec::new();
+        crate::gitlab::write_gitlab(&report, Some(&fingerprints), &mut gitlab).unwrap();
+        let gitlab: Vec<String> = serde_json::from_slice::<Value>(&gitlab)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["fingerprint"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(sarif, gitlab);
+        assert_eq!(sarif[0], "fp-x");
+        assert_eq!(sarif[2], "fp-y");
+        let distinct: std::collections::BTreeSet<&String> = sarif.iter().collect();
+        assert_eq!(distinct.len(), 4, "{sarif:?}");
+
+        // The numbers follow what each finding shows, not the order the
+        // findings are written in, in both formats.
+        let reversed = Report {
+            results: vec![RuleResult {
+                violations: report.results[0].violations.iter().rev().cloned().collect(),
+                ..report.results[0].clone()
+            }],
+        };
+        let fingerprints: Vec<Vec<String>> = vec![fingerprints[0].iter().rev().cloned().collect()];
+        let mut again = Vec::new();
+        write_sarif_with_fingerprints(&reversed, Some(&fingerprints), &mut again).unwrap();
+        let mut gitlab_again = Vec::new();
+        crate::gitlab::write_gitlab(&reversed, Some(&fingerprints), &mut gitlab_again).unwrap();
+        let gitlab_again: Vec<String> = serde_json::from_slice::<Value>(&gitlab_again)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["fingerprint"].as_str().unwrap().to_string())
+            .collect();
+        let backwards: Vec<String> = sarif.iter().rev().cloned().collect();
+        assert_eq!(shown(&again), backwards);
+        assert_eq!(gitlab_again, backwards);
+    }
+
+    /// A `unique` rule's findings at `findings` (path and line), all with
+    /// one message.
+    fn repeats(findings: &[(&str, usize)]) -> Report {
+        Report {
+            results: vec![RuleResult {
+                rule_id: "names-unique".into(),
+                level: Level::Error,
+                policy_url: None,
+                violations: findings
+                    .iter()
+                    .map(|&(path, line)| {
+                        Violation::new("`name` \"x\" is not unique")
+                            .with_path(Path::new(path))
+                            .with_location(line, 1)
+                    })
+                    .collect(),
+                notes: Vec::new(),
+                is_fixable: false,
+                analysis_failures: Vec::new(),
+            }],
+        }
+    }
+
+    /// A path-free fingerprint, as a `constraint` rule's `unique` gives.
+    fn path_free(_: &str, _: &Violation) -> String {
+        "fp-x".to_string()
+    }
+
+    /// Each SARIF result of [`repeats`] at `findings` by its path: its
+    /// fingerprint and whether it is baselined, with `baseline` applied as
+    /// `check` applies it. No two results share a fingerprint.
+    fn shown_under(
+        baseline: &alint_core::baseline::Baseline,
+        findings: &[(&str, usize)],
+    ) -> BTreeMap<String, (String, bool)> {
+        use crate::{BaselineMarks, ResultMarks, SuppressedFinding};
+        let applied = alint_core::baseline::apply(&repeats(findings), baseline, path_free);
+        let marks = BaselineMarks {
+            per_result: vec![ResultMarks {
+                live_fingerprints: applied.live_fingerprints[0].clone(),
+                suppressed: applied
+                    .suppressed
+                    .iter()
+                    .map(|suppressed| SuppressedFinding {
+                        violation: suppressed.violation.clone(),
+                        fingerprint: suppressed.fingerprint.clone(),
+                    })
+                    .collect(),
+            }],
+            suppressed_total: applied.suppressed_total,
+        };
+        let mut sarif = Vec::new();
+        write_sarif_with_baseline(&applied.live, Some(&marks), &mut sarif).unwrap();
+        let sarif: Value = serde_json::from_slice(&sarif).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        let shown: BTreeMap<String, (String, bool)> = results
+            .iter()
+            .map(|result| {
+                let location = &result["locations"][0]["physicalLocation"];
+                (
+                    location["artifactLocation"]["uri"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    (
+                        result["partialFingerprints"]["alint/v1"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                        result["baselineState"] == "unchanged",
+                    ),
+                )
+            })
+            .collect();
+        let distinct: std::collections::BTreeSet<&String> =
+            shown.values().map(|(fingerprint, _)| fingerprint).collect();
+        assert_eq!(distinct.len(), results.len(), "{shown:?}");
+        shown
+    }
+
+    /// Without preferred `paths` (pre-v0.24 baselines and hidden-path entries),
+    /// results that share a fingerprint are numbered baselined first, then by
+    /// what they show, and the baseline suppresses the first findings in path,
+    /// line, column, and message order up to its count. With preferred `paths`
+    /// (ADR-0049), see `preferred_paths_keep_baselined_sarif_fingerprints_stable_when_earlier_repeat_arrives`.
+    #[test]
+    fn a_repeat_keeps_its_fingerprint_while_the_repeats_before_it_stay() {
+        use alint_core::baseline::{Baseline, FingerprintedViolation};
+        // The baseline written while `b` and `d` were the findings.
+        let written = repeats(&[("b/package.json", 1), ("d/package.json", 5)]);
+        let baseline = Baseline::from_fingerprints(
+            None,
+            written.results[0]
+                .violations
+                .iter()
+                .map(|violation| FingerprintedViolation {
+                    rule_id: "names-unique".into(),
+                    path: None,
+                    fingerprint: path_free("names-unique", violation),
+                    message: Some(violation.message.to_string()),
+                    path_free_identity: false,
+                }),
+        );
+        let shown = |findings: &[(&str, usize)]| shown_under(&baseline, findings);
+        let at = |shown: &BTreeMap<String, (String, bool)>, path: &str| shown[path].clone();
+        let alone = shown(&[("b/package.json", 1), ("d/package.json", 5)]);
+        let (b, d) = (at(&alone, "b/package.json"), at(&alone, "d/package.json"));
+        assert_eq!(b, ("fp-x".to_string(), true));
+        assert!(d.1, "{alone:?}");
+
+        // A repeat that sorts after them leaves both as they were, in either
+        // order the findings come in.
+        for findings in [
+            [
+                ("b/package.json", 1),
+                ("d/package.json", 5),
+                ("e/package.json", 1),
+            ],
+            [
+                ("e/package.json", 1),
+                ("d/package.json", 5),
+                ("b/package.json", 1),
+            ],
+        ] {
+            let after = shown(&findings);
+            assert_eq!(at(&after, "b/package.json"), b, "{after:?}");
+            assert_eq!(at(&after, "d/package.json"), d, "{after:?}");
+            assert!(!at(&after, "e/package.json").1, "{after:?}");
+        }
+
+        // One that sorts between them leaves `b`, and takes `d`'s place in
+        // the baseline: `d` is new, under another fingerprint.
+        let between = shown(&[
+            ("b/package.json", 1),
+            ("c/package.json", 1),
+            ("d/package.json", 5),
+        ]);
+        assert_eq!(at(&between, "b/package.json"), b, "{between:?}");
+        assert_eq!(at(&between, "c/package.json"), d, "{between:?}");
+        assert!(!at(&between, "d/package.json").1, "{between:?}");
+        assert_ne!(at(&between, "d/package.json").0, d.0, "{between:?}");
+
+        // One that sorts first shifts both.
+        let first = shown(&[
+            ("a/package.json", 1),
+            ("b/package.json", 1),
+            ("d/package.json", 5),
+        ]);
+        assert_eq!(at(&first, "a/package.json"), b, "{first:?}");
+        assert_eq!(at(&first, "b/package.json"), d, "{first:?}");
+        assert!(!at(&first, "d/package.json").1, "{first:?}");
+    }
+
+    /// With ADR-0049 preferred paths recorded in the baseline, adding a repeat
+    /// that sorts earlier (`a/package.json`) or between (`c/package.json`)
+    /// keeps both original baselined findings suppressed AND preserves their
+    /// exact prior SARIF occurrence fingerprints (#601).
+    #[test]
+    fn preferred_paths_preserve_baselined_sarif_fingerprints_when_new_repeat_sorts_first() {
+        use alint_core::baseline::{Baseline, FingerprintedViolation};
+        let written = repeats(&[("b/package.json", 1), ("d/package.json", 5)]);
+        let baseline = Baseline::from_fingerprints(
+            Some("0.24.0".into()),
+            written.results[0].violations.iter().map(|violation| {
+                FingerprintedViolation::from_violation(
+                    "names-unique",
+                    violation,
+                    path_free("names-unique", violation),
+                )
+            }),
+        );
+        let shown = |findings: &[(&str, usize)]| shown_under(&baseline, findings);
+        let at = |shown: &BTreeMap<String, (String, bool)>, path: &str| shown[path].clone();
+        let alone = shown(&[("b/package.json", 1), ("d/package.json", 5)]);
+        let (b, d) = (at(&alone, "b/package.json"), at(&alone, "d/package.json"));
+        assert_eq!(b, ("fp-x".to_string(), true));
+        assert!(d.1, "{alone:?}");
+
+        for extra in ["a/package.json", "c/package.json", "e/package.json"] {
+            let with_extra = shown(&[(extra, 1), ("b/package.json", 1), ("d/package.json", 5)]);
+            assert_eq!(
+                at(&with_extra, "b/package.json"),
+                b,
+                "{extra}: {with_extra:?}"
+            );
+            assert_eq!(
+                at(&with_extra, "d/package.json"),
+                d,
+                "{extra}: {with_extra:?}"
+            );
+            assert!(
+                !at(&with_extra, extra).1,
+                "{extra} must be live: {with_extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn related_locations_carry_sequential_ids_and_omitted_summary_id() {
+        let mut v = Violation::new("duplicate key")
+            .with_path(Path::new("a.yml"))
+            .with_location(2, 3)
+            .with_related_locations([
+                RelatedLocation::new("b.yml", "other")
+                    .with_range(SourceRange::new(4, 1, 4, 5).unwrap()),
+                RelatedLocation::new("c.yml", "third"),
+            ]);
+        v.related_locations_omitted = 2;
+        let report = Report {
+            results: vec![RuleResult {
+                rule_id: "uniq".into(),
+                level: Level::Error,
+                policy_url: None,
+                violations: vec![v],
+                notes: Vec::new(),
+                is_fixable: false,
+                analysis_failures: Vec::new(),
+            }],
+        };
+        let out = render(&report);
+        let rels = out["runs"][0]["results"][0]["relatedLocations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rels.len(), 3);
+        assert_eq!(rels[0]["id"], 1);
+        assert_eq!(rels[1]["id"], 2);
+        assert_eq!(rels[2]["id"], 3);
+    }
+
+    #[test]
+    fn sarif_omits_non_http_help_uri_clamps_regions_and_skips_level_off() {
+        let mut col_only = Violation::new("col only").with_path(Path::new("src/a.rs"));
+        col_only.column = Some(3);
+        let mut zero_coords = Violation::new("zero").with_path(Path::new("src/b.rs"));
+        zero_coords.line = Some(0);
+        zero_coords.column = Some(0);
+        let report = Report {
+            results: vec![
+                RuleResult {
+                    rule_id: "redacted-url".into(),
+                    level: Level::Warning,
+                    policy_url: Some("<redacted>".into()),
+                    violations: vec![col_only, zero_coords],
+                    notes: Vec::new(),
+                    is_fixable: false,
+                    analysis_failures: Vec::new(),
+                },
+                RuleResult {
+                    rule_id: "js-url".into(),
+                    level: Level::Warning,
+                    policy_url: Some("javascript:alert(1)".into()),
+                    violations: vec![Violation::new("x").with_path(Path::new("src/c.rs"))],
+                    notes: Vec::new(),
+                    is_fixable: false,
+                    analysis_failures: Vec::new(),
+                },
+                RuleResult {
+                    rule_id: "off-rule".into(),
+                    level: Level::Off,
+                    policy_url: None,
+                    violations: vec![Violation::new("hidden").with_path(Path::new("src/d.rs"))],
+                    notes: Vec::new(),
+                    is_fixable: false,
+                    analysis_failures: Vec::new(),
+                },
+            ],
+        };
+        let out = render(&report);
+        let rules = out["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
+        for rule in rules {
+            assert!(
+                rule.get("helpUri").is_none(),
+                "invalid policy_url must not emit helpUri: {rule}"
+            );
+        }
+        let results = out["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3, "Level::Off violation must be omitted");
+        assert!(results.iter().all(|r| r["ruleId"] != "off-rule"));
+        let col_region = &results[0]["locations"][0]["physicalLocation"]["region"];
+        assert_eq!(col_region["startLine"], 1);
+        assert_eq!(col_region["startColumn"], 3);
+        assert!(
+            results[1]["locations"][0]["physicalLocation"]
+                .get("region")
+                .is_none(),
+            "zero line/column must not emit 0-valued SARIF region: {}",
+            results[1]
+        );
     }
 }

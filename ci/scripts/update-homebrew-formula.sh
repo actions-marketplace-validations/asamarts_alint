@@ -55,26 +55,26 @@ SHA_X86_64_LINUX="$(sha_for x86_64-unknown-linux-musl)"
 cat <<EOF
 class Alint < Formula
   desc "Language-agnostic linter for repository structure and content"
-  homepage "https://github.com/asamarts/alint"
+  homepage "https://github.com/zeropier/alint"
   version "${V_NO_PREFIX}"
   license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/asamarts/alint/releases/download/${VERSION}/alint-${VERSION}-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/zeropier/alint/releases/download/${VERSION}/alint-${VERSION}-aarch64-apple-darwin.tar.gz"
       sha256 "${SHA_AARCH64_DARWIN}"
     else
-      url "https://github.com/asamarts/alint/releases/download/${VERSION}/alint-${VERSION}-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/zeropier/alint/releases/download/${VERSION}/alint-${VERSION}-x86_64-apple-darwin.tar.gz"
       sha256 "${SHA_X86_64_DARWIN}"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/asamarts/alint/releases/download/${VERSION}/alint-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+      url "https://github.com/zeropier/alint/releases/download/${VERSION}/alint-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
       sha256 "${SHA_AARCH64_LINUX}"
     else
-      url "https://github.com/asamarts/alint/releases/download/${VERSION}/alint-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+      url "https://github.com/zeropier/alint/releases/download/${VERSION}/alint-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
       sha256 "${SHA_X86_64_LINUX}"
     end
   end

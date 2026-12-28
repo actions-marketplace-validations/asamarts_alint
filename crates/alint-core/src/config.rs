@@ -14,9 +14,62 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// Deserialize a `HashMap<String, String>` while rejecting duplicate keys so
+/// `vars:` matches every other YAML mapping in a config (#572).
+///
+/// # Errors
+///
+/// Returns a deserialization error when the mapping repeats a key or holds a
+/// non-string key or value.
+#[doc(hidden)]
+pub fn deserialize_unique_string_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueStringMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueStringMapVisitor {
+        type Value = HashMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of unique string keys to string values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0).min(4096));
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                match out.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(value);
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate entry with key {:?}",
+                            slot.key()
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueStringMapVisitor)
+}
+
 /// Parsed form of a `.alint.yml` file.
+///
+/// Outside deserialization, built with [`Config::new`] and the `with_*`
+/// setters, so a later field is an addition rather than a breaking change; the
+/// fields stay public, to read and to assign.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Config {
     pub version: u32,
     /// Highest minimum stable alint release required by any composed source.
@@ -38,7 +91,7 @@ pub struct Config {
     pub respect_gitignore: bool,
     /// Free-form string variables referenced from rule messages and
     /// `when` expressions as `{{vars.<name>}}` and `vars.<name>`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_string_map")]
     pub vars: HashMap<String, String>,
     /// Repository properties evaluated once per run and referenced from
     /// `when` clauses as `facts.<id>`.
@@ -69,6 +122,11 @@ pub struct Config {
     /// configs themselves cannot spawn further nested discovery.
     #[serde(default)]
     pub nested_configs: bool,
+    /// Optional top-level runtime limits (`limits:`), overriding relation
+    /// defaults within each limit's hard cap. Top-level-only (refused from
+    /// `extends:` and nested configs).
+    #[serde(default)]
+    pub limits: ConfigLimits,
     /// Resolved `allow_out_of_root:` policy — which rules may read a
     /// config-declared path that escapes the repo root. Set by the
     /// loader's `finalize()` from the user's *top-level* config only
@@ -88,10 +146,181 @@ pub struct Config {
     /// `docs/design/baseline.md` §2.3.
     #[serde(skip)]
     pub baseline: Option<PathBuf>,
+    /// Whether [`Self::baseline`] came from an environment interpolation
+    /// (`{{env.*}}`), recorded by the loader so baseline load/write/regen
+    /// messages structurally display `<redacted>` even for values shorter than
+    /// four characters.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub baseline_from_environment: bool,
     /// Per-source compatibility records retained by the recursive loader.
     /// Source-local requirements never participate in config precedence.
     #[serde(skip)]
     pub compatibility: Vec<crate::ConfigCompatibility>,
+    /// Values the environment supplied to the top-level fields of the user's
+    /// configs (`extends:`, `ignore:`, `facts:`, `baseline:` and the rest;
+    /// not `rules:`, `templates:` or `vars:`, whose errors are redacted per
+    /// rule), recorded by the loader. An embedder removes them from an error it
+    /// shows with [`Self::redact_environment_values`], since such an error (an
+    /// invalid ignore pattern, an unreadable baseline) can quote the value.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub environment_values: Vec<String>,
+    /// The resolved local files the configuration came from: the top-level
+    /// file, its `.alint.d/` drop-ins and every local `extends:` target,
+    /// recorded by the loader. A fix from an `extends:`'d ruleset never writes
+    /// one ([`crate::FixContext::config_files`]).
+    #[serde(skip)]
+    pub config_files: Vec<PathBuf>,
+    /// The subset of [`Self::config_files`] reachable only through an
+    /// environment-chosen `extends:` entry, so fix refusal messages
+    /// structurally display `<redacted>` even for values shorter than four
+    /// characters.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub environment_config_files: Vec<PathBuf>,
+    /// The resolved selectors and relations of a version 2 configuration
+    /// (`None` for version 1), recorded by the loader once every name has
+    /// resolved and the plan has been checked. Hidden from the documented
+    /// API because version 2 is experimental (ADR-0034 decision 1) and the
+    /// type belongs to the hidden relation layer; public so the CLI's `list`
+    /// and the rule kinds that read relations can reach it.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub relation_plan: Option<std::sync::Arc<crate::relation::plan::Plan>>,
+}
+
+/// Optional top-level runtime limits declared under `limits:` in `.alint.yml`.
+///
+/// Every configured value must lie in `1..=hard_cap` for its limit
+/// ([`crate::relation::LimitKind::hard_cap`]); zero or values above the hard
+/// cap are rejected at config load. Top-level-only (refused from `extends:`
+/// and nested configs).
+#[derive(Debug, Clone, Default, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ConfigLimits {
+    /// Maximum findings a relation-backed or duplicate-key rule (`constraint`,
+    /// `key_parity`, `no_duplicate_keys`) emits before stopping and adding one
+    /// non-baselinable analysis failure (default: 10,000; hard cap: 1,000,000).
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub findings_per_rule: Option<usize>,
+    /// Maximum bytes of materialized key-path pointers built for a single
+    /// decode (default: 32 MiB; hard cap: 16 GiB).
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub key_path_bytes_per_decode: Option<usize>,
+    #[serde(skip)]
+    declared: bool,
+    #[serde(skip)]
+    findings_per_rule_from_env: bool,
+    #[serde(skip)]
+    key_path_bytes_per_decode_from_env: bool,
+}
+
+impl PartialEq for ConfigLimits {
+    fn eq(&self, other: &Self) -> bool {
+        self.findings_per_rule == other.findings_per_rule
+            && self.key_path_bytes_per_decode == other.key_path_bytes_per_decode
+    }
+}
+
+impl ConfigLimits {
+    /// Default (all limits unset; each uses its built-in default).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            findings_per_rule: None,
+            key_path_bytes_per_decode: None,
+            declared: false,
+            findings_per_rule_from_env: false,
+            key_path_bytes_per_decode_from_env: false,
+        }
+    }
+
+    /// Sets [`Self::findings_per_rule`].
+    #[must_use]
+    pub const fn with_findings_per_rule(mut self, value: Option<usize>) -> Self {
+        self.findings_per_rule = value;
+        self
+    }
+
+    /// Sets [`Self::key_path_bytes_per_decode`].
+    #[must_use]
+    pub const fn with_key_path_bytes_per_decode(mut self, value: Option<usize>) -> Self {
+        self.key_path_bytes_per_decode = value;
+        self
+    }
+
+    /// True when no limit override is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.findings_per_rule.is_none() && self.key_path_bytes_per_decode.is_none()
+    }
+
+    /// True when a `limits:` block was explicitly written (including `limits: {}`)
+    /// or any limit field is set.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_declared(&self) -> bool {
+        self.declared || !self.is_empty()
+    }
+
+    /// Record that a `limits:` mapping was explicitly present in the source YAML.
+    #[doc(hidden)]
+    pub const fn mark_declared(&mut self) {
+        self.declared = true;
+    }
+
+    /// Record that `limits.findings_per_rule` was interpolated from `{{env.*}}`.
+    #[doc(hidden)]
+    pub const fn mark_findings_per_rule_from_env(&mut self) {
+        self.findings_per_rule_from_env = true;
+    }
+
+    /// Record that `limits.key_path_bytes_per_decode` was interpolated from `{{env.*}}`.
+    #[doc(hidden)]
+    pub const fn mark_key_path_bytes_per_decode_from_env(&mut self) {
+        self.key_path_bytes_per_decode_from_env = true;
+    }
+
+    /// Merge field-by-field from a later top-level source (e.g. `.alint.d/`
+    /// drop-in): any `Some` in `later` overrides the earlier value.
+    pub fn merge_from(&mut self, later: &Self) {
+        if later.declared {
+            self.declared = true;
+        }
+        if later.findings_per_rule.is_some() {
+            self.findings_per_rule = later.findings_per_rule;
+            self.findings_per_rule_from_env = later.findings_per_rule_from_env;
+        }
+        if later.key_path_bytes_per_decode.is_some() {
+            self.key_path_bytes_per_decode = later.key_path_bytes_per_decode;
+            self.key_path_bytes_per_decode_from_env = later.key_path_bytes_per_decode_from_env;
+        }
+    }
+
+    /// Validate and resolve into [`crate::relation::Limits`].
+    #[doc(hidden)]
+    pub fn to_relation_limits(
+        &self,
+    ) -> std::result::Result<crate::relation::Limits, crate::relation::LimitConfigError> {
+        let mut limits = crate::relation::Limits::default();
+        if let Some(value) = self.findings_per_rule {
+            limits = limits.with_redacted(
+                crate::relation::LimitKind::FindingsPerRule,
+                value,
+                self.findings_per_rule_from_env,
+            )?;
+        }
+        if let Some(value) = self.key_path_bytes_per_decode {
+            limits = limits.with_redacted(
+                crate::relation::LimitKind::KeyPathBytesPerDecode,
+                value,
+                self.key_path_bytes_per_decode_from_env,
+            )?;
+        }
+        Ok(limits)
+    }
 }
 
 // Returning `Option<u64>` (rather than bare `u64`) keeps the
@@ -100,11 +329,11 @@ pub struct Config {
 // load-bearing at the field level, so clippy's warning on the
 // default fn is noise here.
 #[allow(clippy::unnecessary_wraps)]
-fn default_fix_size_limit() -> Option<u64> {
+pub(crate) fn default_fix_size_limit() -> Option<u64> {
     Some(1 << 20)
 }
 
-fn default_respect_gitignore() -> bool {
+pub(crate) fn default_respect_gitignore() -> bool {
     true
 }
 
@@ -144,7 +373,21 @@ pub enum AllowOutOfRoot {
 }
 
 impl AllowOutOfRoot {
-    /// Whether a rule with this `id` / `kind` may read out of root.
+    /// Whether the effective rule `spec` may read, and its fix read or write,
+    /// outside the root: only a rule of the user's own top-level config the
+    /// grant names ([`Self::allows`]). A rule an `extends:`'d ruleset or a
+    /// nested config shaped ([`RuleSpec::extended_source`]: it declared the
+    /// rule, contributed a field to it, or defined its template) never may,
+    /// whatever the grant says, even when the user's config overrides it by
+    /// id or lists that id under `rules:`.
+    #[must_use]
+    pub fn allows_rule(&self, spec: &RuleSpec) -> bool {
+        !spec.extended_source && self.allows(&spec.id, &spec.kind)
+    }
+
+    /// Whether a rule with this `id` / `kind` may read out of root, by the
+    /// grant alone. A builder asks [`Self::allows_rule`], which also keeps a
+    /// rule from an `extends:`'d ruleset confined.
     #[must_use]
     pub fn allows(&self, id: &str, kind: &str) -> bool {
         match self {
@@ -154,11 +397,16 @@ impl AllowOutOfRoot {
         }
     }
 
-    /// `true` when nothing is permitted (the default). The `extends:`
-    /// trust gate rejects an inherited ruleset whose value is not this.
+    /// `true` when nothing is permitted (the default, or an empty `Selective`
+    /// map that grants neither kinds nor rules). The `extends:` trust gate
+    /// rejects an inherited ruleset whose value is not this.
     #[must_use]
     pub fn is_confined(&self) -> bool {
-        matches!(self, Self::Confined)
+        match self {
+            Self::Confined => true,
+            Self::All => false,
+            Self::Selective { kinds, rules } => kinds.is_empty() && rules.is_empty(),
+        }
     }
 }
 
@@ -243,11 +491,14 @@ impl<'de> Deserialize<'de> for ExtendsEntry {
         D: serde::Deserializer<'de>,
     {
         use serde::de::Error as _;
-        match yaml_serde::Value::deserialize(deserializer)? {
-            yaml_serde::Value::String(url) => Ok(Self::Url(url)),
-            value @ yaml_serde::Value::Mapping(_) => {
+        match ayaml::Value::deserialize(deserializer)? {
+            ayaml::Value::String(url) => Ok(Self::Url(url)),
+            ayaml::Value::Tagged(tagged) => Err(D::Error::custom(crate::yaml_decode::tag_refused(
+                &tagged.tag,
+            ))),
+            value @ ayaml::Value::Mapping(_) => {
                 let FilteredExtendsEntry { url, only, except } =
-                    yaml_serde::from_value(value).map_err(D::Error::custom)?;
+                    crate::yaml_decode::from_value(value).map_err(D::Error::custom)?;
                 Ok(Self::Filtered { url, only, except })
             }
             _ => Err(D::Error::custom(
@@ -380,8 +631,11 @@ where
 }
 
 /// YAML-level description of a rule before it is instantiated into a `Box<dyn Rule>`
-/// by a [`RuleBuilder`](crate::registry::RuleBuilder).
+/// by a [`RuleBuilder`](crate::registry::RuleBuilder). Code builds one with
+/// [`RuleSpec::new`] and the `with_*` setters; its public fields can be assigned.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct RuleSpec {
     pub id: String,
     pub kind: String,
@@ -411,6 +665,38 @@ pub struct RuleSpec {
     #[serde(skip)]
     #[doc(hidden)]
     pub sensitive_fields: std::collections::BTreeSet<String>,
+    /// Whether an `extends:`'d ruleset or a nested config contributed to this
+    /// effective rule (declared it, shares its id, or defines the template it
+    /// instantiates). Neither source may run commands, so a fix of the rule
+    /// never writes alint's own configuration, which may, and never outside
+    /// the root ([`FixContext::extended_source`](crate::FixContext::extended_source)).
+    /// The DSL loader sets it after composition; it is never deserialized from
+    /// user input, and a rule built in code is the user's own (`false`).
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub extended_source: bool,
+    /// Whether an iteration rendered this spec ([`NestedRuleSpec::instantiate`]):
+    /// every path token in it, including in the `require:` lists of the rules
+    /// nested inside it, holds that iteration's value. Those lists are then
+    /// compiled already rendered ([`CompiledNestedSpec::rendered`]), and a
+    /// template the rule renders per entry is final
+    /// ([`PathTemplate`](crate::template::PathTemplate)), so a token spelled
+    /// in a value (a directory named `x{stem}`) stays text. Set only by
+    /// instantiation; never deserialized from user input.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub rendered: bool,
+    /// The resolved plan of the version 2 configuration this rule belongs to,
+    /// set by the DSL loader once every reference has resolved, on a rule
+    /// whose fields reference a relation (the `constraint` kind's `input:`):
+    /// [`Plan::rule`](crate::relation::plan::Plan::rule) holds what each
+    /// field resolved to. `None` for every other rule, and for a rule a
+    /// version 1 config or code built. Hidden, as the relation layer is:
+    /// version 2 is experimental (ADR-0034 decision 1). Never deserialized
+    /// from user input.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub relation_plan: Option<std::sync::Arc<crate::relation::plan::Plan>>,
     /// Optional mechanical-fix strategy. Rules whose builders understand
     /// the chosen op attach a [`Fixer`](crate::Fixer) to the built rule;
     /// rules whose kind is incompatible with the op return a config error
@@ -447,16 +733,18 @@ pub struct RuleSpec {
     /// The entire YAML mapping, retained so each rule builder can deserialize
     /// its kind-specific fields without every option being represented here.
     #[serde(flatten)]
-    pub extra: yaml_serde::Mapping,
+    pub extra: crate::yaml::Mapping,
 }
 
 /// The `fix:` block on a rule. Exactly one op key must be present —
 /// alint errors at load time when the op and rule kind are incompatible.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(
-    untagged,
-    expecting = "a map with exactly one fix op (e.g. `file_create`, `file_remove`, `file_prepend`)"
-)]
+///
+/// Decoded by its op key ([`FixSpec::deserialize`]), not as a serde
+/// `untagged` enum: an untagged variant reads its options from serde's
+/// buffered copy of the value, which takes a one-entry mapping for an enum
+/// variant without data (`applicability: {safe: ~}` for `safe`), past the
+/// checked decoder that refuses one.
+#[derive(Debug, Clone)]
 pub enum FixSpec {
     FileCreate {
         file_create: FileCreateFixSpec,
@@ -539,27 +827,25 @@ pub enum FixSpec {
 }
 
 /// Deserialize a rule's `fix:` block, rejecting a block with more than one
-/// op key (R-TWOOP). [`FixSpec`] is `#[serde(untagged)]`, so serde silently
-/// picks the *first* matching variant and drops sibling keys (the inner
-/// structs' `deny_unknown_fields` does not apply across the fix-block map).
-/// A file-mutating feature must not inherit that latent footgun, so a
-/// two-op block is a hard config error rather than a silent first-wins.
+/// op key (R-TWOOP), naming the keys. A file-mutating feature must not pick
+/// one op and drop its siblings, so a two-op block is a hard config error
+/// rather than a silent first-wins.
 fn deserialize_fix_spec<'de, D>(deserializer: D) -> std::result::Result<Option<FixSpec>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let value = yaml_serde::Value::deserialize(deserializer)?;
+    let value = ayaml::Value::deserialize(deserializer)?;
     if value.is_null() {
         return Ok(None);
     }
-    if let yaml_serde::Value::Mapping(m) = &value
+    if let ayaml::Value::Mapping(m) = &value
         && m.len() != 1
     {
         let mut keys: Vec<String> = m
             .keys()
             .map(|k| match k {
-                yaml_serde::Value::String(s) => s.clone(),
+                ayaml::Value::String(s) => s.clone(),
                 other => format!("{other:?}"),
             })
             .collect();
@@ -571,27 +857,12 @@ where
             keys.join(", ")
         )));
     }
-    // For a single-op block, name the op in any deserialize error. `FixSpec` is
-    // `#[serde(untagged)]`, so a variant that fails on a missing/unknown field is
-    // silently discarded and the enum falls to its generic `expecting` string --
-    // which misleadingly says "exactly one fix op" when the user HAS exactly one
-    // op that merely has a bad field (e.g. `replace:` without `replacement`, or an
-    // unknown key). Naming the op turns that into an actionable message without a
-    // second op-name SSOT (the name comes straight from the single key).
-    let single_op: Option<String> = match &value {
-        yaml_serde::Value::Mapping(m) => m
-            .iter()
-            .next()
-            .and_then(|(k, _)| k.as_str())
-            .map(str::to_owned),
-        _ => None,
-    };
     // Every op's options must be a mapping. The derived op structs would also
     // accept a YAML sequence (filling fields by position), and the DSL trust
     // gates -- which refuse an inherited `applicability: safe` promotion and
     // demote an untrusted remote's content fixers -- inspect mappings only, so a
     // positional `file_remove: [safe]` would load as an unreviewed promotion.
-    if let yaml_serde::Value::Mapping(m) = &value
+    if let ayaml::Value::Mapping(m) = &value
         && let Some((op, args)) = m.iter().next()
         && !args.is_mapping()
     {
@@ -601,15 +872,134 @@ where
              with no options)"
         )));
     }
-    yaml_serde::from_value(value)
+    crate::yaml_decode::from_value(value)
         .map(Some)
-        .map_err(|e| match single_op {
-            Some(op) => D::Error::custom(format!(
-                "`{op}`: not a recognized fix op, or it has a missing or invalid field \
-             (a fix op's required fields must be present and unknown fields are rejected)"
-            )),
-            None => D::Error::custom(e),
+        .map_err(D::Error::custom)
+}
+
+/// What a `fix:` block that is not one op key holds.
+const FIX_SPEC_EXPECTING: &str =
+    "a map with exactly one fix op (e.g. `file_create`, `file_remove`, `file_prepend`)";
+
+impl<'de> Deserialize<'de> for FixSpec {
+    /// Read the block's one op key, then decode its options as that op's
+    /// struct through the checked decoder (`yaml_decode::from_value`),
+    /// so a field holding an enum takes only a variant's name, and an error
+    /// names the op and the field (`` `replace`: missing field `replacement` ``).
+    // One arm per fix op.
+    #[allow(clippy::too_many_lines)]
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        fn options<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+            op: &str,
+            args: ayaml::Value,
+        ) -> std::result::Result<T, E> {
+            crate::yaml_decode::from_value(args)
+                .map_err(|error| E::custom(format!("`{op}`: {error}")))
+        }
+        let ayaml::Value::Mapping(mapping) = ayaml::Value::deserialize(deserializer)? else {
+            return Err(D::Error::custom(FIX_SPEC_EXPECTING));
+        };
+        let mut entries = mapping.into_iter();
+        let (Some((op, args)), None) = (entries.next(), entries.next()) else {
+            return Err(D::Error::custom(FIX_SPEC_EXPECTING));
+        };
+        let Some(op) = op.as_str() else {
+            return Err(D::Error::custom(FIX_SPEC_EXPECTING));
+        };
+        Ok(match op {
+            "file_create" => Self::FileCreate {
+                file_create: options(op, args)?,
+            },
+            "file_remove" => Self::FileRemove {
+                file_remove: options(op, args)?,
+            },
+            "file_prepend" => Self::FilePrepend {
+                file_prepend: options(op, args)?,
+            },
+            "file_append" => Self::FileAppend {
+                file_append: options(op, args)?,
+            },
+            "file_rename" => Self::FileRename {
+                file_rename: options(op, args)?,
+            },
+            "file_trim_trailing_whitespace" => Self::FileTrimTrailingWhitespace {
+                file_trim_trailing_whitespace: options(op, args)?,
+            },
+            "file_append_final_newline" => Self::FileAppendFinalNewline {
+                file_append_final_newline: options(op, args)?,
+            },
+            "file_normalize_line_endings" => Self::FileNormalizeLineEndings {
+                file_normalize_line_endings: options(op, args)?,
+            },
+            "file_strip_bidi" => Self::FileStripBidi {
+                file_strip_bidi: options(op, args)?,
+            },
+            "file_strip_zero_width" => Self::FileStripZeroWidth {
+                file_strip_zero_width: options(op, args)?,
+            },
+            "file_strip_bom" => Self::FileStripBom {
+                file_strip_bom: options(op, args)?,
+            },
+            "file_collapse_blank_lines" => Self::FileCollapseBlankLines {
+                file_collapse_blank_lines: options(op, args)?,
+            },
+            "replace" => Self::Replace {
+                replace: options(op, args)?,
+            },
+            "set_value" => Self::SetValue {
+                set_value: options(op, args)?,
+            },
+            "remove_value" => Self::RemoveValue {
+                remove_value: options(op, args)?,
+            },
+            "chmod" => Self::Chmod {
+                chmod: options(op, args)?,
+            },
+            "git_untrack" => Self::GitUntrack {
+                git_untrack: options(op, args)?,
+            },
+            "command" => Self::Command {
+                command: options(op, args)?,
+            },
+            "dir_create" => Self::DirCreate {
+                dir_create: options(op, args)?,
+            },
+            "sync_from" => Self::SyncFrom {
+                sync_from: options(op, args)?,
+            },
+            "relocate" => Self::Relocate {
+                relocate: options(op, args)?,
+            },
+            "create_and_register" => Self::CreateAndRegister {
+                create_and_register: options(op, args)?,
+            },
+            "sort" => Self::Sort {
+                sort: options(op, args)?,
+            },
+            "indent_style" => Self::IndentStyle {
+                indent_style: options(op, args)?,
+            },
+            "insert_line" => Self::InsertLine {
+                insert_line: options(op, args)?,
+            },
+            "insert_header" => Self::InsertHeader {
+                insert_header: options(op, args)?,
+            },
+            other => {
+                return Err(D::Error::custom(format!(
+                    "`{other}` is not a fix op (one of {})",
+                    Self::ALL_OP_NAMES
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
         })
+    }
 }
 
 impl FixSpec {
@@ -676,6 +1066,43 @@ impl FixSpec {
             Self::IndentStyle { .. } => "indent_style",
             Self::InsertLine { .. } => "insert_line",
             Self::InsertHeader { .. } => "insert_header",
+        }
+    }
+
+    /// Whether the op leaves every path that exists the kind of node it was:
+    /// it edits, creates or changes the mode of files and makes directories,
+    /// but never moves or removes a file or runs a command, any of which can
+    /// leave a symlink where the walk saw a file. Until a pass applies an op
+    /// that may, the walk still answers which paths a symlink is on
+    /// ([`FixContext::index`](crate::FixContext::index)). A new op decides here.
+    pub(crate) fn keeps_paths_in_place(&self) -> bool {
+        match self {
+            Self::FileRemove { .. }
+            | Self::FileRename { .. }
+            | Self::Relocate { .. }
+            | Self::GitUntrack { .. }
+            | Self::Command { .. } => false,
+            Self::FileCreate { .. }
+            | Self::FilePrepend { .. }
+            | Self::FileAppend { .. }
+            | Self::FileTrimTrailingWhitespace { .. }
+            | Self::FileAppendFinalNewline { .. }
+            | Self::FileNormalizeLineEndings { .. }
+            | Self::FileStripBidi { .. }
+            | Self::FileStripZeroWidth { .. }
+            | Self::FileStripBom { .. }
+            | Self::FileCollapseBlankLines { .. }
+            | Self::Replace { .. }
+            | Self::SetValue { .. }
+            | Self::RemoveValue { .. }
+            | Self::Chmod { .. }
+            | Self::DirCreate { .. }
+            | Self::SyncFrom { .. }
+            | Self::CreateAndRegister { .. }
+            | Self::Sort { .. }
+            | Self::IndentStyle { .. }
+            | Self::InsertLine { .. }
+            | Self::InsertHeader { .. } => true,
         }
     }
 }
@@ -771,7 +1198,8 @@ pub struct FileAppendFixSpec {
 
 /// Resolution of an `(content, content_from)` pair to a single
 /// content source. Used by the three fixers that take either.
-/// Errors when neither or both are set.
+/// Errors when neither or both are set, or when `content_from` names a Git
+/// directory, which no rule reads.
 pub fn resolve_content_source(
     rule_id: &str,
     op_name: &str,
@@ -788,6 +1216,17 @@ pub fn resolve_content_source(
             format!("fix.{op_name}: one of `content` or `content_from` is required"),
         )),
         (Some(s), None) => Ok(ContentSourceSpec::Inline(s.clone())),
+        // A rule never reads a Git directory: `.git/config` can hold
+        // credentials, which a created file would copy into the worktree.
+        (None, Some(p)) if crate::path_names_git_directory(p) => {
+            Err(crate::error::Error::rule_config(
+                rule_id,
+                format!(
+                    "`fix.{op_name}.content_from` {}",
+                    crate::git_directory_read_refusal(p)
+                ),
+            ))
+        }
         (None, Some(p)) => Ok(ContentSourceSpec::File(p.clone())),
     }
 }
@@ -908,7 +1347,7 @@ pub struct FileCollapseBlankLinesFixSpec {
 /// -- has nothing to act on there and rejects the op.) `replacement` is a byte
 /// template supporting `$1` / `${name}`
 /// capture references (the regex-crate substitution syntax); a literal `$` is
-/// written `$$`. This is a *located* op (one [`FixEdit::ReplaceRange`] per
+/// written `$$`. This is a *located* op (one [`crate::FixEdit::ReplaceRange`] per
 /// match), Unsafe by default (a regex rewrite is not behavior-preserving in
 /// general), applied only under `--unsafe-fixes` unless promoted per-rule.
 #[derive(Debug, Clone, Deserialize)]
@@ -1181,15 +1620,42 @@ impl RuleSpec {
     where
         T: serde::de::DeserializeOwned,
     {
-        Ok(yaml_serde::from_value(yaml_serde::Value::Mapping(
-            self.extra.clone(),
-        ))?)
+        Ok(crate::yaml::from_value(self.extra.clone().into())?)
+    }
+
+    /// Fast path for option structs whose `Default` equals deserializing `{}`
+    /// (all fields optional, no diverging `#[serde(default = "...")]`): skips
+    /// `Mapping` cloning and Serde when `extra` is empty (#620).
+    #[doc(hidden)]
+    pub fn deserialize_options_or_default<T>(&self) -> crate::error::Result<T>
+    where
+        T: serde::de::DeserializeOwned + Default,
+    {
+        if self.extra.is_empty() {
+            Ok(T::default())
+        } else {
+            self.deserialize_options()
+        }
     }
 
     /// Record environment-derived effective fields after config composition.
     #[doc(hidden)]
     pub fn set_sensitive_fields(&mut self, fields: std::collections::BTreeSet<String>) {
         self.sensitive_fields = fields;
+    }
+
+    /// Record that an `extends:`'d ruleset or a nested config contributed to
+    /// this rule ([`Self::extended_source`]), after config composition.
+    #[doc(hidden)]
+    pub fn set_extended_source(&mut self, extended_source: bool) {
+        self.extended_source = extended_source;
+    }
+
+    /// Record the version 2 plan this rule's reference fields resolved in
+    /// ([`Self::relation_plan`]), after config composition.
+    #[doc(hidden)]
+    pub fn set_relation_plan(&mut self, plan: Option<std::sync::Arc<crate::relation::plan::Plan>>) {
+        self.relation_plan = plan;
     }
 
     /// Whether one effective top-level field must be hidden from public output.
@@ -1221,31 +1687,6 @@ impl RuleSpec {
     #[doc(hidden)]
     pub fn has_sensitive_configuration(&self) -> bool {
         self.sensitive || !self.sensitive_fields.is_empty()
-    }
-
-    /// Fail closed when an error may quote environment-derived or explicitly
-    /// sensitive configuration. Structural rule identity remains visible.
-    #[doc(hidden)]
-    pub fn redact_configuration_error(&self, error: crate::Error) -> crate::Error {
-        if !self.has_sensitive_configuration() {
-            return error;
-        }
-        if error.is_internal() {
-            crate::Error::internal("<redacted>")
-        } else {
-            crate::Error::rule_config(&self.id, "<redacted>")
-        }
-    }
-
-    /// Remove potentially sensitive detail from an error type not owned by
-    /// `alint-core::Error`, such as a condition parser diagnostic.
-    #[doc(hidden)]
-    pub fn redact_configuration_message(&self, error: impl std::fmt::Display) -> String {
-        if self.has_sensitive_configuration() {
-            "<redacted>".to_string()
-        } else {
-            error.to_string()
-        }
     }
 
     /// Reject any leftover option key on this spec — for rule kinds that take
@@ -1290,8 +1731,10 @@ impl RuleSpec {
 /// Rule specification for nested rules (e.g. the `require:` block of
 /// `for_each_dir`). Unlike [`RuleSpec`], `id` and `level` are synthesized
 /// from the parent rule — users just supply the `kind` plus kind-specific
-/// options, optionally with a `message` / `policy_url` / `when`.
+/// options, optionally with a `message` / `policy_url` / `when`. Code builds one
+/// with [`NestedRuleSpec::new`] and the `with_*` setters.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct NestedRuleSpec {
     pub kind: String,
     #[serde(default)]
@@ -1316,7 +1759,7 @@ pub struct NestedRuleSpec {
     #[serde(default)]
     pub scope_filter: Option<crate::ScopeFilterSpec>,
     #[serde(flatten)]
-    pub extra: yaml_serde::Mapping,
+    pub extra: crate::yaml::Mapping,
 }
 
 /// A [`NestedRuleSpec`] with its `when:` source pre-compiled
@@ -1336,7 +1779,10 @@ pub struct NestedRuleSpec {
 /// `Vec<CompiledNestedSpec>` from `Vec<NestedRuleSpec>` in
 /// their `build` impl; `evaluate_for_each` consumes the
 /// compiled form.
+///
+/// Built only by [`CompiledNestedSpec::compile`]; its fields stay public.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct CompiledNestedSpec {
     /// The original nested-rule spec — passed to
     /// [`NestedRuleSpec::instantiate`] per iteration to get a
@@ -1346,6 +1792,24 @@ pub struct CompiledNestedSpec {
     /// Pre-compiled `when:` expression. `None` when the nested
     /// spec carried no `when:` clause.
     pub when: Option<crate::when::WhenExpr>,
+    /// Whether the parent's `require:` may hold a secret: a value in it came
+    /// from the environment, or the parent is `sensitive: true`. Which nested
+    /// field such a value reached is not recorded, so
+    /// [`Self::instantiate`] treats every field of the nested rule as one.
+    pub sensitive_configuration: bool,
+    /// Whether the enclosing iteration already rendered this spec's strings:
+    /// it is nested two or more levels deep, and the outermost iteration
+    /// renders every level below it with its own values ([`RuleSpec::rendered`]
+    /// on the parent). [`Self::instantiate`] then leaves them as they are, so
+    /// a value is never rendered twice: a `{stem}` that came from a file name
+    /// is text, not a token.
+    pub rendered: bool,
+    /// Pre-formatted `"{parent_id}.require[{idx}]"` synthesized id paired with
+    /// `(compiled_parent_id, compiled_idx)` so per-iteration `instantiate`
+    /// clones the string instead of running `format!` every iteration (#620).
+    compiled_parent_id: String,
+    compiled_idx: usize,
+    synthesized_id: String,
 }
 
 impl CompiledNestedSpec {
@@ -1369,11 +1833,78 @@ impl CompiledNestedSpec {
             })?),
             None => None,
         };
-        Ok(Self { spec, when })
+        Ok(Self {
+            spec,
+            when,
+            sensitive_configuration: false,
+            rendered: false,
+            compiled_parent_id: parent_id.to_owned(),
+            compiled_idx: idx,
+            synthesized_id: format!("{parent_id}.require[{idx}]"),
+        })
+    }
+
+    /// [`NestedRuleSpec::instantiate`], with every configured field of the
+    /// result sensitive ([`RuleSpec::field_is_sensitive`]) when
+    /// [`Self::sensitive_configuration`] is set, as an environment-derived
+    /// field of a top-level rule is: its errors and warnings leave the value
+    /// out.
+    // A thin wrapper on the per-entry path of `for_each_dir` and
+    // `every_matching_has`, in another crate: with only `#[inline]` it stays a
+    // call, and those benches measure 0.4% more instructions.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub fn instantiate(
+        &self,
+        parent_id: &str,
+        idx: usize,
+        level: Level,
+        tokens: &crate::template::PathTokens,
+    ) -> RuleSpec {
+        // Built in place: a `RuleSpec` moved out of a second call costs a
+        // copy per iterated entry, which `for_each_dir` measures.
+        let sensitive_fields = if self.sensitive_configuration {
+            ["paths", "message", "policy_url", "when", "scope_filter"]
+                .into_iter()
+                .map(str::to_string)
+                .chain(
+                    self.spec
+                        .extra
+                        .keys()
+                        .filter_map(|key| key.as_str())
+                        .filter(|key| !NestedRuleSpec::PARENT_FIELDS.contains(key))
+                        .map(str::to_string),
+                )
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let id = if parent_id == self.compiled_parent_id && idx == self.compiled_idx {
+            self.synthesized_id.clone()
+        } else {
+            format!("{parent_id}.require[{idx}]")
+        };
+        self.spec.instantiate_with_id(
+            id,
+            level,
+            (!self.rendered).then_some(tokens),
+            sensitive_fields,
+        )
     }
 }
 
 impl NestedRuleSpec {
+    /// Fields a nested config may write that belong to the parent (`id` and
+    /// `level` are synthesized from it, `fix` and the git toggles are
+    /// top-level only): they stay out of the leaf's option set.
+    const PARENT_FIELDS: &[&str] = &[
+        "id",
+        "level",
+        "fix",
+        "git_tracked_only",
+        "respect_gitignore",
+    ];
+
     /// Synthesize a full [`RuleSpec`] for a single iteration, applying
     /// path-template substitution (using the iterated entry's tokens) to
     /// every string field. The resulting spec has `id =
@@ -1383,39 +1914,58 @@ impl NestedRuleSpec {
     /// it per entry derive only those. Over-inclusive by construction.
     #[must_use]
     pub fn path_tokens(&self) -> crate::template::TokenSet {
-        use crate::template::TokenSet;
-        fn walk(v: &yaml_serde::Value, acc: &mut TokenSet) {
+        let mut acc = crate::template::TokenSet::NONE;
+        self.for_each_template(&mut |s| acc = acc.union(crate::template::TokenSet::of(s)));
+        acc
+    }
+
+    /// Every string of this spec that an iteration renders (`paths`, `message`,
+    /// each option string and mapping key), for alint's own crates: preparing a
+    /// nested rule reads them ([`crate::template::Preparation`]).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn templates(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.for_each_template(&mut |s| out.push(s));
+        out
+    }
+
+    fn for_each_template<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
+        fn walk<'a>(v: &'a ayaml::Value, visit: &mut dyn FnMut(&'a str)) {
             match v {
-                yaml_serde::Value::String(s) => *acc = acc.union(TokenSet::of(s)),
-                yaml_serde::Value::Sequence(items) => items.iter().for_each(|x| walk(x, acc)),
-                yaml_serde::Value::Mapping(m) => m.iter().for_each(|(k, x)| {
-                    walk(k, acc);
-                    walk(x, acc);
+                ayaml::Value::String(s) => visit(s),
+                ayaml::Value::Sequence(items) => items.iter().for_each(|x| walk(x, visit)),
+                ayaml::Value::Mapping(m) => m.iter().for_each(|(k, x)| {
+                    walk(k, visit);
+                    walk(x, visit);
                 }),
-                yaml_serde::Value::Tagged(tagged) => walk(&tagged.value, acc),
+                ayaml::Value::Tagged(tagged) => walk(&tagged.value, visit),
                 _ => {}
             }
         }
-        let mut acc = TokenSet::NONE;
-        let mut add = |s: &str| acc = acc.union(TokenSet::of(s));
         match &self.paths {
-            Some(PathsSpec::Single(s)) => add(s),
-            Some(PathsSpec::Many(v)) => v.iter().for_each(|s| add(s)),
+            Some(PathsSpec::Single(s)) => visit(s),
+            Some(PathsSpec::Many(v)) => v.iter().for_each(|s| visit(s)),
             Some(PathsSpec::IncludeExclude { include, exclude }) => {
-                include.iter().chain(exclude).for_each(|s| add(s));
+                include.iter().chain(exclude).for_each(|s| visit(s));
             }
             None => {}
         }
         if let Some(message) = &self.message {
-            add(message);
+            visit(message);
         }
-        for (k, v) in &self.extra {
-            walk(k, &mut acc);
-            walk(v, &mut acc);
+        if let Some(scope_filter) = &self.scope_filter {
+            scope_filter.for_each_template(visit);
         }
-        acc
+        for (k, v) in self.extra.parser() {
+            walk(k, visit);
+            walk(v, visit);
+        }
     }
 
+    // A thin wrapper, as [`CompiledNestedSpec::instantiate`] is.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn instantiate(
         &self,
         parent_id: &str,
@@ -1423,30 +1973,58 @@ impl NestedRuleSpec {
         level: Level,
         tokens: &crate::template::PathTokens,
     ) -> RuleSpec {
+        self.instantiate_with_id(
+            format!("{parent_id}.require[{idx}]"),
+            level,
+            Some(tokens),
+            std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// [`Self::instantiate`] with pre-formatted `id` and `sensitive_fields` set
+    /// on the result. With no `tokens` the strings are taken as they are: an
+    /// enclosing iteration rendered them ([`CompiledNestedSpec::rendered`]).
+    fn instantiate_with_id(
+        &self,
+        id: String,
+        level: Level,
+        tokens: Option<&crate::template::PathTokens>,
+        sensitive_fields: std::collections::BTreeSet<String>,
+    ) -> RuleSpec {
         RuleSpec {
-            id: format!("{parent_id}.require[{idx}]"),
+            id,
             kind: self.kind.clone(),
             level,
-            paths: self
-                .paths
-                .as_ref()
-                .map(|p| crate::template::render_paths_spec(p, tokens)),
-            message: self
-                .message
-                .as_deref()
-                .map(|m| crate::template::render_path(m, tokens)),
+            paths: self.paths.as_ref().map(|p| match tokens {
+                Some(tokens) => crate::template::render_paths_spec(p, tokens),
+                None => p.clone(),
+            }),
+            message: self.message.as_deref().map(|m| match tokens {
+                Some(tokens) => crate::template::render_nested_message(&self.kind, m, tokens),
+                None => m.to_owned(),
+            }),
             policy_url: self.policy_url.clone(),
             when: self.when.clone(),
             expect_matches: self.expect_matches,
             sensitive: self.sensitive,
-            sensitive_fields: std::collections::BTreeSet::new(),
+            sensitive_fields,
+            // A nested rule has no fix of its own.
+            extended_source: false,
+            // This iteration renders the `require:` lists inside the spec too.
+            rendered: true,
+            // A nested rule reads no relation (the loader refuses one that
+            // would).
+            relation_plan: None,
             fix: None,
             // `git_tracked_only` and `respect_gitignore` are both kind-specific
             // options now (ADR-0008), stripped from the nested `extra` via
-            // PARENT_FIELDS below, so a nested existence rule doesn't silently
+            // `PARENT_FIELDS`, so a nested existence rule doesn't silently
             // inherit either. If/when nested rules need one, drop it from
-            // PARENT_FIELDS and let it flow into the leaf's option set.
-            scope_filter: self.scope_filter.clone(),
+            // `PARENT_FIELDS` and let it flow into the leaf's option set.
+            scope_filter: self.scope_filter.as_ref().map(|sf| match tokens {
+                Some(tokens) => sf.render_templates(tokens),
+                None => sf.clone(),
+            }),
             // `NestedRuleSpec` doesn't name `id`/`level` (synthesized from the
             // parent) or the top-level-only `fix`/git toggles, so a nested
             // config that supplies them leaves them in `extra`. Strip them
@@ -1454,396 +2032,29 @@ impl NestedRuleSpec {
             // options, and would otherwise trip the leaf's unknown-option
             // validation (a deny-unknown-fields `Options` struct, or an
             // option-less rule's `deny_unknown_options`).
-            extra: {
-                const PARENT_FIELDS: &[&str] = &[
-                    "id",
-                    "level",
-                    "fix",
-                    "git_tracked_only",
-                    "respect_gitignore",
-                ];
-                crate::template::render_nested_options(&self.kind, self.extra.clone(), tokens)
-                    .into_iter()
-                    .filter(|(k, _)| k.as_str().is_none_or(|s| !PARENT_FIELDS.contains(&s)))
-                    .collect()
-            },
+            extra: crate::template::render_nested_extra(
+                &self.kind,
+                &self.extra,
+                tokens,
+                Self::PARENT_FIELDS,
+            ),
         }
     }
 }
+
+#[path = "config_redaction.rs"]
+mod redaction;
+#[doc(hidden)]
+pub use redaction::{
+    CONFIGURATION_MASK, EnvironmentRedactor, NumberMask, REDACTED_CONFIGURATION_ERROR,
+    configuration_field_may_be_secret, mask_configuration_field, mask_configuration_values,
+    redact_environment_values, redact_environment_values_in_error,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::template::PathTokens;
-    use std::path::Path;
+#[path = "config_tests.rs"]
+mod tests;
 
-    #[test]
-    fn allow_out_of_root_policy_resolves() {
-        assert!(!AllowOutOfRoot::Confined.allows("r", "k"));
-        assert!(AllowOutOfRoot::All.allows("r", "k"));
-        let sel = AllowOutOfRoot::Selective {
-            kinds: ["json_schema_passes".to_string()].into_iter().collect(),
-            rules: ["my-rule".to_string()].into_iter().collect(),
-        };
-        assert!(sel.allows("anything", "json_schema_passes"), "by kind");
-        assert!(sel.allows("my-rule", "other_kind"), "by id");
-        assert!(!sel.allows("nope", "other_kind"), "neither id nor kind");
-        assert!(AllowOutOfRoot::Confined.is_confined());
-        assert!(!AllowOutOfRoot::All.is_confined());
-    }
-
-    #[test]
-    fn allow_out_of_root_deserializes_bool_and_map() {
-        let t: AllowOutOfRoot = yaml_serde::from_str("true").unwrap();
-        assert_eq!(t, AllowOutOfRoot::All);
-        let f: AllowOutOfRoot = yaml_serde::from_str("false").unwrap();
-        assert_eq!(f, AllowOutOfRoot::Confined);
-        let m: AllowOutOfRoot = yaml_serde::from_str("kinds: [pair_hash]\nrules: [x]").unwrap();
-        match m {
-            AllowOutOfRoot::Selective { kinds, rules } => {
-                assert!(kinds.contains("pair_hash"));
-                assert!(rules.contains("x"));
-            }
-            other => panic!("expected Selective, got {other:?}"),
-        }
-        // an unknown key in the map form is rejected with a message that names
-        // the accepted forms, not the internal untagged-enum type.
-        let err = yaml_serde::from_str::<AllowOutOfRoot>("bogus: 1").unwrap_err();
-        assert!(
-            err.to_string().contains("a boolean, or a map"),
-            "expected a friendly message, got: {err}"
-        );
-        assert!(
-            !err.to_string().contains("Raw"),
-            "message leaks the internal enum name: {err}"
-        );
-    }
-
-    #[test]
-    fn untagged_config_enums_name_accepted_forms_not_internal_type() {
-        // A value matching no variant reports the accepted forms (via
-        // `#[serde(expecting)]`), never the internal untagged-enum type name.
-        let p = yaml_serde::from_str::<PathsSpec>("42")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            p.contains("a glob string") && !p.contains("PathsSpec"),
-            "PathsSpec: {p}"
-        );
-        let e = yaml_serde::from_str::<ExtendsEntry>("42")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("a URL or path") && !e.contains("ExtendsEntry"),
-            "ExtendsEntry: {e}"
-        );
-        let f = yaml_serde::from_str::<FixSpec>("42")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            f.contains("exactly one fix op") && !f.contains("FixSpec"),
-            "FixSpec: {f}"
-        );
-    }
-
-    #[test]
-    fn config_default_respects_gitignore_and_caps_fix_size() {
-        // Round-trip the documented defaults through serde to
-        // catch silent default drift.
-        let cfg: Config = yaml_serde::from_str("version: 1\n").expect("minimal config");
-        assert_eq!(cfg.version, 1);
-        assert!(cfg.respect_gitignore);
-        assert_eq!(cfg.fix_size_limit, Some(1 << 20));
-        assert!(!cfg.nested_configs);
-        assert!(cfg.extends.is_empty());
-        assert!(cfg.rules.is_empty());
-    }
-
-    #[test]
-    fn config_rejects_unknown_top_level_field() {
-        let err = yaml_serde::from_str::<Config>("version: 1\nignored_typo: true\n");
-        assert!(err.is_err(), "deny_unknown_fields should reject typos");
-    }
-
-    #[test]
-    fn config_explicit_null_disables_fix_size_limit() {
-        let cfg: Config = yaml_serde::from_str("version: 1\nfix_size_limit: null\n").unwrap();
-        assert_eq!(cfg.fix_size_limit, None);
-    }
-
-    #[test]
-    fn extends_entry_url_form_has_no_filters() {
-        let e = ExtendsEntry::Url("alint://bundled/oss-baseline@v1".into());
-        assert_eq!(e.url(), "alint://bundled/oss-baseline@v1");
-        assert!(e.only().is_none());
-        assert!(e.except().is_none());
-    }
-
-    #[test]
-    fn extends_entry_filtered_form_exposes_only_and_except() {
-        let e = ExtendsEntry::Filtered {
-            url: "alint://bundled/rust@v1".into(),
-            only: Some(vec!["rust-edition".into()]),
-            except: None,
-        };
-        assert_eq!(e.url(), "alint://bundled/rust@v1");
-        assert_eq!(e.only(), Some(&["rust-edition".to_string()][..]));
-        assert!(e.except().is_none());
-    }
-
-    #[test]
-    fn extends_entry_filtered_form_supports_except_only() {
-        let e = ExtendsEntry::Filtered {
-            url: "./team.yml".into(),
-            only: None,
-            except: Some(vec!["legacy-rule".into()]),
-        };
-        assert_eq!(e.except(), Some(&["legacy-rule".to_string()][..]));
-        assert!(e.only().is_none());
-    }
-
-    #[test]
-    fn paths_spec_accepts_three_shapes() {
-        let single: PathsSpec = yaml_serde::from_str("\"src/**\"").unwrap();
-        assert!(matches!(single, PathsSpec::Single(s) if s == "src/**"));
-
-        let many: PathsSpec = yaml_serde::from_str("[\"src/**\", \"!src/vendor/**\"]").unwrap();
-        assert!(matches!(many, PathsSpec::Many(v) if v.len() == 2));
-
-        let inc_exc: PathsSpec =
-            yaml_serde::from_str("include: src/**\nexclude: src/vendor/**\n").unwrap();
-        match inc_exc {
-            PathsSpec::IncludeExclude { include, exclude } => {
-                assert_eq!(include, vec!["src/**"]);
-                assert_eq!(exclude, vec!["src/vendor/**"]);
-            }
-            _ => panic!("expected include/exclude shape"),
-        }
-    }
-
-    #[test]
-    fn paths_spec_include_accepts_string_or_vec() {
-        let from_string: PathsSpec =
-            yaml_serde::from_str("include: a\nexclude:\n  - b\n  - c\n").unwrap();
-        let PathsSpec::IncludeExclude { include, exclude } = from_string else {
-            panic!("expected include/exclude shape");
-        };
-        assert_eq!(include, vec!["a"]);
-        assert_eq!(exclude, vec!["b", "c"]);
-    }
-
-    #[test]
-    fn paths_spec_include_exclude_classifies_negations() {
-        let inc = |s: &str| vec![s.to_string()];
-
-        // A leading `!` marks an exclusion (matching `Scope::from_patterns`),
-        // not an include — `explain` must not mislabel it.
-        let single = PathsSpec::Single("src/**".to_string());
-        assert_eq!(single.include_exclude(), (inc("src/**"), Vec::new()));
-
-        let many = PathsSpec::Many(vec!["src/**".to_string(), "!src/vendor/**".to_string()]);
-        assert_eq!(
-            many.include_exclude(),
-            (inc("src/**"), inc("src/vendor/**"))
-        );
-        assert_eq!(many.render_scope(), "src/**  (excluding src/vendor/**)");
-
-        // Explicit include/exclude, plus a `!` inside the include list: both
-        // land in the exclude bucket (mirroring `from_paths_spec`).
-        let inc_exc = PathsSpec::IncludeExclude {
-            include: vec!["a/**".to_string(), "!a/gen/**".to_string()],
-            exclude: vec!["a/test/**".to_string()],
-        };
-        assert_eq!(
-            inc_exc.include_exclude(),
-            (
-                inc("a/**"),
-                vec!["a/gen/**".to_string(), "a/test/**".to_string()],
-            )
-        );
-
-        // An exclusion-only Single renders as match-all minus the exclude.
-        let excl_only = PathsSpec::Single("!dist/**".to_string());
-        assert_eq!(excl_only.include_exclude(), (Vec::new(), inc("dist/**")));
-        assert_eq!(excl_only.render_scope(), "**  (excluding dist/**)");
-    }
-
-    #[test]
-    fn rule_spec_deserialize_options_picks_up_kind_specific_fields() {
-        #[derive(Deserialize, Debug)]
-        struct PatternOnly {
-            pattern: String,
-        }
-        let spec: RuleSpec = yaml_serde::from_str(
-            "id: r\nkind: file_content_matches\nlevel: error\npaths: src/**\npattern: TODO\n",
-        )
-        .unwrap();
-        let opts: PatternOnly = spec.deserialize_options().unwrap();
-        assert_eq!(opts.pattern, "TODO");
-    }
-
-    #[test]
-    fn fix_spec_op_name_covers_every_variant() {
-        // Two guards below: (1) round-trip -- every `cases` YAML parses to a
-        // FixSpec whose op_name() matches, so each listed op is real and
-        // correctly named; (2) set-equality of `cases` names with ALL_OP_NAMES.
-        //
-        // The compile-time backstop for "every variant is covered" is op_name()
-        // itself -- an EXHAUSTIVE match, so a new FixSpec variant is a hard
-        // compile error there until an arm is added (right beside ALL_OP_NAMES
-        // and its doc, which says to add the name in tandem). Known limitation:
-        // both `cases` and ALL_OP_NAMES are hand-maintained, so a variant added
-        // to op_name() but omitted from BOTH would slip past this test (and the
-        // fix-coverage gate would then not require a scenario for it). A fully
-        // type-derived list (e.g. `strum::EnumCount`) would close that, but is
-        // not worth a core-crate proc-macro dependency for the current op set.
-        let cases = [
-            ("file_create:\n  content: x\n", "file_create"),
-            ("file_remove: {}", "file_remove"),
-            ("file_prepend:\n  content: x\n", "file_prepend"),
-            ("file_append:\n  content: x\n", "file_append"),
-            ("file_rename: {}", "file_rename"),
-            (
-                "file_trim_trailing_whitespace: {}",
-                "file_trim_trailing_whitespace",
-            ),
-            ("file_append_final_newline: {}", "file_append_final_newline"),
-            (
-                "file_normalize_line_endings: {}",
-                "file_normalize_line_endings",
-            ),
-            ("file_strip_bidi: {}", "file_strip_bidi"),
-            ("file_strip_zero_width: {}", "file_strip_zero_width"),
-            ("file_strip_bom: {}", "file_strip_bom"),
-            ("file_collapse_blank_lines: {}", "file_collapse_blank_lines"),
-            ("replace:\n  replacement: x\n", "replace"),
-            ("set_value: {}", "set_value"),
-            ("remove_value: {}", "remove_value"),
-            ("chmod: {}", "chmod"),
-            ("git_untrack: {}", "git_untrack"),
-            ("command:\n  run: [\"x\"]\n", "command"),
-            ("dir_create: {}", "dir_create"),
-            ("sync_from: {}", "sync_from"),
-            ("relocate: {}", "relocate"),
-            ("create_and_register: {}", "create_and_register"),
-            ("sort: {}", "sort"),
-            ("indent_style: {}", "indent_style"),
-            ("insert_line: {}", "insert_line"),
-            ("insert_header:\n  content: x\n", "insert_header"),
-        ];
-        for (yaml, expected) in cases {
-            let spec: FixSpec =
-                yaml_serde::from_str(yaml).unwrap_or_else(|e| panic!("{yaml}: {e}"));
-            assert_eq!(spec.op_name(), expected);
-        }
-        // The gate's SSOT must list exactly the variants op_name covers.
-        let enumerated: std::collections::BTreeSet<&str> = cases.iter().map(|(_, n)| *n).collect();
-        let ssot: std::collections::BTreeSet<&str> =
-            FixSpec::ALL_OP_NAMES.iter().copied().collect();
-        assert_eq!(
-            enumerated, ssot,
-            "FixSpec::ALL_OP_NAMES must match the op_name-covered variants"
-        );
-    }
-
-    #[test]
-    fn fix_block_rejects_two_ops() {
-        // R-TWOOP: an untagged FixSpec would silently keep the first key and
-        // drop the second; the load-time guard must reject it instead.
-        #[derive(Debug, Deserialize)]
-        struct Holder {
-            #[serde(default, deserialize_with = "deserialize_fix_spec")]
-            fix: Option<FixSpec>,
-        }
-        let err = yaml_serde::from_str::<Holder>(
-            "fix:\n  file_trim_trailing_whitespace: {}\n  file_append_final_newline: {}\n",
-        )
-        .expect_err("two op keys must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("exactly one op key"),
-            "unexpected error: {msg}"
-        );
-
-        // One op still parses, and an absent block stays None.
-        let one = yaml_serde::from_str::<Holder>("fix:\n  file_append_final_newline: {}\n")
-            .expect("single op parses");
-        assert_eq!(
-            one.fix.as_ref().map(FixSpec::op_name),
-            Some("file_append_final_newline")
-        );
-        let none = yaml_serde::from_str::<Holder>("version: 1\n").expect("absent parses");
-        assert!(none.fix.is_none());
-    }
-
-    #[test]
-    fn resolve_content_source_inline_only() {
-        let s = Some("hello".to_string());
-        let resolved = resolve_content_source("r", "file_create", &s, &None).unwrap();
-        assert!(matches!(resolved, ContentSourceSpec::Inline(b) if b == "hello"));
-    }
-
-    #[test]
-    fn resolve_content_source_file_only() {
-        let p = Some(Path::new("LICENSE").into());
-        let resolved = resolve_content_source("r", "file_create", &None, &p).unwrap();
-        assert!(matches!(resolved, ContentSourceSpec::File(p) if p == Path::new("LICENSE")));
-    }
-
-    #[test]
-    fn resolve_content_source_rejects_both_set() {
-        let err = resolve_content_source(
-            "r",
-            "file_prepend",
-            &Some("x".into()),
-            &Some(Path::new("y").into()),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("mutually exclusive"));
-    }
-
-    #[test]
-    fn resolve_content_source_rejects_neither_set() {
-        let err = resolve_content_source("r", "file_append", &None, &None).unwrap_err();
-        assert!(err.to_string().contains("required"));
-    }
-
-    #[test]
-    fn content_source_spec_from_string_variants() {
-        let from_owned: ContentSourceSpec = String::from("hi").into();
-        assert!(matches!(from_owned, ContentSourceSpec::Inline(s) if s == "hi"));
-        let from_str: ContentSourceSpec = "hi".into();
-        assert!(matches!(from_str, ContentSourceSpec::Inline(s) if s == "hi"));
-    }
-
-    #[test]
-    fn nested_rule_spec_instantiate_synthesizes_id_and_inherits_level() {
-        let nested: NestedRuleSpec = yaml_serde::from_str(
-            "kind: file_exists\npaths: \"{path}/README.md\"\nmessage: missing in {path}\n",
-        )
-        .unwrap();
-        let tokens = PathTokens::from_path(Path::new("packages/foo"));
-        let spec = nested.instantiate("every-pkg-has-readme", 0, Level::Error, &tokens);
-
-        assert_eq!(spec.id, "every-pkg-has-readme.require[0]");
-        assert_eq!(spec.kind, "file_exists");
-        assert_eq!(spec.level, Level::Error);
-        // Path template should have been rendered for both
-        // `paths:` and `message:` from the iterated tokens.
-        match spec.paths {
-            Some(PathsSpec::Single(p)) => assert_eq!(p, "packages/foo/README.md"),
-            other => panic!("unexpected paths shape: {other:?}"),
-        }
-        assert_eq!(spec.message.as_deref(), Some("missing in packages/foo"));
-        // Nested rules don't propagate git_tracked_only: it is a kind-specific
-        // option (ADR-0008) stripped from the nested `extra` via PARENT_FIELDS,
-        // so it never reaches the leaf rule's options.
-        assert!(
-            !spec
-                .extra
-                .keys()
-                .any(|k| k.as_str() == Some("git_tracked_only")),
-            "git_tracked_only should be stripped from nested extra"
-        );
-    }
-}
+#[cfg(test)]
+#[path = "config_redaction_tests.rs"]
+mod redaction_tests;

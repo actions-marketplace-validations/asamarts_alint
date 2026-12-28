@@ -4,11 +4,11 @@
 //! implementation. A future parser migration must preserve them or document and
 //! approve a compatibility change.
 
-use yaml_serde::Value;
+use alint_core::yaml::Value;
 
 #[test]
 fn scalar_resolution_tags_merges_and_aliases_keep_the_supported_semantics() {
-    let document: Value = yaml_serde::from_str(
+    let document: Value = alint_core::yaml::from_str(
         "plain_bool_word: yes\n\
          legacy_octal: 0123\n\
          binary: 0b11\n\
@@ -35,11 +35,13 @@ fn scalar_resolution_tags_merges_and_aliases_keep_the_supported_semantics() {
     assert!(document["infinity"].as_f64().is_some_and(f64::is_infinite));
     assert_eq!(document["core_string"].as_str(), Some("123"));
 
-    let Value::Tagged(tagged) = &document["tagged"] else {
-        panic!("custom tags must remain represented in the generic value model");
-    };
-    assert_eq!(tagged.tag.to_string(), "!Custom");
-    assert_eq!(tagged.value["x"].as_u64(), Some(1));
+    let tagged = &document["tagged"];
+    assert_eq!(
+        tagged.tag().as_deref(),
+        Some("!Custom"),
+        "custom tags must remain represented in the generic value model"
+    );
+    assert_eq!(tagged["x"].as_u64(), Some(1));
 
     assert_eq!(document["alias"], document["base"]);
     assert_eq!(document["merged"]["<<"], document["base"]);
@@ -48,7 +50,7 @@ fn scalar_resolution_tags_merges_and_aliases_keep_the_supported_semantics() {
 
 #[test]
 fn duplicate_keys_multi_document_streams_and_malformed_locations_remain_errors() {
-    let duplicate = yaml_serde::from_str::<Value>("a: 1\na: 2\n")
+    let duplicate = alint_core::yaml::from_str::<Value>("a: 1\na: 2\n")
         .expect_err("duplicate mapping keys are ambiguous and must fail")
         .to_string();
     assert!(
@@ -56,7 +58,7 @@ fn duplicate_keys_multi_document_streams_and_malformed_locations_remain_errors()
         "unexpected duplicate-key diagnostic: {duplicate}"
     );
 
-    let multiple = yaml_serde::from_str::<Value>("a: 1\n---\nb: 2\n")
+    let multiple = alint_core::yaml::from_str::<Value>("a: 1\n---\nb: 2\n")
         .expect_err("single-document entry points must reject YAML streams")
         .to_string();
     assert!(
@@ -64,8 +66,8 @@ fn duplicate_keys_multi_document_streams_and_malformed_locations_remain_errors()
         "unexpected multi-document diagnostic: {multiple}"
     );
 
-    let malformed =
-        yaml_serde::from_str::<Value>("a: [1,\n").expect_err("malformed flow sequence must fail");
+    let malformed = alint_core::yaml::from_str::<Value>("a: [1,\n")
+        .expect_err("malformed flow sequence must fail");
     let location = malformed
         .location()
         .expect("syntax diagnostics retain a line and column");

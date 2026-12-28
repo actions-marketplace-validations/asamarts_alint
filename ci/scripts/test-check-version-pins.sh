@@ -95,7 +95,7 @@ git tag -d "v$DOC_VERSION" >/dev/null 2>&1 || true
 expect_rejected "verified mode requires the release tag" --verify-action-tag
 expect_ok "checkout-local mode does not require release tags"
 
-sed -i '0,/asamarts\/alint@[0-9a-f]\{40\}/s//asamarts\/alint@0000000000000000000000000000000000000000/' \
+sed -i '0,/zeropier\/alint@[0-9a-f]\{40\}/s//zeropier\/alint@0000000000000000000000000000000000000000/' \
   docs/site/integrations/github-actions.md
 expect_rejected "documented SHA differs from metadata"
 restore
@@ -109,7 +109,7 @@ cat > docs/site/new-action-example.md <<'EOF'
 # New Action example
 
 ```yaml
-- uses: asamarts/alint@0000000000000000000000000000000000000000 # v0.17.0
+- uses: zeropier/alint@0000000000000000000000000000000000000000 # v0.17.0
   with:
     version: v0.17.0
 ```
@@ -127,7 +127,7 @@ if [[ "$DOC_EXPLICIT" == "true" ]]; then
   sed -i 's/^ACTION_DOC_REQUIRES_EXPLICIT_VERSION=.*/ACTION_DOC_REQUIRES_EXPLICIT_VERSION=false/' \
     ci/action-doc-pin.env
 else
-  sed -i "0,/^\(- uses: asamarts\/alint@[0-9a-f]\{40\} # v${DOC_RE}\)\$/s//\1\n  with:\n    version: v${DOC_VERSION}/" \
+  sed -i "0,/^\(- uses: zeropier\/alint@[0-9a-f]\{40\} # v${DOC_RE}\)\$/s//\1\n  with:\n    version: v${DOC_VERSION}/" \
     docs/site/integrations/github-actions.md
   expect_rejected "baked Action snippet with a redundant binary version"
   restore
@@ -136,6 +136,24 @@ else
 fi
 expect_rejected "metadata disagrees with snippet shape"
 restore
+
+sed -i -E '/^name = "alint-zed"$/{n;s/^version = "[^"]*"$/version = "0.0.1"/}' editors/zed/Cargo.lock
+expect_rejected "a stale Zed lockfile entry"
+git checkout -q -- editors/zed/Cargo.lock
+rm editors/zed/Cargo.lock
+expect_rejected "a missing Zed lockfile"
+git checkout -q -- editors/zed/Cargo.lock
+sed -i -E 's/^([[:space:]]*"@asamarts\/alint-win32-arm64":[[:space:]]*)"[^"]*"/\1"0.0.1"/' npm/package.json
+expect_rejected "a stale npm platform-package pin"
+git checkout -q -- npm/package.json
+sed -i -E '/^[[:space:]]*"@asamarts\/alint-[a-z0-9-]+":/d' npm/package.json
+expect_rejected "npm/package.json without platform packages"
+git checkout -q -- npm/package.json
+for manifest in editors/zed/extension.toml editors/zed/Cargo.toml npm/package.json; do
+  rm "$manifest"
+  expect_rejected "a missing $manifest"
+  git checkout -q -- "$manifest"
+done
 
 expect_rejected "unknown option is rejected" --unknown
 

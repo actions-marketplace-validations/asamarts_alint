@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use alint_core::structured_fix::{self, PathSeg};
+use alint_core::structured_fix::{self, Intent, PathSeg};
 use alint_core::{
     Applicability, CollectedEdit, EditVerifier, ExpectedValue, FixContext, FixEdit, FixOutcome,
     Fixer, Format, Result, Violation,
@@ -47,6 +47,9 @@ enum StructuredOp {
 #[derive(Debug)]
 pub struct StructuredFixer {
     format: Format,
+    /// When `true` and `format == Format::Json`, enforce strict RFC 8259 JSON
+    /// parsing on pre-edit reads, CST edits, and post-edit verification.
+    strict: bool,
     path_expr: JsonPath,
     path_src: String,
     op: StructuredOp,
@@ -58,6 +61,14 @@ pub struct StructuredFixer {
 }
 
 impl StructuredFixer {
+    /// Enforce strict RFC 8259 JSON parsing when `self.format == Format::Json`
+    /// and `strict` is `true` (ADR-0050 D7).
+    #[must_use]
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict && self.format == Format::Json;
+        self
+    }
+
     /// `set_value` (host `*_path_equals`): overwrite the node at `path_src` with
     /// the rule's `equals` value. Defaults to `Safe` (only a scalar replacing an
     /// existing scalar is ever emitted -- see `collect_edits`).
@@ -71,6 +82,7 @@ impl StructuredFixer {
     ) -> Self {
         Self {
             format,
+            strict: false,
             path_expr,
             path_src,
             op: StructuredOp::Set(value),
@@ -91,6 +103,7 @@ impl StructuredFixer {
     ) -> Self {
         Self {
             format,
+            strict: false,
             path_expr,
             path_src,
             op: StructuredOp::Remove,
@@ -116,6 +129,7 @@ impl StructuredFixer {
     ) -> Self {
         Self {
             format,
+            strict: false,
             path_expr,
             path_src,
             op: StructuredOp::Replace {
@@ -133,6 +147,7 @@ impl StructuredFixer {
     fn verifier(&self, expect: ExpectedValue) -> EditVerifier {
         EditVerifier::Structured {
             format: self.format,
+            strict: self.strict,
             query: self.path_src.clone(),
             expect,
         }
@@ -182,6 +197,7 @@ impl StructuredFixer {
     ) -> Self {
         Self {
             format,
+            strict: false,
             path_expr,
             path_src,
             op: StructuredOp::Set(Value::String(value)),
@@ -190,6 +206,63 @@ impl StructuredFixer {
             selected_occurrence: Some(occurrence),
         }
     }
+
+    /// Select `(path_segments, rewritten_string_value)` pairs for live violating
+    /// string nodes in `located`, shared between span formats and document-rewrite
+    /// formats (TOML).
+    fn select_replace_targets(
+        &self,
+        located: &serde_json_path::LocatedNodeList<'_>,
+        violations: &[Violation],
+        search: &regex::Regex,
+        replacement: &str,
+        matches: &str,
+    ) -> Vec<(Vec<PathSeg>, Value)> {
+        let compliant = regex::Regex::new(matches).ok();
+        let mut live: HashMap<&str, usize> = HashMap::new();
+        for v in violations {
+            if let Some(k) = v.baseline_key.as_deref() {
+                *live.entry(k).or_default() += 1;
+            }
+        }
+        let correlate = !live.is_empty();
+        located
+            .iter()
+            .filter_map(|node| {
+                let current = node.node().as_str()?;
+                if compliant.as_ref().is_some_and(|re| re.is_match(current)) {
+                    return None;
+                }
+                let rewritten = search.replace_all(current, replacement);
+                if rewritten == current {
+                    return None;
+                }
+                if correlate {
+                    let key = crate::structured_path::matches_baseline_key(
+                        &self.path_src,
+                        matches,
+                        node.node(),
+                    );
+                    match live.get_mut(key.as_str()) {
+                        Some(n) if *n > 0 => *n -= 1,
+                        _ => return None,
+                    }
+                }
+                Some((
+                    to_segs(node.location()),
+                    Value::String(rewritten.into_owned()),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// The intent of removing each of `paths`, for the whole-document check.
+fn removals(paths: &[Vec<PathSeg>]) -> Vec<(Vec<PathSeg>, Intent)> {
+    paths
+        .iter()
+        .map(|path| (path.clone(), Intent::Remove))
+        .collect()
 }
 
 /// Convert a resolved `JSONPath` location into the crate-neutral [`PathSeg`]
@@ -288,14 +361,13 @@ impl Fixer for StructuredFixer {
             // "fixable" and a later `fix` may `skip` it: the tolerated over-promise
             // in the safe direction, exercised by `remove_value_xml_root_is_declined`.
             StructuredOp::Remove => structured_fix::format_supports_removal(self.format),
-            // `replace` is advertised fixable for a SPAN format (all but TOML): it
-            // rewrites the value at a resolved span. TOML is document-rewrite with
-            // no value span, so its `replace` declines on EVERY document (a
-            // statically-knowable never-appliable case -> `check` must not promise
-            // it, mirroring the `remove_value` / `format_supports_removal` gate).
-            // Whether a span-format node is a STRING the search rewrites stays
-            // document-dependent -> a fix-time skip (tolerated, safe direction).
-            StructuredOp::Replace { .. } => !structured_fix::uses_document_rewrite(self.format),
+            // `replace` is advertised fixable for all 8 structured formats: span
+            // formats splice the rewritten scalar value directly, and TOML
+            // rewrites each live violating node via `toml_edit` `document_set`
+            // reduced to its minimal changed byte range. Whether a matched node
+            // is a STRING the search rewrites stays document-dependent -> a
+            // fix-time skip (tolerated, safe direction).
+            StructuredOp::Replace { .. } => true,
         }
     }
 
@@ -323,14 +395,19 @@ impl Fixer for StructuredFixer {
         // round-trip is unstable) -> a false exit-2. Emit no edits so the fix skips it
         // cleanly rather than churning. `looks_binary` triggers on NUL bytes, so a
         // legitimate high-byte Latin-1 config (no NULs) is unaffected. (Audit M2.)
-        if looks_binary(bytes) {
+        let strict_json = self.strict && self.format == Format::Json;
+        if !strict_json && looks_binary(bytes) {
             return Vec::new();
         }
-        // Parse with the SAME lossy decode the host rule uses, so the query sees
-        // the same tree. A parse failure means the rule already reported an
-        // analysis failure; emit no edits.
-        let text = String::from_utf8_lossy(bytes);
-        let Ok(value) = self.format.parse(&text) else {
+        let text = if strict_json {
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                return Vec::new();
+            };
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            String::from_utf8_lossy(bytes)
+        };
+        let Ok(value) = self.format.parse_with_strict_json(&text, self.strict) else {
             return Vec::new();
         };
         let located = self.path_expr.query_located(&value);
@@ -348,7 +425,19 @@ impl Fixer for StructuredFixer {
         // touching the SAME span still overlap -> the engine serializes them (a
         // genuinely conflicting config still oscillates to a loud exit 2).
         if structured_fix::uses_document_rewrite(self.format) {
-            let one = |doc: Vec<u8>, expect: Option<ExpectedValue>| {
+            // The rewrite must leave the tree changed exactly as intended, the
+            // check every whole-document format's edits pass (see
+            // `structured_fix::is_exact_edit`); otherwise nothing is emitted.
+            let one = |doc: Vec<u8>, verify: EditVerifier, intents: &[(Vec<PathSeg>, Intent)]| {
+                if !structured_fix::is_exact_edit_strict(
+                    self.format,
+                    &value,
+                    &doc,
+                    intents,
+                    self.strict,
+                ) {
+                    return Vec::new();
+                }
                 let (range, content) = structured_fix::minimal_replace(bytes, &doc);
                 if range.is_empty() && content.is_empty() {
                     return Vec::new(); // reserialize was byte-identical: no-op
@@ -360,7 +449,7 @@ impl Fixer for StructuredFixer {
                         content,
                     },
                     applicability: self.applicability,
-                    verify: expect.map_or(EditVerifier::None, |expect| self.verifier(expect)),
+                    verify,
                     isolation_group: None,
                 }]
             };
@@ -386,7 +475,13 @@ impl Fixer for StructuredFixer {
                         else {
                             return Vec::new();
                         };
-                        return one(doc, None);
+                        let verify = EditVerifier::Structured {
+                            format: self.format,
+                            strict: self.strict,
+                            query: segs_to_query(&segs),
+                            expect: ExpectedValue::Scalar(want.clone()),
+                        };
+                        return one(doc, verify, &[(segs, Intent::Set(want.clone()))]);
                     }
                     if located.len() != 1 {
                         return Vec::new();
@@ -399,7 +494,11 @@ impl Fixer for StructuredFixer {
                     }
                     let segs = to_segs(node.location());
                     match structured_fix::document_set(self.format, bytes, &segs, want) {
-                        Some(doc) => one(doc, Some(ExpectedValue::Scalar(want.clone()))),
+                        Some(doc) => one(
+                            doc,
+                            self.verifier(ExpectedValue::Scalar(want.clone())),
+                            &[(segs, Intent::Set(want.clone()))],
+                        ),
                         None => Vec::new(),
                     }
                 }
@@ -410,16 +509,41 @@ impl Fixer for StructuredFixer {
                     // path. `document_remove` returns None when NOTHING was removed.
                     let paths: Vec<Vec<PathSeg>> =
                         located.iter().map(|n| to_segs(n.location())).collect();
+                    let intents = removals(&paths);
                     match structured_fix::document_remove(self.format, bytes, &paths) {
-                        Some(doc) => one(doc, Some(ExpectedValue::Absent)),
+                        Some(doc) => one(doc, self.verifier(ExpectedValue::Absent), &intents),
                         None => Vec::new(),
                     }
                 }
-                // `replace` on a document-rewrite format (TOML) is DEFERRED: it has
-                // no value span to splice, and a document-level string rewrite is a
-                // separate increment. Declines (skipped); the other 7 formats do
-                // `toml_path_matches`-style replace via the span path below.
-                StructuredOp::Replace { .. } => Vec::new(),
+                StructuredOp::Replace {
+                    search,
+                    replacement,
+                    matches,
+                } => {
+                    let targets = self.select_replace_targets(
+                        &located,
+                        violations,
+                        search,
+                        replacement,
+                        matches,
+                    );
+                    let mut out = Vec::new();
+                    for (segs, rewritten) in targets {
+                        let Some(doc) =
+                            structured_fix::document_set(self.format, bytes, &segs, &rewritten)
+                        else {
+                            continue;
+                        };
+                        let verify = EditVerifier::Structured {
+                            format: self.format,
+                            strict: self.strict,
+                            query: segs_to_query(&segs),
+                            expect: ExpectedValue::Matches(matches.clone()),
+                        };
+                        out.extend(one(doc, verify, &[(segs, Intent::Set(rewritten))]));
+                    }
+                    out
+                }
             };
         }
 
@@ -436,9 +560,20 @@ impl Fixer for StructuredFixer {
             && structured_fix::removal_uses_document(self.format)
         {
             let paths: Vec<Vec<PathSeg>> = located.iter().map(|n| to_segs(n.location())).collect();
-            let Some(doc) = structured_fix::document_remove(self.format, bytes, &paths) else {
+            let Some(doc) =
+                structured_fix::document_remove_strict(self.format, bytes, &paths, self.strict)
+            else {
                 return Vec::new();
             };
+            if !structured_fix::is_exact_edit_strict(
+                self.format,
+                &value,
+                &doc,
+                &removals(&paths),
+                self.strict,
+            ) {
+                return Vec::new();
+            }
             let (range, content) = structured_fix::minimal_replace(bytes, &doc);
             if range.is_empty() && content.is_empty() {
                 return Vec::new();
@@ -461,9 +596,6 @@ impl Fixer for StructuredFixer {
                     if !self.set_value_is_statically_applicable(want) {
                         return Vec::new();
                     }
-                    let Some(content) = structured_fix::serialize_scalar(self.format, want) else {
-                        return Vec::new();
-                    };
                     let occurrence = self.selected_occurrence.unwrap_or(0);
                     return located
                         .iter()
@@ -482,14 +614,14 @@ impl Fixer for StructuredFixer {
                                         want,
                                     )?
                                 } else {
-                                    (
-                                        structured_fix::resolve_value_span(
-                                            self.format,
-                                            bytes,
-                                            &segs,
-                                        )?,
-                                        content,
+                                    structured_fix::checked_value_edits_strict(
+                                        self.format,
+                                        bytes,
+                                        &value,
+                                        &[(segs.clone(), want.clone())],
+                                        self.strict,
                                     )
+                                    .pop()??
                                 };
                             Some(CollectedEdit {
                                 edit: FixEdit::ReplaceRange {
@@ -500,6 +632,7 @@ impl Fixer for StructuredFixer {
                                 applicability: self.applicability,
                                 verify: EditVerifier::Structured {
                                     format: self.format,
+                                    strict: self.strict,
                                     query: segs_to_query(&segs),
                                     expect: ExpectedValue::Scalar(want.clone()),
                                 },
@@ -553,11 +686,18 @@ impl Fixer for StructuredFixer {
                         isolation_group: None,
                     }];
                 }
-                let Some(content) = structured_fix::serialize_scalar(self.format, want) else {
-                    return Vec::new(); // unreachable: the predicate proved serialization succeeds
-                };
-                let Some(range) = structured_fix::resolve_value_span(self.format, bytes, &segs)
-                else {
+                // The span, the serialized value (which the predicate proved
+                // exists), and for a whole-document format the check that the
+                // splice changes this node only (`checked_value_edits`).
+                let Some((range, content)) = structured_fix::checked_value_edits_strict(
+                    self.format,
+                    bytes,
+                    &value,
+                    &[(segs, want.clone())],
+                    self.strict,
+                )
+                .pop()
+                .flatten() else {
                     return Vec::new();
                 };
                 vec![CollectedEdit {
@@ -597,100 +737,59 @@ impl Fixer for StructuredFixer {
                 // re-runs the query on the whole post-edit file, so a PARTIAL
                 // removal (some node's span unresolved) fails verification and is
                 // demoted rather than written -- the removal is all-or-nothing.
-                located
-                    .iter()
-                    .filter_map(|node| {
-                        let segs = to_segs(node.location());
-                        let range =
-                            structured_fix::resolve_removal_span(self.format, bytes, &segs)?;
-                        Some(CollectedEdit {
-                            edit: FixEdit::ReplaceRange {
-                                path: file.to_path_buf(),
-                                range,
-                                content: Vec::new(),
-                            },
-                            applicability: self.applicability,
-                            verify: self.verifier(ExpectedValue::Absent),
-                            isolation_group: None,
-                        })
-                    })
-                    .collect()
+                // The spans resolve together, from one parse of the file, and
+                // a whole-document format's edits must together remove exactly
+                // these nodes (`checked_removal_edits`), or none is emitted.
+                let paths: Vec<Vec<PathSeg>> =
+                    located.iter().map(|n| to_segs(n.location())).collect();
+                structured_fix::checked_removal_edits_strict(
+                    self.format,
+                    bytes,
+                    &value,
+                    &paths,
+                    self.strict,
+                )
+                .into_iter()
+                .flatten()
+                .map(|(range, content)| CollectedEdit {
+                    edit: FixEdit::ReplaceRange {
+                        path: file.to_path_buf(),
+                        range,
+                        content,
+                    },
+                    applicability: self.applicability,
+                    verify: self.verifier(ExpectedValue::Absent),
+                    isolation_group: None,
+                })
+                .collect()
             }
             StructuredOp::Replace {
                 search,
                 replacement,
                 matches,
             } => {
-                // One rewrite edit per matched STRING node whose value the search
-                // actually changes. Decode the value (the check-side string), apply
-                // `search` -> `replacement`, re-serialize as a format token, and
-                // splice it over the value span (reusing the `set_value` machinery).
-                // A non-string node, an un-serializable result, an unresolvable span,
-                // or a search that matched nothing emits NO edit -- the `Matches`
-                // verifier would demote a no-op anyway, and this keeps it honest.
-                // Rewrite ONLY the VIOLATING nodes: skip any that already satisfy
-                // the rule's `matches:` (a wildcard `path:` selects compliant AND
-                // non-compliant nodes; rewriting a compliant one would clobber it --
-                // e.g. `^`->`v` on an already-`v`-prefixed value). Compiled once here.
-                let compliant = regex::Regex::new(matches).ok();
-                // W4 (`fix --baseline`): rewrite only the nodes the engine handed us
-                // as LIVE violations. The baseline filter (Engine::fix_run) drops the
-                // grandfathered nodes upstream, but this fixer re-derives every
-                // failing node from the file, so without this it would rewrite
-                // accepted, reviewed debt (an under-suppression trust bug: `check
-                // --baseline` reports only the new node, but `fix` would mutate the
-                // grandfathered ones). Correlate each candidate back to a handed
-                // violation by the SAME key the host recorded it under
-                // (`matches_baseline_key`, the single shared definition), COUNT-aware
-                // so N identical values with M live get exactly M edits -- the
-                // check-side budget semantics. Under a plain `fix` (no baseline) the
-                // engine passes ALL failing nodes, so every key has budget and every
-                // node is fixed: this is transparent to the non-baseline path.
-                let mut live: HashMap<&str, usize> = HashMap::new();
-                for v in violations {
-                    if let Some(k) = v.baseline_key.as_deref() {
-                        *live.entry(k).or_default() += 1;
-                    }
-                }
-                // Correlation is active only when the caller handed us KEYED
-                // violations (the fix pass, `check --baseline`, and
-                // `attach_proposed_edits` all pass the host's keyed violations).
-                // The LSP `code_action` synthesizes a positional violation with NO
-                // baseline_key to offer a "fix every occurrence" action; there the
-                // budget is empty, so fall back to the legacy file-scoped behavior
-                // (rewrite every non-compliant node). This never re-opens the
-                // grandfather bug: a baseline run always carries keys, so `live` is
-                // non-empty and the filter engages.
-                let correlate = !live.is_empty();
-                located
-                    .iter()
-                    .filter_map(|node| {
-                        let current = node.node().as_str()?;
-                        if compliant.as_ref().is_some_and(|re| re.is_match(current)) {
-                            return None; // already matches `matches:` -- leave it
-                        }
-                        let rewritten = search.replace_all(current, replacement.as_str());
-                        if rewritten == current {
-                            return None;
-                        }
-                        // Grandfathered (key absent from the live set, or its budget
-                        // already spent by an earlier identical node) -> leave it.
-                        if correlate {
-                            let key = crate::structured_path::matches_baseline_key(
-                                &self.path_src,
-                                matches,
-                                node.node(),
-                            );
-                            match live.get_mut(key.as_str()) {
-                                Some(n) if *n > 0 => *n -= 1,
-                                _ => return None,
-                            }
-                        }
-                        let rewritten = Value::String(rewritten.into_owned());
-                        let segs = to_segs(node.location());
+                let sets =
+                    self.select_replace_targets(&located, violations, search, replacement, matches);
+                // A verified-edit format (dotenv) consumes its editor's exact range
+                // and replacement per node; a span format resolves every node's
+                // span from one parse of the file, and a whole-document format's
+                // rewrites must together change these nodes only
+                // (`checked_value_edits`).
+                let edits = if structured_fix::uses_verified_edits(self.format) {
+                    vec![None; sets.len()]
+                } else {
+                    structured_fix::checked_value_edits_strict(
+                        self.format,
+                        bytes,
+                        &value,
+                        &sets,
+                        self.strict,
+                    )
+                };
+                sets.into_iter()
+                    .zip(edits)
+                    .filter_map(|((segs, rewritten), edit)| {
                         let (range, content) = if structured_fix::uses_verified_edits(self.format) {
-                            // Native verified edit (dotenv): consume the editor's
-                            // exact range and replacement.
                             structured_fix::verified_set_edit(
                                 self.format,
                                 bytes,
@@ -698,11 +797,7 @@ impl Fixer for StructuredFixer {
                                 &rewritten,
                             )?
                         } else {
-                            let content =
-                                structured_fix::serialize_scalar(self.format, &rewritten)?;
-                            let range =
-                                structured_fix::resolve_value_span(self.format, bytes, &segs)?;
-                            (range, content)
+                            edit?
                         };
                         Some(CollectedEdit {
                             edit: FixEdit::ReplaceRange {
@@ -725,6 +820,7 @@ impl Fixer for StructuredFixer {
                             // only the scalar value, so the node stays at this path.
                             verify: EditVerifier::Structured {
                                 format: self.format,
+                                strict: self.strict,
                                 query: segs_to_query(&segs),
                                 expect: ExpectedValue::Matches(matches.clone()),
                             },
@@ -1261,10 +1357,34 @@ mod tests {
             )
         };
         let v = Violation::new("x");
-        // TOML replace is document-rewrite (no value span) -> declines on EVERY
-        // document, so `check` must NOT advertise it; a span format (JSON) IS.
-        assert!(!mk(Format::Toml).can_fix(&v));
+        // Both span formats (JSON) and document-rewrite formats (TOML) support
+        // `replace` and advertise it honestly via `can_fix`.
+        assert!(mk(Format::Toml).can_fix(&v));
         assert!(mk(Format::Json).can_fix(&v));
+        // TOML wildcard replace rewrites only the live violating node while
+        // keeping comments and compliant siblings untouched.
+        let toml_src = b"# header\n[deps]\nok = \"v9\"\nbad = \"2.0\" # comment\n";
+        let toml_bad = Violation::new("bad").with_baseline_key(
+            crate::structured_path::matches_baseline_key("$.deps.*", "^v", &json!("2.0")),
+        );
+        let toml_edits = mk(Format::Toml).collect_edits(
+            &[toml_bad],
+            Path::new("Cargo.toml"),
+            toml_src,
+            Path::new("/r"),
+        );
+        assert_eq!(
+            toml_edits.len(),
+            1,
+            "only the violating TOML node is rewritten"
+        );
+        let (ts, te, tcontent, _) = edit_of(&toml_edits[0]);
+        let mut patched = toml_src.to_vec();
+        patched.splice(ts..te, tcontent.bytes());
+        assert_eq!(
+            String::from_utf8(patched).unwrap(),
+            "# header\n[deps]\nok = \"v9\"\nbad = \"v2.0\" # comment\n"
+        );
         // A wildcard match hits a COMPLIANT node (`ok: "v9"`, already `^v`) and a
         // VIOLATING one (`bad: "2.0"`). Only the violating node is rewritten -- the
         // compliant one is left alone (rewriting it would clobber `v9` -> `vv9`).
@@ -1341,6 +1461,128 @@ mod tests {
             2,
             "both non-compliant nodes are rewritten (fix-all fallback)"
         );
+    }
+
+    /// ROB-7: a YAML fix over many matches parsed the whole file once per
+    /// match to resolve its span (`remove_value` on 5,000 matches took 25 s),
+    /// and the engine re-parsed it once per edit to verify. Each is one parse
+    /// per file now, for `remove_value` and for `replace`, at the most matches
+    /// a fix takes.
+    #[test]
+    fn a_yaml_fix_over_many_matches_parses_the_file_once_to_resolve_and_once_to_verify() {
+        use alint_core::located_fix::{
+            LocatedEdit, LocatedOutcome, apply_file_edits, verify_parses,
+        };
+        const MATCHES: usize = crate::cross_file::MAX_EXTRACTED_VALUES;
+        let apply = |src: &str, edits: Vec<CollectedEdit>| {
+            assert_eq!(edits.len(), MATCHES);
+            let batch = edits
+                .into_iter()
+                .enumerate()
+                .map(|(violation_index, collected)| LocatedEdit {
+                    rule_index: 0,
+                    violation_index,
+                    sensitive: false,
+                    collected,
+                })
+                .collect();
+            let parses = verify_parses();
+            let (out, outcomes) = apply_file_edits(src.as_bytes(), batch, Applicability::Unsafe);
+            assert_eq!(verify_parses() - parses, 1, "one parse verifies the batch");
+            assert!(outcomes.iter().all(|(_, o)| *o == LocatedOutcome::Applied));
+            String::from_utf8(out).unwrap()
+        };
+
+        let src = "- y: 0\n  x: 1\n".repeat(MATCHES);
+        let remove = StructuredFixer::remove(
+            Format::Yaml,
+            jp("$[*].x"),
+            "$[*].x".into(),
+            Applicability::Unsafe,
+        );
+        let reads = structured_fix::yaml_span_reads();
+        let edits = remove.collect_edits(&[], Path::new("a.yaml"), src.as_bytes(), Path::new("/r"));
+        assert_eq!(
+            structured_fix::yaml_span_reads() - reads,
+            1,
+            "one parse resolves every span"
+        );
+        assert_eq!(apply(&src, edits), "- y: 0\n".repeat(MATCHES));
+
+        let src = "- x: '1.0'\n".repeat(MATCHES);
+        let replace = StructuredFixer::replace(
+            Format::Yaml,
+            jp("$[*].x"),
+            "$[*].x".into(),
+            regex::Regex::new("^").unwrap(),
+            "v".into(),
+            "^v".into(),
+            Applicability::Unsafe,
+        );
+        let reads = structured_fix::yaml_span_reads();
+        let edits =
+            replace.collect_edits(&[], Path::new("a.yaml"), src.as_bytes(), Path::new("/r"));
+        assert_eq!(
+            structured_fix::yaml_span_reads() - reads,
+            1,
+            "one parse resolves every span"
+        );
+        assert_eq!(apply(&src, edits), "- x: \"v1.0\"\n".repeat(MATCHES));
+    }
+
+    #[test]
+    fn strict_json_fixer_declines_jsonc_bom_and_invalid_utf8_and_sets_strict_verifier() {
+        let jsonc = b"{\n  // comment\n  \"a\": \"old\",\n}\n";
+        let bom = "\u{feff}{\"a\": \"old\"}\n".as_bytes();
+        let bad_utf8 = b"{\"a\": \"\xff\"}";
+        let valid = b"{\"a\": \"old\"}\n";
+
+        let set_strict = StructuredFixer::set(
+            Format::Json,
+            jp("$.a"),
+            "$.a".into(),
+            json!("new"),
+            Applicability::Safe,
+        )
+        .with_strict(true);
+        for rejected in [jsonc.as_slice(), bom, bad_utf8.as_slice()] {
+            assert_eq!(
+                set_strict
+                    .collect_edits(&[], Path::new("a.json"), rejected, Path::new("/r"))
+                    .len(),
+                0
+            );
+        }
+        let edits = set_strict.collect_edits(&[], Path::new("a.json"), valid, Path::new("/r"));
+        assert_eq!(edits.len(), 1);
+        assert!(matches!(
+            edits[0].verify,
+            EditVerifier::Structured {
+                format: Format::Json,
+                strict: true,
+                ..
+            }
+        ));
+
+        let rem_strict =
+            StructuredFixer::remove(Format::Json, jp("$.a"), "$.a".into(), Applicability::Unsafe)
+                .with_strict(true);
+        assert_eq!(
+            rem_strict
+                .collect_edits(&[], Path::new("a.json"), jsonc, Path::new("/r"))
+                .len(),
+            0
+        );
+        let rem_edits = rem_strict.collect_edits(&[], Path::new("a.json"), valid, Path::new("/r"));
+        assert_eq!(rem_edits.len(), 1);
+        assert!(matches!(
+            rem_edits[0].verify,
+            EditVerifier::Structured {
+                format: Format::Json,
+                strict: true,
+                ..
+            }
+        ));
     }
 
     #[test]

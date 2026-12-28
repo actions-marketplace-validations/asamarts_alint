@@ -55,7 +55,8 @@ use std::slice;
 
 use alint_core::{
     AnalysisFailureKind, Context, Error, Extract, ExtractSpec, Level, RelatedLocation, Result,
-    Rule, RuleSpec, Scope, Violation, extract_values, is_non_literal, unreadable_file_violation,
+    Rule, RuleSpec, Scope, Violation, extract_values_with_context, is_non_literal,
+    unreadable_file_violation,
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -138,20 +139,41 @@ struct ForbiddenEdgeSpec {
 }
 
 /// `require:` is either a bare string (`acyclic`) or a map
-/// (`{ forbidden_edges: [...] }`). A scalar and a map are
-/// structurally distinct, so an untagged enum decodes them
-/// unambiguously (the proven `cross_file_value_equals` `targets:`
-/// pattern - not the externally-tagged-enum-from-map trap
-/// `crate::extract` documents).
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(
-    untagged,
-    expecting = "a mode name (`acyclic`, `no_dangling`, or `no_orphans`), or a map of require options"
-)]
+/// (`{ forbidden_edges: [...] }`).
+// The schema describes it as an untagged enum; the decoder (`Deserialize`
+// below) picks the variant by the value's shape and takes a mode only as its
+// name.
+#[derive(Debug, schemars::JsonSchema)]
+#[serde(untagged)]
 #[schemars(rename = "FileGraphRequireSpec")]
 enum RequireSpec {
     Named(NamedRequire),
     Map(RequireMap),
+}
+
+/// What a `require:` that is neither a string nor a map holds.
+const REQUIRE_EXPECTING: &str =
+    "a mode name (`acyclic`, `no_dangling`, or `no_orphans`), or a map of require options";
+
+impl<'de> Deserialize<'de> for RequireSpec {
+    /// A string is a mode name and a map the map form, each decoded through
+    /// alint's checked decoder. A serde `untagged` enum would read the mode
+    /// name from serde's buffered copy of the value, which takes a one-entry
+    /// map (`{acyclic: ~}`) for `acyclic`.
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = alint_core::yaml::Value::deserialize(deserializer)?;
+        let decoded = if value.as_str().is_some() {
+            alint_core::yaml::from_value(value).map(Self::Named)
+        } else if value.as_mapping().is_some() {
+            alint_core::yaml::from_value(value).map(Self::Map)
+        } else {
+            return Err(D::Error::custom(REQUIRE_EXPECTING));
+        };
+        decoded.map_err(D::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -159,7 +181,7 @@ enum RequireSpec {
 #[schemars(rename = "FileGraphNamedRequire")]
 enum NamedRequire {
     Acyclic,
-    /// Every path-shaped reference must resolve to a path on disk.
+    /// Every path-shaped reference must resolve to a path in the walked tree.
     NoDangling,
     /// No node is unreferenced (bare form - no entry-point roots).
     NoOrphans,
@@ -271,7 +293,7 @@ enum Require {
     NoDangling,
     /// No node is unreferenced, except those matching a `roots` glob.
     NoOrphans {
-        roots: Option<Scope>,
+        roots: Option<Box<Scope>>,
     },
     ForbiddenEdges(Vec<ForbiddenPattern>),
     /// The `derive_target` output must embed the source's current
@@ -330,7 +352,7 @@ impl Rule for FileGraphRule {
         if !explicit && !implicit && !manifest_sensitive {
             return;
         }
-        for entry in ctx.index.files() {
+        for entry in self.nodes.candidate_files(ctx.index) {
             if !self.nodes.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -338,7 +360,7 @@ impl Rule for FileGraphRule {
             if explicit
                 && let EdgeSource::DeriveTarget { from, to } = &self.edges
                 && let Some(target) =
-                    alint_core::derive_target(from, to, &entry.path.to_string_lossy())
+                    alint_core::derive_target(from, to, &crate::slash(&entry.path))
             {
                 visit(&target);
             }
@@ -348,9 +370,9 @@ impl Rule for FileGraphRule {
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         // Stable node ordering → byte-identical violation output
         // (the snapshot discipline the parallel walker upholds).
-        let mut nodes: Vec<PathBuf> = ctx
-            .index
-            .files()
+        let mut nodes: Vec<PathBuf> = self
+            .nodes
+            .candidate_files(ctx.index)
             .filter(|e| self.nodes.matches(&e.path, ctx.index))
             .map(|e| e.path.to_path_buf())
             .collect();
@@ -360,7 +382,7 @@ impl Rule for FileGraphRule {
             Require::ForbiddenEdges(pats) => self.check_forbidden(ctx, &nodes, pats),
             Require::Acyclic => self.check_acyclic(ctx, &nodes),
             Require::NoDangling => self.check_no_dangling(ctx, &nodes),
-            Require::NoOrphans { roots } => self.check_no_orphans(ctx, &nodes, roots.as_ref()),
+            Require::NoOrphans { roots } => self.check_no_orphans(ctx, &nodes, roots.as_deref()),
             Require::Fresh { algo, marker } => self.check_fresh(ctx, &nodes, *algo, marker),
         })
     }
@@ -437,14 +459,12 @@ impl FileGraphRule {
     /// reference-integrity check, not a module resolver.
     fn check_no_dangling(&self, ctx: &Context<'_>, nodes: &[PathBuf]) -> Vec<Violation> {
         let mut out = Vec::new();
-        let dirs: HashSet<&Path> = ctx.index.dirs().map(|e| &*e.path).collect();
         for node in nodes {
             let mut targets = self.node_targets(ctx, node, &mut out);
             targets.sort_unstable();
             targets.dedup();
             for target in &targets {
-                let exists = ctx.index.contains_file(target) || dirs.contains(target.as_path());
-                if !exists {
+                if !ctx.index.contains_path(target) {
                     out.push(self.dangling_violation(node, target));
                 }
             }
@@ -501,7 +521,7 @@ impl FileGraphRule {
         out: &mut Vec<Violation>,
     ) -> Vec<PathBuf> {
         if let EdgeSource::DeriveTarget { from, to } = &self.edges {
-            let node_str = node.to_string_lossy();
+            let node_str = crate::slash(node);
             if let Some(target) = alint_core::derive_target(from, to, &node_str) {
                 return vec![target];
             }
@@ -523,8 +543,8 @@ impl FileGraphRule {
             return Vec::new();
         };
         let abs = ctx.root.join(node);
-        let text = match crate::io::read_capped(&abs) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        let bytes = match crate::io::read_capped(&abs) {
+            Ok(b) => b,
             Err(crate::io::ReadCapError::TooLarge(n)) => {
                 out.push(alint_core::too_large_file_violation(node, n));
                 return Vec::new();
@@ -538,7 +558,30 @@ impl FileGraphRule {
                 return Vec::new();
             }
         };
-        let refs = match extract_values(extract, &text) {
+        let strict_json = matches!(
+            extract,
+            Extract::Structured(s) if s.format == alint_core::Format::Json && s.strict
+        );
+        let text: std::borrow::Cow<'_, str> = if strict_json {
+            match std::str::from_utf8(&bytes) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(e) => {
+                    let mut finding = Violation::new(format!(
+                        "edge extraction failed: strict JSON requires valid UTF-8 ({e})"
+                    ))
+                    .with_path(node.to_path_buf())
+                    .as_analysis_failure(AnalysisFailureKind::ResourceParse);
+                    if extract.redacts_by_default() {
+                        finding.redact_message(&self.id);
+                    }
+                    out.push(finding);
+                    return Vec::new();
+                }
+            }
+        } else {
+            String::from_utf8_lossy(&bytes)
+        };
+        let refs = match extract_values_with_context(ctx, node, extract, &text) {
             Ok(v) => v,
             Err(e) => {
                 let mut finding = Violation::new(format!("edge extraction failed: {e}"))
@@ -597,7 +640,7 @@ impl FileGraphRule {
         };
         let mut out = Vec::new();
         for source in nodes {
-            let src_str = source.to_string_lossy();
+            let src_str = crate::slash(source);
             let Some(caps) = from.captures(&src_str) else {
                 continue; // not a codegen source this template covers
             };
@@ -609,16 +652,23 @@ impl FileGraphRule {
             // which the symlink-blind `normalize_confined` alone misses.
             // `file_graph` has no `allow_out_of_root` opt-in, so any escape
             // is denied.
-            let crate::pathsafe::Confined::In(target) =
-                crate::pathsafe::confine_read(Path::new(&target), ctx.root, false)
-            else {
-                out.push(Self::node_violation(
-                    source,
-                    &format!(
-                        "derives the out-of-repo freshness target {target:?} (escapes the repo root)"
-                    ),
-                ));
-                continue;
+            let target = match crate::pathsafe::confine_read(Path::new(&target), ctx.root, false) {
+                crate::pathsafe::Confined::In(target) => target,
+                crate::pathsafe::Confined::GitDirectory => {
+                    out.push(crate::pathsafe::git_directory_read_failure(Path::new(
+                        &target,
+                    )));
+                    continue;
+                }
+                crate::pathsafe::Confined::AllowedEscape(_) | crate::pathsafe::Confined::Denied => {
+                    out.push(Self::node_violation(
+                        source,
+                        &format!(
+                            "derives the out-of-repo freshness target {target:?} (escapes the repo root)"
+                        ),
+                    ));
+                    continue;
+                }
             };
 
             let src_bytes = match crate::io::read_capped(&ctx.root.join(source)) {
@@ -776,7 +826,7 @@ impl FileGraphRule {
         let target_text = crate::slash(target);
         let msg = self.message.clone().unwrap_or_else(|| {
             format!(
-                "{} references {target_text}, which does not resolve to any path on disk",
+                "{} references {target_text}, which does not resolve to any path (missing or ignored)",
                 crate::slash(src),
             )
         });
@@ -1033,10 +1083,9 @@ fn resolve_map_require(map: RequireMap, cfg: &impl Fn(String) -> Error) -> Resul
         let roots = if spec.roots.is_empty() {
             None
         } else {
-            Some(
-                Scope::from_patterns(&spec.roots)
-                    .map_err(|err| cfg(format!("invalid `no_orphans.roots` glob: {err}")))?,
-            )
+            Some(Box::new(Scope::from_patterns(&spec.roots).map_err(
+                |err| cfg(format!("invalid `no_orphans.roots` glob: {err}")),
+            )?))
         };
         return Ok(Require::NoOrphans { roots });
     }

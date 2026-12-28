@@ -5,8 +5,8 @@ features, and submit code.
 
 ## Quick links
 
-- **Bugs / unexpected behaviour**: open an [issue](https://github.com/asamarts/alint/issues/new/choose) using the bug-report template
-- **Feature ideas / new rule kinds**: open an issue with the feature-request template, or start a [Discussion](https://github.com/asamarts/alint/discussions) under "Ideas" if it's still half-formed
+- **Bugs / unexpected behaviour**: open an [issue](https://github.com/zeropier/alint/issues/new/choose) using the bug-report template
+- **Feature ideas / new rule kinds**: open an issue with the feature-request template, or start a [Discussion](https://github.com/zeropier/alint/discussions) under "Ideas" if it's still half-formed
 - **Help with a config**: open a Discussion under "Q&A" or an issue with the config-help template
 - **Security vulnerabilities**: see [`SECURITY.md`](SECURITY.md), do **not** file a public issue
 - **General chat / show-and-tell**: Discussions
@@ -46,13 +46,13 @@ same pattern: link to ≥3 production repos that would adopt it.
 ### Setup
 
 ```sh
-git clone https://github.com/asamarts/alint
+git clone https://github.com/zeropier/alint
 cd alint
 cargo test --workspace            # ~5s
 cargo run -p alint -- check       # dogfood: alint lints itself
 ```
 
-Rust 1.88+ required (the workspace MSRV: `[workspace.package].rust-version` in `Cargo.toml`; `rust-toolchain.toml` pins the `stable` channel for development).
+Rust 1.88+ required (the workspace MSRV: `[workspace.package].rust-version` in `Cargo.toml`; `rust-toolchain.toml` pins the `stable` channel for development). The MSRV rises only when a dependency or language feature needs it, to a stable release at least six months old, in a minor release or a security patch, with a CHANGELOG line (the policy in [`RELEASING.md`](RELEASING.md#release-version-policy)).
 
 ### Pre-push checklist
 
@@ -60,7 +60,8 @@ Rust 1.88+ required (the workspace MSRV: `[workspace.package].rust-version` in `
 against pushes to `main`:
 
 ```sh
-ci/scripts/preflight.sh   # fmt + clippy + test + docs + version-pins + dep-floors + dogfood
+ci/scripts/preflight.sh   # fmt + clippy + test + docs + docs-overlay + version-pins
+                          #   + v2-schema-id + dep-floors + secrets-inv + dogfood
 ```
 
 Under the hood it runs:
@@ -68,16 +69,69 @@ Under the hood it runs:
 ```sh
 ci/scripts/fmt.sh                          # cargo fmt --check
 ci/scripts/clippy.sh                       # cargo clippy --workspace --all-targets -- -D warnings
+                                           #   + cargo clippy -p alint-core --all-targets
+                                           #     --features yaml-reference -- -D warnings
 ci/scripts/test.sh                         # cargo test --workspace + bash CLI tests
-ci/scripts/docs.sh                         # cargo doc -D warnings + docs-export/gen-schema/gen-facts/gen-roadmap/gen-arch/gen-model --check + likec4 validate + gen-mermaid --check
+ci/scripts/docs.sh                         # cargo doc -D warnings + public-api-parser-gate
+                                           #   + docs-export/gen-schema/gen-facts/gen-categories/
+                                           #     gen-roadmap/gen-arch/gen-model --check
+                                           #   + check-version-pins.sh + check-v2-schema-id.sh
+                                           #   + likec4 validate + gen-mermaid --check
+                                           #   + strip-since tests + test-pin-docs-counts.sh
+ci/scripts/check-docs-overlay-since.py     # lines added since the latest v* tag in the pages
+                                           #   alint.org overlays from main sit in since-blocks
 ci/scripts/check-version-pins.sh           # README/SECURITY/docs/site install snippets + npm pin to workspace version
+ci/scripts/check-v2-schema-id.sh           # draft v2 schema $id matches gen_schema_v2 RELEASE + docs modelines
 ci/scripts/check-workspace-dep-floors.sh   # [workspace.dependencies] floors <= workspace.package.version
+ci/scripts/check-secrets-inventory.sh      # workflow secrets match documented inventory
 ci/scripts/dogfood.sh                      # cargo build --release + alint check on this repo
 ```
 
-Not in `preflight.sh` (slower; CI's `MSRV` job and the release preflight run
-it): `ci/scripts/msrv.sh` compiles the workspace with the exact toolchain named
-by `[workspace.package].rust-version`, so the MSRV is never hand-copied into CI.
+All preflight checks must pass before opening a PR. The wrapper falls through on
+failure (rather than fast-exiting on the first one) so a single run shows
+the full set of things to fix instead of fix-rerun-fix-rerun. Skip a
+specific check while debugging: `PREFLIGHT_SKIP=clippy bash ci/scripts/preflight.sh`.
+
+To wire preflight into a `git push` hook so an unformatted block bounces
+locally instead of consuming a CI minute:
+
+```sh
+git config core.hooksPath ci/githooks
+```
+
+Skip the hook for one push (e.g. WIP branch): `git push --no-verify`.
+
+If clippy gates seem aggressive, that's intentional. `-D warnings` plus
+pedantic clippy keeps the codebase quiet by default.
+
+Not in `preflight.sh`: the release preflight (`release.yml`) runs these as well, and CI runs
+all but the release-only ones. Each is slower, needs the network or a tool a laptop may lack, or
+checks a release. `ci/scripts/test-release-preflight-parity.sh` fails when the release preflight
+runs a script that is neither in `preflight.sh` nor in this list.
+
+- `ci/scripts/yaml-compare.sh`: the workspace's tests again, in YAML compare mode (ADR-0041),
+  which checks every decode against libyaml and saphyr. Run it when a change touches how alint
+  reads YAML (see [Testing requirements](#testing-requirements)).
+- `ci/scripts/msrv.sh`: compiles the workspace with the exact toolchain named by
+  `[workspace.package].rust-version`, so the MSRV is never hand-copied into CI.
+- `ci/scripts/shell-tests.sh`: every `ci/scripts/test-*.sh` harness, about 3 minutes. Run it when
+  you change a script under `ci/scripts/`.
+- `ci/scripts/build.sh`: `cargo build --workspace --locked`, which `test.sh` mostly covers.
+- `ci/scripts/deny.sh`, `ci/scripts/audit.sh` and `ci/scripts/npm-audit.sh`: the advisory gates
+  (RustSec and the VS Code extension's npm dependencies), which need the network (see
+  [Dependency advisories](#dependency-advisories)).
+- `ci/scripts/examples-validate.sh`: every `examples/*/.alint.yml` against the schema.
+- `ci/scripts/demo-drift.sh`: the README demo against the release binary.
+- `ci/scripts/packaging-check.sh` and `ci/scripts/test-npm-install.sh`: the installer, the npm
+  shim, the Dockerfile and the pre-commit hooks, and an install of the npm packages from a local
+  registry.
+- `ci/scripts/install-witforge.sh`, `ci/scripts/witforge-consumer.sh` and
+  `ci/scripts/test-witforge-consumer.sh`: the plugin contract, against a pinned witforge.
+- `ci/scripts/check-release-version.sh` and `ci/scripts/pin-release-toolchain.sh`: release only;
+  the tag must match the workspace version, and the release builds with a pinned toolchain.
+- `ci/scripts/yaml-memory-release.sh`: release only; decoding YAML, ayaml's peak heap must be
+  within 1.2x of libyaml's (ADR-0042). CI runs the same test against today's ratio in
+  `yaml-compare.sh`.
 
 ### Private native macOS validation
 
@@ -139,23 +193,6 @@ alint.org bump fails CI there.
 rule (`install-snippets-match-workspace-version` in `.alint.yml`), so any
 drift fails CI before publish.
 
-All seven must pass before opening a PR. The wrapper falls through on
-failure (rather than fast-exiting on the first one) so a single run shows
-the full set of things to fix instead of fix-rerun-fix-rerun. Skip a
-specific check while debugging: `PREFLIGHT_SKIP=clippy bash ci/scripts/preflight.sh`.
-
-To wire preflight into a `git push` hook so an unformatted block bounces
-locally instead of consuming a CI minute:
-
-```sh
-git config core.hooksPath ci/githooks
-```
-
-Skip the hook for one push (e.g. WIP branch): `git push --no-verify`.
-
-If clippy gates seem aggressive, that's intentional. `-D warnings` plus
-pedantic clippy keeps the codebase quiet by default.
-
 ### Editing the roadmap
 
 `docs/design/ROADMAP.md` is the canonical roadmap. The generated public
@@ -194,10 +231,12 @@ there before alint.org rebuilds.
 - `crates/alint-rules/`: rule kinds. Adding a rule kind starts here.
 - `crates/alint-dsl/`: config-file parser + `extends:` resolver.
 - `crates/alint-output/`: formatters (human/json/sarif/...).
+- `crates/alint-lsp/`: language server (`alint lsp`).
 - `crates/alint/`: the CLI binary.
 - `crates/alint-bench/`: synthetic-tree generator + criterion micro-benches.
 - `crates/alint-e2e/`: full end-to-end scenarios in `scenarios/check/<family>/`.
-- `crates/alint-testkit/`: proptest strategies + shared test fixtures.
+- `crates/alint-testkit/`: versioned policy-test document model, validating hermetic runner, and fixture utilities.
+- `crates/alint-witforge-consumer/`: generated WIT plugin-contract consumer.
 - `xtask/`: meta-tooling (bench-scale, docs-export, publish-benches).
 
 See [`docs/development/rule-authoring.md`](docs/development/rule-authoring.md)
@@ -216,12 +255,39 @@ Every new rule kind needs:
 For per-file rules, add the rule to the `S2` (`s2_content`) macro bench scenario
 if it's a content rule that fans out over `**/*.rs`.
 
+Tests create their repositories under the temporary directory, so `TMPDIR` must
+not point inside a Git work tree: a test that expects to run outside any
+repository would find that one and fail. Tests run `git` without the host's
+system or global configuration and walk without the global excludes file
+(`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL` and `XDG_CONFIG_HOME` on the command;
+`with_global_git_excludes(false)` on the walk), so what they set up does not
+depend on the machine's Git setup. The CLI's tests start every process, `alint`
+included, through `crates/alint/tests/hermetic.rs`, which also gives it an empty
+`HOME`. Follow the same pattern in a new test, unless it tests the global
+excludes file itself.
+
+A change to how alint reads YAML, or a bump of ayaml, also runs the workspace's
+tests in compare mode (ADR-0041), which checks every decode against libyaml and
+saphyr. CI's `YAML compare` job and the release preflight run it; locally:
+
+```sh
+ci/scripts/yaml-compare.sh   # ALINT_YAML_PARSER=compare + the yaml-reference feature
+```
+
+A difference it reports is either ayaml's to fix or a deviation to document in
+the differential harness's allowlist (`docs/design/yaml-parser.md`), which the
+owner approves; `ALINT_YAML_COMPARE_LOG=<file>` lists the differences it
+explained.
+
 ### PR conventions
 
 - Conventional Commits style: `feat(rules): add no_lockfile_drift`,
   `fix(engine): scope_filter must consult ctx.index`, `perf(core): #[inline] Scope::matches`
 - One logical change per PR. Refactors land separately from feature work.
 - The PR description goes in the body, not the title.
+- A squash merge writes the title and ` (#N)` as the commit subject on `main`, which must fit in
+  120 characters; the `Pull request title` check measures it. For a PR of one commit, the merge
+  writes that commit's subject instead, and the check measures that.
 
 ### Branch protection
 

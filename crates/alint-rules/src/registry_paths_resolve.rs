@@ -1,7 +1,7 @@
 //! `registry_paths_resolve` — a manifest file enumerates
-//! path-like entries; each must resolve to an on-disk artefact.
-//! Optional reverse "orphan" check: on-disk artefacts in a
-//! declared space that no entry references.
+//! path-like entries; each must resolve to a path in the walked tree.
+//! Optional reverse "orphan" check: walked paths in a declared
+//! space that no entry references.
 //!
 //! Cross-file: reads one manifest and resolves its entries
 //! against the engine `FileIndex` (O(1) per entry via the lazy
@@ -22,12 +22,13 @@
 //!   level: error
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use alint_core::{
     AnalysisFailureKind, Context, Error, Extract, ExtractSpec, Format, Level, RelatedLocation,
-    Result, Rule, RuleSpec, Scope, Violation, extract_values, is_non_literal,
+    Result, Rule, RuleSpec, Scope, Violation, extract_values_with_context, is_non_literal,
     unreadable_file_violation,
 };
 use regex::Regex;
@@ -42,14 +43,14 @@ enum Expect {
     Dir,
 }
 
-/// Enable the reverse-completeness check: on-disk artefacts under the `space`
-/// glob that no entry references. Findings use the rule's top-level `level`;
+/// Enable the reverse-completeness check: paths in the walked tree under the
+/// `space` glob that no entry references. Findings use the rule's top-level `level`;
 /// omit `orphans` to disable the reverse check.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "RegistryOrphansSpec")]
 #[serde(deny_unknown_fields)]
 struct OrphansSpec {
-    /// Glob of on-disk artefacts that should each be referenced.
+    /// Glob of walked paths that should each be referenced.
     space: String,
 }
 
@@ -74,8 +75,9 @@ struct Options {
     /// single literal path; a glob that matches nothing is a violation.
     #[serde(default)]
     entries_are_globs: bool,
-    /// Constrain the kind each entry must resolve to on disk: `any` (default),
-    /// `file`, or `dir`.
+    /// Constrain the kind each entry must resolve to: `any` (default), `file`,
+    /// or `dir`. Entries resolve against the walked tree, so a path an ignore
+    /// file or `ignore:` excludes does not resolve.
     #[serde(default)]
     expect: Expect,
     /// When an entry resolves to a directory, that directory must contain this
@@ -136,7 +138,7 @@ pub struct RegistryPathsResolveRule {
     expect: Expect,
     must_contain: Option<String>,
     exclude_extract: Option<Extract>,
-    orphans: Option<OrphansSpec>,
+    orphans: Option<(OrphansSpec, Scope)>,
     /// Permit reading a `source:` registry file that escapes the repo
     /// root - set post-build from the top-level `allow_out_of_root:`
     /// policy. (The declared *entries* stay confined regardless.)
@@ -192,18 +194,6 @@ impl Rule for RegistryPathsResolveRule {
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
 
-        // Directory existence: build the dir path-set once per
-        // eval (O(D)); per-entry lookups are then O(1), matching
-        // `contains_file`'s scaling so the rule stays index-fast.
-        let dir_set: HashSet<&Path> = if self.expect == Expect::Dir
-            || self.expect == Expect::Any
-            || self.must_contain.is_some()
-        {
-            ctx.index.dirs().map(|e| &*e.path).collect()
-        } else {
-            HashSet::new()
-        };
-
         for registry_rel in self.registry_files(ctx) {
             // Confine the (config-author-controlled) registry path before
             // reading it (the glob-source arm yields in-tree index paths,
@@ -213,8 +203,8 @@ impl Rule for RegistryPathsResolveRule {
                 continue;
             };
             let abs = ctx.root.join(&registry_rel);
-            let text = match crate::io::read_capped(&abs) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            let bytes = match crate::io::read_capped(&abs) {
+                Ok(b) => b,
                 Err(crate::io::ReadCapError::TooLarge(n)) => {
                     violations.push(alint_core::too_large_file_violation(&registry_rel, n));
                     continue;
@@ -228,23 +218,62 @@ impl Rule for RegistryPathsResolveRule {
                     continue;
                 }
             };
-
-            let (entries, skipped, non_strings) = match self.extract_entries(&text) {
-                Ok(v) => v,
-                Err(e) => {
-                    let mut finding = Violation::new(format!(
-                        "registry file {} could not be parsed for `extract`: {e}",
-                        registry_rel.display()
-                    ))
-                    .with_path(registry_rel.clone())
-                    .as_analysis_failure(AnalysisFailureKind::ResourceParse);
-                    if self.extract.redacts_by_default() {
-                        finding.redact_message(&self.id);
+            let strict_extract = matches!(
+                &self.extract,
+                Extract::Structured(s) if s.format == alint_core::Format::Json && s.strict
+            );
+            let strict_exclude = matches!(
+                self.exclude_extract.as_ref(),
+                Some(Extract::Structured(s)) if s.format == alint_core::Format::Json && s.strict
+            );
+            let text: std::borrow::Cow<'_, str> = if strict_extract || strict_exclude {
+                match std::str::from_utf8(&bytes) {
+                    Ok(s) => std::borrow::Cow::Borrowed(s),
+                    Err(e) => {
+                        let field = if strict_extract {
+                            "`extract`"
+                        } else {
+                            "`exclude_query`"
+                        };
+                        let mut finding = Violation::new(format!(
+                            "registry file {} could not be parsed for {field}: strict JSON requires valid UTF-8 ({e})",
+                            crate::slash(&registry_rel)
+                        ))
+                        .with_path(registry_rel.clone())
+                        .as_analysis_failure(AnalysisFailureKind::ResourceParse);
+                        if self.extract.redacts_by_default()
+                            || self
+                                .exclude_extract
+                                .as_ref()
+                                .is_some_and(Extract::redacts_by_default)
+                        {
+                            finding.redact_message(&self.id);
+                        }
+                        violations.push(finding);
+                        continue;
                     }
-                    violations.push(finding);
-                    continue;
                 }
+            } else {
+                String::from_utf8_lossy(&bytes)
             };
+
+            let (entries, skipped, non_strings) =
+                match self.extract_entries(ctx, &registry_rel, &text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let mut finding = Violation::new(format!(
+                            "registry file {} could not be parsed for `extract`: {e}",
+                            crate::slash(&registry_rel)
+                        ))
+                        .with_path(registry_rel.clone())
+                        .as_analysis_failure(AnalysisFailureKind::ResourceParse);
+                        if self.extract.redacts_by_default() {
+                            finding.redact_message(&self.id);
+                        }
+                        violations.push(finding);
+                        continue;
+                    }
+                };
             if let Some(mut violation) =
                 crate::non_string_extract_violation(&registry_rel, "registry extract", &non_strings)
             {
@@ -259,12 +288,12 @@ impl Rule for RegistryPathsResolveRule {
             }
             self.note_skipped(&registry_rel, &skipped, &mut violations);
 
-            let excluded = match self.excluded_entries(&text) {
+            let excluded = match self.excluded_entries(ctx, &registry_rel, &text) {
                 Ok(values) => values,
                 Err(e) => {
                     let mut finding = Violation::new(format!(
                         "registry file {} could not be parsed for `exclude_query`: {e}",
-                        registry_rel.display()
+                        crate::slash(&registry_rel)
                     ))
                     .with_path(registry_rel.clone())
                     .as_analysis_failure(AnalysisFailureKind::ResourceParse);
@@ -307,7 +336,11 @@ impl Rule for RegistryPathsResolveRule {
                 else {
                     // An absolute / root-escaping declared path can never
                     // resolve to an in-tree path.
-                    violations.push(self.violation(&registry_rel, entry, "escapes the repo root"));
+                    violations.push(self.violation(
+                        &registry_rel,
+                        entry,
+                        &Reason::new("escapes the repo root"),
+                    ));
                     continue;
                 };
                 if self.entries_are_globs {
@@ -318,7 +351,10 @@ impl Rule for RegistryPathsResolveRule {
                         violations.push(self.violation(
                             &registry_rel,
                             entry,
-                            "matched no path on disk",
+                            &Reason::reworded(
+                                "matched no path (missing or ignored)",
+                                "matched no path on disk",
+                            ),
                         ));
                     } else {
                         covered.extend(matches);
@@ -326,7 +362,7 @@ impl Rule for RegistryPathsResolveRule {
                     continue;
                 }
                 covered.push(resolved.clone());
-                if let Some(reason) = self.existence_problem(ctx, &resolved, &dir_set) {
+                if let Some(reason) = self.existence_problem(ctx, &resolved) {
                     violations.push(
                         self.violation(&registry_rel, entry, &reason)
                             .with_related_location(RelatedLocation::new(
@@ -342,9 +378,9 @@ impl Rule for RegistryPathsResolveRule {
             // `must_contain`, etc.).
             if self.entries_are_globs {
                 for p in &covered {
-                    if let Some(reason) = self.existence_problem(ctx, p, &dir_set) {
+                    if let Some(reason) = self.existence_problem(ctx, p) {
                         violations.push(
-                            self.violation(&registry_rel, &p.display().to_string(), &reason)
+                            self.violation(&registry_rel, &crate::slash(p), &reason)
                                 .with_related_location(RelatedLocation::new(p, "resolved target")),
                         );
                     }
@@ -364,9 +400,8 @@ impl RegistryPathsResolveRule {
     fn registry_files(&self, ctx: &Context<'_>) -> Vec<PathBuf> {
         match &self.registry_scope {
             None => vec![PathBuf::from(&self.source)],
-            Some(scope) => ctx
-                .index
-                .files()
+            Some(scope) => scope
+                .candidate_files(ctx.index)
                 .filter(|e| scope.matches(&e.path, ctx.index))
                 .map(|e| e.path.to_path_buf())
                 .collect(),
@@ -384,8 +419,13 @@ impl RegistryPathsResolveRule {
         }
     }
 
-    fn extract_entries(&self, text: &str) -> std::result::Result<RegistryEntries, String> {
-        let raw = extract_values(&self.extract, text)?;
+    fn extract_entries(
+        &self,
+        ctx: &Context<'_>,
+        registry_rel: &Path,
+        text: &str,
+    ) -> std::result::Result<RegistryEntries, String> {
+        let raw = extract_values_with_context(ctx, registry_rel, &self.extract, text)?;
         // Non-literal (computed/interpolated) entries can't be
         // statically resolved; they're surfaced as notes, not failed.
         let (skipped, kept): (Vec<String>, Vec<String>) =
@@ -395,15 +435,17 @@ impl RegistryPathsResolveRule {
 
     fn excluded_entries(
         &self,
+        ctx: &Context<'_>,
+        registry_rel: &Path,
         text: &str,
     ) -> std::result::Result<alint_core::ExtractedValues, String> {
         let Some(extract) = &self.exclude_extract else {
             return Ok(alint_core::ExtractedValues::default());
         };
-        extract_values(extract, text)
+        extract_values_with_context(ctx, registry_rel, extract, text)
     }
 
-    /// Reverse-completeness: on-disk artefacts under `orphans.space`
+    /// Reverse-completeness: walked paths under `orphans.space`
     /// that no (post-expansion) entry covered.
     fn check_orphans(
         &self,
@@ -412,10 +454,7 @@ impl RegistryPathsResolveRule {
         covered: &[PathBuf],
         out: &mut Vec<Violation>,
     ) {
-        let Some(orph) = &self.orphans else {
-            return;
-        };
-        let Ok(space) = Scope::from_patterns(std::slice::from_ref(&orph.space)) else {
+        let Some((orph, space)) = &self.orphans else {
             return;
         };
         // `space` describes artefacts, not only files. Cargo workspaces, for
@@ -426,14 +465,9 @@ impl RegistryPathsResolveRule {
         // Ordered collection keeps findings deterministic even though the
         // file index's internal representation is not part of this contract.
         let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in ctx
-            .index
-            .files()
-            .map(|entry| &entry.path)
-            .chain(ctx.index.dirs().map(|entry| &entry.path))
-        {
-            if space.matches(path, ctx.index) {
-                candidates.insert(path.to_path_buf());
+        for entry in space.candidates(ctx.index) {
+            if space.matches(&entry.path, ctx.index) {
+                candidates.insert(entry.path.to_path_buf());
             }
         }
         for candidate in candidates {
@@ -443,9 +477,9 @@ impl RegistryPathsResolveRule {
             if !is_covered {
                 let mut finding = Violation::new(format!(
                     "{} is under `{}` but no entry in {} references it",
-                    candidate.display(),
+                    crate::slash(&candidate),
                     orph.space,
-                    registry_rel.display(),
+                    crate::slash(registry_rel),
                 ))
                 .with_path(candidate);
                 self.redact_extracted(
@@ -474,54 +508,68 @@ impl RegistryPathsResolveRule {
     }
 
     fn glob_matches(ctx: &Context<'_>, pattern: &Path) -> Vec<PathBuf> {
-        let pat = pattern.to_string_lossy().into_owned();
+        let pat = crate::slash(pattern);
         let Ok(scope) = Scope::from_patterns(&[pat]) else {
             return Vec::new();
         };
-        ctx.index
-            .files()
+        scope
+            .candidates(ctx.index)
             .filter(|e| scope.matches(&e.path, ctx.index))
             .map(|e| e.path.to_path_buf())
-            .chain(
-                ctx.index
-                    .dirs()
-                    .filter(|e| scope.matches(&e.path, ctx.index))
-                    .map(|e| e.path.to_path_buf()),
-            )
             .collect()
     }
 
-    /// `None` => the resolved path is fine. `Some(reason)` => a
-    /// violation message fragment.
-    fn existence_problem(
-        &self,
-        ctx: &Context<'_>,
-        path: &Path,
-        dir_set: &HashSet<&Path>,
-    ) -> Option<String> {
+    /// `None` => the resolved path is fine. `Some(reason)` => why the
+    /// entry is a violation.
+    fn existence_problem(&self, ctx: &Context<'_>, path: &Path) -> Option<Reason> {
         let is_file = ctx.index.contains_file(path);
-        let is_dir = dir_set.contains(path);
+        let is_dir = (self.expect == Expect::Dir
+            || self.expect == Expect::Any
+            || self.must_contain.is_some())
+            && ctx.index.contains_dir(path);
         match self.expect {
             Expect::File => {
                 if !is_file {
-                    return Some("does not resolve to a file on disk".into());
+                    return Some(Reason::reworded(
+                        if ctx.index.contains_dir(path) {
+                            "resolves to a directory, not a file"
+                        } else {
+                            "does not resolve to a file (missing or ignored)"
+                        },
+                        "does not resolve to a file on disk",
+                    ));
                 }
             }
             Expect::Dir => {
                 if !is_dir {
-                    return Some("does not resolve to a directory on disk".into());
+                    return Some(Reason::reworded(
+                        if is_file {
+                            "resolves to a file, not a directory"
+                        } else {
+                            "does not resolve to a directory (missing or ignored)"
+                        },
+                        "does not resolve to a directory on disk",
+                    ));
                 }
             }
             Expect::Any => {
                 if !is_file && !is_dir {
-                    return Some("does not resolve to any path on disk".into());
+                    return Some(Reason::reworded(
+                        "does not resolve to any path (missing or ignored)",
+                        "does not resolve to any path on disk",
+                    ));
                 }
             }
         }
         if let Some(mc) = &self.must_contain {
             // Only meaningful when the entry is a directory.
             if is_dir && !ctx.index.contains_file(&path.join(mc)) {
-                return Some(format!("resolves to a directory missing `{mc}`"));
+                return Some(Reason {
+                    shown: Cow::Owned(format!(
+                        "resolves to a directory without `{mc}` (missing or ignored)"
+                    )),
+                    key: Cow::Owned(format!("resolves to a directory missing `{mc}`")),
+                });
             }
         }
         None
@@ -551,10 +599,14 @@ impl RegistryPathsResolveRule {
                 out.push(
                     Violation::new(format!(
                         "registry source {} escapes the repo root",
-                        rel.display()
+                        crate::slash(&rel)
                     ))
                     .with_path(rel),
                 );
+                None
+            }
+            crate::pathsafe::Confined::GitDirectory => {
+                out.push(crate::pathsafe::git_directory_read_failure(&rel));
                 None
             }
         }
@@ -568,7 +620,7 @@ impl RegistryPathsResolveRule {
             let mut finding = Violation::new(format!(
                 "registry {}: skipped non-literal entry {entry:?} \
                  (cannot statically resolve an interpolated/computed path)",
-                registry.display()
+                crate::slash(registry)
             ))
             .with_path(registry.to_path_buf())
             .as_note();
@@ -583,22 +635,23 @@ impl RegistryPathsResolveRule {
         }
     }
 
-    fn violation(&self, registry: &Path, entry: &str, reason: &str) -> Violation {
+    fn violation(&self, registry: &Path, entry: &str, reason: &Reason) -> Violation {
+        let reg_slash = crate::slash(registry);
         let msg = self
             .message
             .clone()
-            .unwrap_or_else(|| format!("{}: entry {entry:?} {reason}", registry.display()));
+            .unwrap_or_else(|| format!("{reg_slash}: entry {entry:?} {}", reason.shown));
         let mut finding = Violation::new(msg)
             .with_path(registry.to_path_buf())
             .with_baseline_key(format!(
-                "entry\u{0}{}\u{0}{entry}\u{0}{reason}",
-                crate::slash(registry)
+                "entry\u{0}{reg_slash}\u{0}{entry}\u{0}{}",
+                reason.key
             ));
         self.redact_extracted(
             &mut finding,
             registry,
             &self.extract,
-            reason,
+            &reason.key,
             std::iter::once(entry),
         );
         finding
@@ -620,6 +673,35 @@ impl RegistryPathsResolveRule {
             crate::slash(source)
         );
         finding.redact_evidence(&self.id, &locator, evidence);
+    }
+}
+
+/// Why a declared entry is a violation.
+struct Reason {
+    /// The wording in the message.
+    shown: Cow<'static, str>,
+    /// The wording the baseline key and the redaction locator use.
+    key: Cow<'static, str>,
+}
+
+impl Reason {
+    fn new(text: impl Into<Cow<'static, str>>) -> Self {
+        let text = text.into();
+        Self {
+            shown: text.clone(),
+            key: text,
+        }
+    }
+
+    /// A reason whose message wording changed after alint 0.22. `key` is the
+    /// old wording, so findings accepted into a baseline before keep their
+    /// keys. (The old "on disk" was wrong: the walk leaves out what an ignore
+    /// file or `ignore:` excludes.)
+    const fn reworded(shown: &'static str, key: &'static str) -> Self {
+        Self {
+            shown: Cow::Borrowed(shown),
+            key: Cow::Borrowed(key),
+        }
     }
 }
 
@@ -698,6 +780,9 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
     // `literal_glob_path` resolves escapes, so a `source` rendered from a
     // directory literally named `a\b` (`a\\b`) reads that file.
     let literal_source = alint_core::template::literal_glob_path(&opts.source);
+    if let Some(source) = &literal_source {
+        crate::pathsafe::reject_git_directory_read(&spec.id, "source", Path::new(source))?;
+    }
     let is_glob = literal_source.is_none();
     let registry_scope = if is_glob {
         Some(
@@ -718,12 +803,22 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
     let exclude_extract = opts
         .exclude_query
         .map(|query| {
-            let format = match &extract {
-                Extract::Structured(extract) => extract.format,
-                _ => Format::Toml,
+            let (format, strict) = match &extract {
+                Extract::Structured(extract) => (extract.format, extract.strict),
+                _ => (Format::Toml, false),
             };
-            Extract::structured(format, query)
+            Extract::structured_strict(format, query, strict)
                 .map_err(|e| Error::rule_config(&spec.id, format!("invalid `exclude_query`: {e}")))
+        })
+        .transpose()?;
+
+    let orphans = opts
+        .orphans
+        .map(|orph| -> Result<(OrphansSpec, Scope)> {
+            let scope = Scope::from_patterns(std::slice::from_ref(&orph.space)).map_err(|e| {
+                Error::rule_config(&spec.id, format!("invalid `orphans.space` glob: {e}"))
+            })?;
+            Ok((orph, scope))
         })
         .transpose()?;
 
@@ -740,7 +835,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         expect: opts.expect,
         must_contain: opts.must_contain,
         exclude_extract,
-        orphans: opts.orphans,
+        orphans,
         allow_out_of_root: false,
     }))
 }
@@ -771,11 +866,11 @@ mod tests {
     fn rule(opts: Options) -> RegistryPathsResolveRule {
         let extract = opts.extract.resolve().expect("test extract valid");
         let exclude_extract = opts.exclude_query.map(|query| {
-            let format = match &extract {
-                Extract::Structured(extract) => extract.format,
-                _ => Format::Toml,
+            let (format, strict) = match &extract {
+                Extract::Structured(extract) => (extract.format, extract.strict),
+                _ => (Format::Toml, false),
             };
-            Extract::structured(format, query).expect("test exclude query valid")
+            Extract::structured_strict(format, query, strict).expect("test exclude query valid")
         });
         RegistryPathsResolveRule {
             id: "t".into(),
@@ -790,7 +885,11 @@ mod tests {
             expect: opts.expect,
             must_contain: opts.must_contain,
             exclude_extract,
-            orphans: opts.orphans,
+            orphans: opts.orphans.map(|orph| {
+                let scope = Scope::from_patterns(std::slice::from_ref(&orph.space))
+                    .expect("test orphans.space valid");
+                (orph, scope)
+            }),
             allow_out_of_root: false,
         }
     }
@@ -809,18 +908,7 @@ mod tests {
     }
 
     fn eval(r: &RegistryPathsResolveRule, root: &Path, idx: &FileIndex) -> Vec<Violation> {
-        let ctx = Context {
-            root,
-            index: idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(root, idx);
         r.evaluate(&ctx).unwrap()
     }
 
@@ -897,6 +985,96 @@ mod tests {
         assert!(findings[0].message.contains("matched no path"));
         assert_eq!(findings[0].related_locations, Vec::new());
         assert_eq!(findings[0].related_locations_omitted, 0);
+    }
+
+    #[test]
+    fn reworded_reasons_keep_their_0_22_baseline_keys() {
+        // The walk leaves out ignored paths, so the message no longer says
+        // "on disk"; the baseline key keeps that wording so that findings
+        // accepted under 0.22 still match.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("MANIFEST"), "src/b.rs\n").unwrap();
+        let idx = index(&["MANIFEST"], &[]);
+        for (expect, kind) in [
+            (Expect::Any, "any path"),
+            (Expect::File, "a file"),
+            (Expect::Dir, "a directory"),
+        ] {
+            let mut options = opts("MANIFEST", Extract::Lines(LinesOpts::default()));
+            options.expect = expect;
+            let findings = eval(&rule(options), dir.path(), &idx);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(
+                findings[0].message,
+                format!(
+                    "MANIFEST: entry \"src/b.rs\" does not resolve to {kind} (missing or ignored)"
+                )
+            );
+            assert_eq!(
+                findings[0].baseline_key.as_deref(),
+                Some(
+                    format!("entry\0MANIFEST\0src/b.rs\0does not resolve to {kind} on disk")
+                        .as_str()
+                )
+            );
+        }
+        let mut options = opts("MANIFEST", Extract::Lines(LinesOpts::default()));
+        options.entries_are_globs = true;
+        let findings = eval(&rule(options), dir.path(), &idx);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(
+            findings[0].message,
+            "MANIFEST: entry \"src/b.rs\" matched no path (missing or ignored)"
+        );
+        assert_eq!(
+            findings[0].baseline_key.as_deref(),
+            Some("entry\0MANIFEST\0src/b.rs\0matched no path on disk")
+        );
+
+        // An entry of the other kind says so; its key is the 0.22 one.
+        std::fs::write(dir.path().join("MANIFEST"), "src/lib.rs\nsrc\n").unwrap();
+        let idx = index(&["MANIFEST", "src/lib.rs"], &["src"]);
+        for (expect, entry, shown, key) in [
+            (
+                Expect::Dir,
+                "src/lib.rs",
+                "resolves to a file, not a directory",
+                "does not resolve to a directory on disk",
+            ),
+            (
+                Expect::File,
+                "src",
+                "resolves to a directory, not a file",
+                "does not resolve to a file on disk",
+            ),
+        ] {
+            let mut options = opts("MANIFEST", Extract::Lines(LinesOpts::default()));
+            options.expect = expect;
+            let findings = eval(&rule(options), dir.path(), &idx);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(
+                findings[0].message,
+                format!("MANIFEST: entry \"{entry}\" {shown}")
+            );
+            assert_eq!(
+                findings[0].baseline_key.as_deref(),
+                Some(format!("entry\0MANIFEST\0{entry}\0{key}").as_str())
+            );
+        }
+        std::fs::write(dir.path().join("MANIFEST"), "src\n").unwrap();
+        let mut options = opts("MANIFEST", Extract::Lines(LinesOpts::default()));
+        options.must_contain = Some("Cargo.toml".to_string());
+        let findings = eval(&rule(options), dir.path(), &idx);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(
+            findings[0].message,
+            "MANIFEST: entry \"src\" resolves to a directory without `Cargo.toml` (missing or \
+             ignored)"
+        );
+        assert_eq!(
+            findings[0].baseline_key.as_deref(),
+            Some("entry\0MANIFEST\0src\0resolves to a directory missing `Cargo.toml`")
+        );
     }
 
     #[test]
@@ -1085,5 +1263,20 @@ mod tests {
         // `b` is excluded, so its absence must not fail; `a` exists.
         let idx = index(&["Cargo.toml"], &["a"]);
         assert!(eval(&r, dir.path(), &idx).is_empty());
+    }
+
+    #[test]
+    fn build_rejects_invalid_orphans_space_glob() {
+        let spec = crate::test_support::spec_yaml(
+            "id: t\nkind: registry_paths_resolve\nsource: Cargo.toml\n\
+             extract: { toml: \"$.workspace.members[*]\" }\n\
+             orphans: { space: \"crates/[unclosed\" }\nlevel: error\n",
+        );
+        assert!(
+            build(&spec)
+                .unwrap_err()
+                .to_string()
+                .contains("orphans.space")
+        );
     }
 }

@@ -1,0 +1,206 @@
+# Test fixture: every rule kind that only a `version: 2` config may use (the
+# `constraint` kind, in each of its families, over each source shape a plan
+# can read: a selector, a join, a union, a membership list, a `set` against
+# a relation and an inline input), beside `all_kinds.yaml`, which has every
+# other kind. The checks that cover every registered kind read both (ADR-0012;
+# design `v0.23/selectors-and-constraints.md` section 11), `explain`'s plan
+# among them.
+version: 2
+
+selectors:
+  manifests:
+    paths: "packages/*/package.json"
+  catalogs:
+    paths: "locales/messages.json"
+
+relations:
+  names:
+    from: manifests
+    read: { json: "$.name" }
+    fields: { name: value, manifest: path }
+  ranges:
+    from: manifests
+    entries:
+      format: json
+      at: ["$.dependencies", "$.devDependencies"]
+    fields: { field: entry.parent, dependency: entry.key, range: entry.value }
+  messages:
+    from: catalogs
+    entries: { format: json, at: ["$.en", "$.de", "$.pseudo"] }
+    fields: { locale: entry.parent, message: entry.key }
+  versions:
+    from: manifests
+    read: { json: "$.engines.node" }
+    fields: { manifest: path, node: value }
+  pins:
+    join: { left: versions, right: names, on: { manifest: manifest }, unique: right }
+    fields: { node: left.node, name: right.name }
+  node-pins:
+    union:
+      - from: { paths: .nvmrc }
+        read: { regex: "^v?(.+)$" }
+      - from: manifests
+        read: { json: "$.engines.node" }
+        optional: true
+    fields: { source: path, node: value }
+    transform: { node: [trim] }
+  external-ranges:
+    from: manifests
+    entries: { format: json, at: "$.dependencies" }
+    fields: { manifest: path, dependency: entry.key, range: entry.value }
+    where:
+      dependency: { not_in: ["@types/node", { relation: names, field: name }] }
+  releases:
+    from: { paths: "releases.json" }
+    records: { format: json, at: "$.releases[*]" }
+    fields:
+      package: "record: $.package"
+      version: "record: $.version"
+      min_version: "record: $.min_version"
+      range: "record: $.range"
+
+rules:
+  - id: names-unique
+    kind: constraint
+    input: names
+    assert:
+      unique: { key: [name] }
+    level: error
+    message: "the name {{row.name}} is used twice"
+    policy_url: "https://example.com/policies/names"
+
+  - id: one-range-per-dependency
+    kind: constraint
+    input: ranges
+    assert:
+      unique: { key: [dependency], determines: [range] }
+    level: warning
+
+  - id: one-range-per-field
+    kind: constraint
+    input: ranges
+    assert:
+      equal: { field: range, group_by: dependency }
+    level: info
+
+  - id: node-matches-the-root
+    kind: constraint
+    input: versions
+    assert:
+      equal:
+        field: node
+        to: { row: { manifest: packages/root/package.json } }
+    level: warning
+
+  - id: node-matches-the-name
+    kind: constraint
+    input: pins
+    assert:
+      equal: { field: node, to: { field: name } }
+    level: off
+
+  - id: locales-match-english
+    kind: constraint
+    input: messages
+    assert:
+      set:
+        field: message
+        group_by: locale
+        equal_to: { group: en }
+    level: error
+
+  - id: locales-within-english
+    kind: constraint
+    input: messages
+    assert:
+      set:
+        field: message
+        group_by: locale
+        subset_of: { group: en }
+    level: warning
+
+  - id: locales-apart-from-pseudo
+    kind: constraint
+    input: messages
+    assert:
+      set:
+        field: message
+        group_by: locale
+        disjoint_from: { group: pseudo }
+    level: info
+    sensitive: false
+
+  - id: one-node-pin
+    kind: constraint
+    input: node-pins
+    assert:
+      equal:
+        field: node
+        to: { row: { source: .nvmrc } }
+    level: warning
+
+  - id: external-ranges-agree
+    kind: constraint
+    input: external-ranges
+    assert:
+      unique: { key: [dependency], determines: [range] }
+    level: info
+
+  - id: manifests-name-workspaces
+    kind: constraint
+    input: versions
+    assert:
+      set:
+        field: manifest
+        subset_of: { relation: names, field: manifest }
+    level: info
+
+  - id: inline-input
+    kind: constraint
+    input:
+      from: { paths: "apps/*/package.json" }
+      read: { json: "$.name" }
+      fields: { name: value }
+    assert:
+      unique: { key: [name] }
+    level: error
+    when: "true"
+
+  - id: release-packages-exist
+    kind: constraint
+    input: releases
+    assert:
+      reference:
+        fields: [package]
+        to: { relation: names, fields: [name] }
+    level: error
+
+  - id: at-least-one-release-per-package
+    kind: constraint
+    input: releases
+    assert:
+      count:
+        group_by: [package]
+        min: 1
+    level: warning
+
+  - id: release-version-at-least-min
+    kind: constraint
+    input: releases
+    assert:
+      compare:
+        field: version
+        op: ge
+        to: { field: min_version }
+        order: semver
+    level: error
+
+  - id: release-version-satisfies-range
+    kind: constraint
+    input: releases
+    assert:
+      satisfies:
+        version: version
+        range: range
+        dialect: node
+    level: error

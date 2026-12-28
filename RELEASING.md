@@ -15,11 +15,15 @@ points are explicit.
    The script edits `Cargo.toml [workspace.package].version`, the private
    `ALINT_BAKED_VERSION` in `action.yml`, every workspace-version-coupled
    install snippet (README, SECURITY, and the installation, Docker, and
-   pre-commit guides), the npm and Zed manifests, and the npm README. It also
+   pre-commit guides), the npm and Zed manifests, the Zed lockfile's own
+   `alint-zed` entry, and the npm README. It also
    inserts a CHANGELOG stub, refreshes `Cargo.lock` via
    `cargo metadata --offline` (so the workspace internal-crate
-   version entries in the lockfile track the bump), and regenerates the
-   version-bearing `facts.json` discovery contract.
+   version entries in the lockfile track the bump), regenerates the
+   version-bearing `facts.json` discovery contract, and when the draft
+   `schemas/v2/config.json` body changed since the previous release tag,
+   advances `xtask/src/gen_schema_v2.rs::RELEASE`, its unit test, both v2
+   schema YAML modelines, and regenerates `schemas/v2/config.json` (#570).
 
    The baked Action value is deliberately separate from the public `version`
    input's empty default. This lets an explicit `with: version:` override every
@@ -33,7 +37,9 @@ points are explicit.
      same-major release. The script advances every floor automatically when
      Cargo's caret compatibility line changes (every pre-1.0 minor and every
      major); otherwise bump a floor by hand only when an inter-crate API break
-     requires it. Preflight asserts each floor is
+     requires it, or when a crate in this release calls an API that its
+     floor version of a sibling lacks (Cargo could otherwise pair the new
+     crate with the old sibling). Preflight asserts each floor is
      `<= workspace.package.version` via
      `ci/scripts/check-workspace-dep-floors.sh`; an over-pinned floor would
      publish-fail, so the check catches it before push.
@@ -46,11 +52,13 @@ points are explicit.
 
 2. **Update CHANGELOG.md.**
 
-   Move entries from `## [Unreleased]` to a new `## [<x.y.z>], YYYY-MM-DD`
+   Move entries from `## [Unreleased]` to a new `## [<x.y.z>] - YYYY-MM-DD`
    section. Add a one-paragraph summary at the top of the new section
-   capturing the headline change. Keep the per-section shape (`### Added /
-   Changed / Fixed / Removed / Deprecated / Security`) used throughout
-   the file.
+   capturing the headline change. Keep the section order 0.18.0 onward
+   uses: `### Upgrading from <previous minor>` first when a release needs
+   one, then `### Security` when present, then `### Added`, `### Changed`,
+   `### Performance`, and `### Fixed`, with `### Deprecated` and `### Removed`
+   when a release needs them. Each heading appears once per release.
 
 3. **Verify locally.**
 
@@ -59,9 +67,34 @@ points are explicit.
    ```
 
    Runs the full preflight bundle: fmt + clippy + test + doc +
-   version-pins + dep-floors + dogfood. The
-   `release.yml` `preflight` job runs the same gates remotely; this
-   is the pre-push sanity gate.
+   docs-overlay + version-pins + v2-schema-id + dep-floors + secrets-inv +
+   dogfood. The
+   `release.yml` `preflight` job runs the same gates remotely, and
+   more: the slower, network-bound and release-only ones, such as
+   YAML compare mode (`ci/scripts/yaml-compare.sh`), the MSRV build
+   and the shell tests, which CONTRIBUTING.md's "Not in
+   `preflight.sh`" list names. This is the pre-push sanity gate; run
+   a listed script locally when a change touches what it checks.
+
+   Also run `ci/scripts/yaml-memory-release.sh` before tagging. The
+   release workflow runs it only after the tag is pushed, and fails the
+   release when ayaml's peak heap is over 1.2x libyaml's on any of the
+   memory test's shapes (ADR-0042, ADR-0044).
+
+   For a patch release (`x.y.z` with `z > 0`), also run
+   `ci/scripts/check-patch-compat.sh <every earlier x.y.z>` (for example
+   `0.21.0 0.21.1` before `0.21.2`; it needs network access) after the
+   version bump, as it refuses a version that is not earlier than the
+   workspace's. It extracts the crates under `$TMPDIR` (default `/tmp`; point
+   it at a disk-backed directory where `/tmp` is memory) and builds in
+   `target/patch-compat` unless `CARGO_TARGET_DIR` is set.
+   crates.io
+   resolves an earlier release's `^x.y.z` sibling requirements to this
+   release's libraries, so `cargo install alint --version <earlier>` builds
+   that CLI against them. The script compiles the previous `alint`, `alint-lsp` and
+   `alint-testkit` that way. A failure means a public API they call
+   changed: keep the old form as a `#[deprecated]` shim instead of shipping
+   the break.
 
    Recurrence guards bundled into `test` / `dep-floors` (plus the MSRV leg):
    - README-count claims (rule kinds, families, bundled rulesets,
@@ -95,31 +128,52 @@ points are explicit.
    gh workflow run corpus-replay.yml --ref main -f compare_ref=v<previous>
    ```
 
-   It replays the 110-repository case-study corpus with both binaries on the
+   It replays the case-study corpus (every repository in
+   `docs/design/v0.12/corpus/pins.tsv`) with both binaries on the
    canonical bench host and lists every repository whose findings changed.
    Each difference must be explained by a CHANGELOG entry, and a crash
-   blocks the release. The replay binary is built with
-   `alint-rules/shadow-ir`, so it also runs R4's shadow implementation; any
-   shadow difference blocks the release.
+   blocks the release.
 
-4. **Commit and tag.**
+4. **Commit, merge, and tag.**
+
+   `main` is protected by a repository ruleset that requires the `Summary`
+   check, so the bump lands through a pull request, and the tag goes on the
+   commit that lands on `main`:
 
    ```sh
-   git add Cargo.toml Cargo.lock facts.json action.yml README.md SECURITY.md CHANGELOG.md \
-     npm/package.json npm/README.md editors/zed/Cargo.toml \
-     editors/zed/extension.toml docs/site/getting-started/installation.md \
+   git switch -c release/v<x.y.z>
+   git add Cargo.toml Cargo.lock facts.json roadmap.json action.yml README.md SECURITY.md CHANGELOG.md \
+     docs/design/ROADMAP.md npm/package.json npm/README.md editors/zed/Cargo.toml \
+     editors/zed/Cargo.lock editors/zed/extension.toml \
+     schemas/v2/config.json xtask/src/gen_schema_v2.rs xtask/src/gen_schema_v2_tests.rs \
+     docs/development/CONFIG-AUTHORING.md docs/site/configuration/version-2.md \
+     docs/site/getting-started/installation.md \
      docs/site/integrations/docker.md docs/site/integrations/pre-commit.md
+   # plus every file the steps below touch: raised dependency floors,
+   # the design-doc status (unwrap `alint:since=<x.y.z>` blocks in the
+   # post-tag follow-up PR, once `v<x.y.z>` is tagged, so
+   # `check-docs-overlay-since.py` still passes on this pre-tag PR)
    git commit -m "chore(release): bump workspace to <x.y.z>"
+   git push -u origin release/v<x.y.z>
+   gh pr create --fill
+   # once Summary passes, squash-merge the pull request, then:
+   git switch main && git pull --ff-only
    git tag v<x.y.z>
-   git push origin main
    git push origin v<x.y.z>
    ```
+
+   A second ruleset protects `v*.*.*` tags: once pushed, a release tag cannot
+   be moved or deleted except by a repository admin, the ruleset's only
+   bypass. The one tag move this file allows (a RustSec advisory that blocks
+   the preflight before anything publishes, under
+   [Recovering a partial release](#recovering-a-partial-release)) therefore
+   needs an admin.
 
    **Why `Cargo.lock` is in the stage list.** When
    `[workspace.package].version` bumps, the workspace internal-crate
    entries in `Cargo.lock` (`alint`, `alint-core`, `alint-dsl`,
    `alint-rules`, `alint-output`, `alint-lsp`, `alint-bench`, `alint-e2e`,
-   `alint-testkit`) need to track. `bump-version.sh` refreshes the
+   `alint-testkit`, `alint-witforge-consumer`, `xtask`) need to track. `bump-version.sh` refreshes the
    lockfile via `cargo metadata --offline` as part of the bump; the
    refresh must be committed alongside `Cargo.toml`, or CI's
    `cargo build --locked` in `release-binary.sh` fails with "cannot
@@ -144,30 +198,30 @@ checklist so the release-gated pieces land and nothing drifts:
      `schemas/v1/config.json` directly is silently reverted by `gen-schema` and
      fails `--check`. For a hand-authored branch, drop the keyword from
      `config.json`, then `gen-schema`.
-   - **Prose sentinels.** Unwrap every `<!-- alint:since=<ver> -->` block; grep
-     `alint:since` across `docs/rules.md` and `docs/site/reference/**` to find all.
-   For v0.14: remove `#[schemars(extend("x-since" = "0.14"))]` from
-   `crates/alint-rules/src/{file_absent,dir_absent,dir_exists}.rs` (`root_only`),
-   and unwrap the six `alint:since=0.14` blocks: five in `docs/rules.md`
-   (`root_only` on `file_absent`/`dir_absent`/`dir_exists`, plus
-   `no_zero_width_chars` and `no_symlinks`) and one in
-   `docs/site/reference/output-formats/index.md`.
+   - **Prose sentinels (post-tag follow-up PR).** After `v<ver>` is pushed and
+     reachable on `main`, unwrap every shipped `<!-- alint:since=<ver> -->`
+     block (including both minor `0.24` and patch `0.24.0` forms, plus any
+     remaining earlier-release markers such as `0.23.0`) in
+     the post-tag follow-up PR alongside the Action pin refresh (never in the
+     pre-tag bump PR, because `check-docs-overlay-since.py` diffs against the
+     previous release tag until `v<ver>` exists). Grep `alint:since=` across
+     `docs/` to find all (`docs/rules.md`, `docs/site/reference/**`,
+     `docs/site/concepts/**`, and `docs/site/configuration/variable-interpolation.md`
+     hold them), and stage each file you unwrap.
 2. **Claims whose scope changed.** Narrow any published claim the cut walked
    back. The Kani proof is scoped to the *lexical* path-confinement policy since
    the post-v0.13 H1 fix, so `roadmap.json` / CHANGELOG wording must not imply
    the filesystem layer is machine-checked (E2).
 3. **New user-facing features need narrative site docs.** A new subcommand
    auto-documents from clap `--help` and counts flow from `facts.json`, but
-   guide/reference prose does not. For v0.14: baseline mode needs a concept
-   page, the `baseline:` configuration-reference entry, and an output-formats
-   suppression note. Pages under tag-pinned `docs/site/**` (configuration,
-   cookbook, getting-started) are safe to pre-write; the output-formats note is
-   under the main-overlaid `docs/site/reference/**`, so wrap any unreleased part
-   in `<!-- alint:since=X -->`.
+   guide/reference prose does not. Pages under tag-pinned `docs/site/**`
+   (configuration, cookbook, getting-started) are safe to pre-write; pages under
+   the main-overlaid `docs/site/reference/**` and `docs/site/concepts/**` must
+   wrap any unreleased part in `<!-- alint:since=X -->`.
 4. **Refresh the published Action pin after the release exists.** A release
    commit cannot contain its own SHA, so this is deliberately a follow-up
    commit on `main`: update `ci/action-doc-pin.env` and every
-   `asamarts/alint@<sha> # vX.Y.Z` example to the new tag's commit. From v0.18.0
+   `zeropier/alint@<sha> # vX.Y.Z` example to the new tag's commit. From v0.18.0
    onward the tagged `action.yml` contains its baked binary version, so set
    `ACTION_DOC_REQUIRES_EXPLICIT_VERSION=false` and remove the now-redundant
    `with: version:` line from each example. Verify both the user-facing copies
@@ -182,10 +236,25 @@ checklist so the release-gated pieces land and nothing drifts:
    follow-up also refreshes alint.org's published snippets without waiting for
    another release.
 
-5. **Reconcile the trackers.** Bump `alint.org`'s pins (four install sites plus
-   prose claims), and reconcile `alint.org` `marketing/STATE.md` to the new
-   version and counts so it never drifts weeks behind again (P5.2).
-6. **Confirm the gates are green.** `gen-schema` / `gen-facts` / `docs-export`
+5. **Publish the release's security advisories.** For each draft advisory the
+   release fixes, once the release is out: check that the advisory's description
+   matches the CHANGELOG's Security section, and set its patched versions to the
+   released ones, in the advisory's page or its API. Then publish it:
+
+   ```sh
+   gh api -X PATCH repos/zeropier/alint/security-advisories/<GHSA-id> \
+     -f state=published
+   ```
+
+   In the same follow-up commit as step 4, update SECURITY.md's "Disclosure of
+   past vulnerabilities" list: link the advisory and replace "a draft until" with
+   the release that published it. Name the release as a bare `X.Y.Z`, never
+   `vX.Y.Z`, which the version-pin gate would read as a stale install pin.
+6. **Reconcile the trackers.** Bump `alint.org`'s pins (the five version-pin
+   sites its `scripts/check-version-pins.sh` checks, plus prose claims), and
+   reconcile `alint.org` `marketing/STATE.md` to the new version and counts so
+   it never drifts weeks behind again (P5.2).
+7. **Confirm the gates are green.** `gen-schema` / `gen-facts` / `docs-export`
    `--check` and the `docs/adr@v1` dogfood here; the `check-counts.mjs` count
    gate and `check-version-pins.sh` pin gate on the alint.org side.
 
@@ -193,10 +262,10 @@ checklist so the release-gated pieces land and nothing drifts:
 
 | Workflow | Triggered by | What it does | Time |
 |---|---|---|---|
-| `ci.yml` | tag + main pushes | fmt + clippy + test + doc + dogfood, plus audit + deny (both blocking on RustSec vulnerabilities), build, bench-smoke, examples, shell-tests, editors, and the advisory perf-gate. Self-hosted Linux. | ~5 min |
-| `release.yml` | tag push only | preflight gate → supply-chain (SBOM + license bundle) → cross-platform build matrix → GitHub Release (cosign-signed `SHA256SUMS` + build-provenance + SBOM attestations) → ghcr.io Docker (attested + cosign-signed by digest) → npm → Homebrew tap → crates.io → VS Code Marketplace + Open VSX → JetBrains Marketplace. | ~15-25 min |
-| `docs-bundle.yml` | tag + main pushes | `xtask docs-export` → push refreshed bundle to `docs-bundle` branch → Cloudflare deploy hook → alint.org rebuilds. The sibling `check-pins.yml` workflow in the alint.org repo (PR + push + daily cron) asserts alint.org's three install-pin sites reference the latest tag from this release; fires automatically. | ~3-5 min |
-| `bench-docker.yml` | tag pushes | Build + push `ghcr.io/asamarts/alint-bench:<tag>` (the reproducible competitive-bench environment). | ~5 min |
+| `ci.yml` | tag + main pushes | fmt + clippy + test + doc + dogfood, plus audit + deny (both blocking on RustSec vulnerabilities), build, bench-smoke, examples, shell-tests, editors, the plugin-contract check against the pinned witforge, and the advisory perf-gate. GitHub-hosted `ubuntu-latest`. | ~5 min |
+| `release.yml` | tag push only | preflight gate → supply-chain (SBOM + license bundle) → cross-platform build matrix → GitHub Release (cosign-signed `SHA256SUMS` + build-provenance + SBOM attestations) → ghcr.io Docker (attested + cosign-signed by digest) → npm → PyPI (`build-wheels` → `publish-pypi`) → Homebrew tap → crates.io → VS Code Marketplace + Open VSX → JetBrains Marketplace. | ~15-25 min |
+| `docs-bundle.yml` | tag + main pushes | `xtask docs-export` → push refreshed bundle to `docs-bundle` branch → Cloudflare deploy hook → alint.org rebuilds. The sibling `check-pins.yml` workflow in the alint.org repo (PR + push + daily cron) asserts that alint.org's five version-pin sites agree and are not older than the latest release; fires automatically. | ~3-5 min |
+| `bench-docker.yml` | tag pushes | Build + push `ghcr.io/zeropier/alint-bench:<tag>` (the reproducible competitive-bench environment). | ~5 min |
 | **`bench-record.yml`** | tag push only | **Self-hosted full publish-grade `xtask bench-scale` matrix (S1-S4 check × {1k, 10k, 100k, 1m} × {full, changed} + the SFIX auto-fix scenario × {fix}) at `--warmup 3 --runs 10`. Opens a PR adding the new per-version macro/results dir + criterion micro snapshot.** | **~3.5 hr** |
 | `post-publish-smoke.yml` | dispatched by `release.yml` after the CLI channels publish (+ weekly cron) | Install alint from each CLI channel (install.sh, cargo, cargo-binstall, npm, Docker, Homebrew, PyPI), assert `alint --version` matches the tag, and execute a fresh downstream policy-test package through every installed command. Advisory (`MP-M5`): a red run flags a broken, stale, or behaviorally incomplete publish; it blocks nothing. | ~5-10 min |
 
@@ -221,7 +290,7 @@ therefore requires this one-time bootstrap:
    `cargo +<RELEASE_RUST> publish -p <crate> --locked` using a maintainer's
    scoped crates.io token.
 3. Add the crate's Trusted Publisher in crates.io: crate → Settings → Trusted
-   Publishing → repo `asamarts/alint`, workflow `release.yml`, no environment.
+   Publishing → repo `zeropier/alint`, workflow `release.yml`, no environment.
    Do this in the same release, before step 4. Nothing fails if it is skipped
    until the next release tries to publish the crate through OIDC.
 4. Run `gh run rerun <id> --failed`. Never re-tag. The publish script skips
@@ -239,17 +308,48 @@ Trusted Publishing settings on crates.io and confirm the entry exists.
 
 npm publishes tokenlessly via **npm Trusted Publishing** (OIDC), the same
 keyless model as the crates.io publisher above: no `NPM_TOKEN`, so nothing here
-can expire mid-release. One-time setup on npmjs.com: package `@asamarts/alint`
-→ Settings → Trusted Publisher → repo `asamarts/alint`, workflow `release.yml`,
-no environment. npm validates this only at publish time, so a missing or
-mismatched entry fails the `publish npm` job on the next release; recovery is
-add/fix the entry, then `gh run rerun <id> --failed` (never re-tag). The
-`publish-npm` job needs `id-token: write`, npm CLI `>= 11.5.1`, and Node
-`>= 22.14`. Trusted Publishing auto-attaches provenance; today it attests only
-the download shim (install script + bin shim), not the binaries the shim
-fetches from GitHub Releases (those carry their own build-provenance). When the
-optionalDependencies migration ships native bytes, the same provenance covers
-real payload.
+can expire mid-release. Since v0.22.1 the `publish-npm` job publishes seven
+packages (ADR-0031): one per row of `npm/platforms.json`
+(`@asamarts/alint-<os>-<cpu>`, each carrying that platform's binary from the
+release tarball), then the `@asamarts/alint` shim that names them as
+exact-version optionalDependencies. Platform packages go first, so a failure
+part way through breaks no install; each publish is skipped on a re-run if the
+registry already serves that version. npm serves a version a few minutes after
+it accepts the publish, so the job waits until it serves every platform package
+before publishing the shim (an install that resolves the shim first gets no
+binary), and waits for the shim before the post-publish smoke starts.
+
+**Every package needs its own Trusted Publisher**: repo `zeropier/alint`,
+workflow `release.yml`, no environment. npm can only configure one for a package
+that already exists, so a new platform package needs a one-time owner bootstrap
+**before the tag** that first ships it:
+
+1. `npm login` (2FA) with an npm 11 new enough to have `npm trust`, and
+   `python3` on the PATH.
+2. `ci/scripts/npm-bootstrap-platform-packages.sh --dry-run`, then without
+   `--dry-run`. One step at a time across all platform packages, it publishes a
+   `0.0.0` placeholder of each package that does not exist, waits until the
+   registry serves them (npm processes a new package for a few minutes after
+   accepting it, and answers 404 until then), deprecates each placeholder, and
+   runs `npm trust github <package> --file release.yml --repo zeropier/alint
+   --allow-publish` unless that entry exists. Publish, deprecate, `npm trust
+   list` and `npm trust github` each ask for 2FA; ticking npm's "skip 2FA for
+   the next 5 minutes" at a prompt covers the following publishes and trust
+   commands, but each deprecation still asks on its own. An approval link
+   expires after about five minutes. Re-running is safe and finishes whatever
+   an earlier run left undone.
+3. Confirm with `npm trust list <package>` for each one.
+
+npm validates the entry only at publish time, so a missing or mismatched one
+fails the `publish npm` job; recovery is add/fix the entry, then
+`gh run rerun <id> --failed` (never re-tag). An entry that `npm trust list`
+shows correctly can still fail: in v0.22.1, `@asamarts/alint-linux-x64` got
+`404 Not Found - PUT` on every attempt while its siblings published, and it
+published once its entry was revoked (`npm trust revoke <package> --id=<id>`)
+and created again. The `publish-npm` job needs
+`id-token: write`, npm CLI `>= 11.5.1`, and Node `>= 22.14`. Trusted Publishing
+attaches provenance to every package, and since the platform packages carry the
+binary, that provenance now covers the binary bytes.
 
 ## Recovering a partial release
 
@@ -286,7 +386,7 @@ never re-tag** (crates.io / npm / ghcr are permanent, and a new tag would collid
   is a **draft** (made by hand, or left by an interrupted attempt), the step
   publishes it (`gh release edit --draft=false`) once the asset set is verified;
   a draft would otherwise stay invisible to `install.sh`, `releases/latest` and
-  the npm postinstall download. The docs-bundle dispatch is
+  the PyPI and npm publishers that download its tarballs. The docs-bundle dispatch is
   non-fatal: if it fails the job emits a `::warning::` and you run
   `gh workflow run docs-bundle.yml --ref main` by hand.
 - **Expiring credentials** (`MP-M2`). Three channels carry secrets that can expire: VS
@@ -396,7 +496,7 @@ release job.
 
 ## Editor extensions / IDE plugins
 
-The six editor integrations live under `editors/`. Two distribution
+The eight editor integrations live under `editors/`. Two distribution
 paths:
 
 **Token-published on the tag (automated in `release.yml`):**
@@ -519,7 +619,13 @@ Review checklist:
    the PR body shows exit 0, and the run's `micro-det (deterministic)` job is
    green. A gate that fails because of a deliberate cost (a new feature, a
    security check) is accepted by bumping `docs/benchmarks/ANCHOR` in a
-   reviewed commit whose `reason` says why, never by ignoring the gate. The
+   reviewed commit whose `reason` says why, never by ignoring the gate. One
+   narrow exception applies to `micro-det`: the results PR may merge with that
+   job red only when every regression it reports is already fixed on `main` by
+   a merged pull request, and the PR body names that pull request and lists
+   each reported benchmark with its delta. The fix then ships in the next
+   release. v0.21.0's record (#424) merged this way: `cross_file/for_each_dir`
+   was +3.05% (100) and +3.14% (1000) over v0.20.1, already fixed by #422. The
    macro gate below is characterization and quiescence-sensitive.
    `xtask bench-gate` records absolute throughput. It supersedes the old "skim
    the PR body for any cell with `stddev_ms / mean_ms > 0.10`" eyeball: that flat
@@ -590,6 +696,14 @@ Review checklist:
      the released version at the top.
    - The date and headline sentence extracted from `CHANGELOG.md` are suitable.
      If the sentence needs work, edit the changelog and re-render the history.
+   - Any benchmark figure the release's CHANGELOG entry cites (its headline
+     or a Performance bullet) holds in this run's `micro-det` job and macro
+     numbers, on this run's toolchain. If it held only in a PR's local
+     measurement, say which toolchain it was measured with.
+   - The workflow does not refresh the overview pages. In the same PR, point
+     `docs/benchmarks/README.md` ("Latest published release" and its 1M
+     table) and the "latest published" line in
+     `docs/benchmarks/micro/README.md` at the new version.
 
 4. **Investigation hand-off.** If a non-advisory cell drifts > 20 % vs the
    previous release (and the CV is below 10 % so it is a real signal), open
@@ -623,9 +737,11 @@ contains a critical bug:
 
 1. Yank from crates.io via `cargo yank --version <x.y.z> -p alint`
    (and every published library crate, per `ci/scripts/publish-crates.sh`:
-   `alint-core`, `alint-rules`, `alint-output`, `alint-dsl`, `alint-lsp`).
+   `alint-core`, `alint-rules`, `alint-output`, `alint-dsl`, `alint-lsp`,
+   `alint-testkit`).
 2. Mark the npm package as `npm deprecate "@asamarts/alint@<x.y.z>"
-   "Yanked: <reason>; upgrade to <x.y.z+1>"`.
+   "Yanked: <reason>; upgrade to <x.y.z+1>"`. The shim is enough: its
+   platform packages are only installed through it.
 3. Delete the GitHub Release (the asset tarballs stay accessible via
    the tag, but the Release page disappears so install.sh can fail
    loud rather than silently downloading the broken version).
@@ -659,8 +775,16 @@ Scope:
 - The contract covers the **observable product surface** only: the
   `.alint.yml` schema, the CLI (flags, subcommands, exit codes),
   and the machine-readable output formats. The `alint-core` public
-  API joins at v1.0 (pre-1.0 the engine API + `Rule` trait are
-  effectively crate-private; see the `publish = false` members).
+  API joins at v1.0: pre-1.0 the library crates are published so the
+  CLI and `alint-testkit` can depend on them, but the engine API and the
+  `Rule` trait carry no compatibility promise, and the plugin contract
+  modules (`alint_core::plugin_api`, `alint_core::relation`) are
+  `#[doc(hidden)]` until a release loads plugins.
+- The MSRV (`[workspace.package].rust-version`) rises only when a
+  dependency or a language feature needs it, only to a stable release at
+  least six months old, and only in a minor release or a security patch,
+  with a CHANGELOG line (decided 2026-10-30;
+  [`pre-release-audit.md`](docs/design/v0.21/pre-release-audit.md) section 7, item 8).
 - The GitHub Action wrapper (`action.yml`, incl. its input
   defaults and ref/binary-pin behaviour), `install.sh`, the
   npm / Homebrew / Docker shims, benchmark numbers, and the docs

@@ -116,6 +116,24 @@ impl AnalysisFailure {
         })
     }
 
+    /// 1-based line number safe for public reporters (`None` when the path is
+    /// hidden, so line coordinates cannot fingerprint a redacted file).
+    #[must_use]
+    pub const fn report_line(&self) -> Option<usize> {
+        if self.path_sensitive { None } else { self.line }
+    }
+
+    /// 1-based column number safe for public reporters (`None` when the path is
+    /// hidden).
+    #[must_use]
+    pub const fn report_column(&self) -> Option<usize> {
+        if self.path_sensitive {
+            None
+        } else {
+            self.column
+        }
+    }
+
     pub(crate) fn mark_path_sensitive(&mut self) {
         self.path_sensitive = true;
     }
@@ -141,10 +159,7 @@ impl AnalysisFailure {
 
     /// Replace repository-controlled detail with the standard sensitive marker.
     pub fn redact_message(&mut self, rule_id: &str) {
-        let path = self
-            .path
-            .as_deref()
-            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let path = locator_path(self.path.as_deref(), self.path_sensitive);
         let locator = format!(
             "explicit\0{rule_id}\0analysis_failure\0{}\0{path}",
             self.kind.as_str()
@@ -178,8 +193,13 @@ impl AnalysisFailure {
 /// while fixed messages can live as `Cow::Borrowed("…")` if a
 /// rule chooses to construct them that way. Renderers consume the inner
 /// `&str`, so the ownership choice does not alter report bytes.
+///
+/// Built with [`Violation::new`] and the `with_*` setters, so a later field is
+/// an addition rather than a breaking change. The fields stay public, to read
+/// and to assign.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Violation {
     pub path: Option<Arc<Path>>,
     pub message: Cow<'static, str>,
@@ -219,6 +239,12 @@ pub struct Violation {
     /// MUST use [`Self::report_path`] instead.
     #[doc(hidden)]
     pub path_sensitive: bool,
+    /// Whether the baseline fingerprint hashes the rule id and
+    /// [`Self::baseline_key`] alone, never the path
+    /// ([`crate::baseline::fingerprint`]). Only the `constraint` kind sets it:
+    /// its findings sit at a key's first row, which moves as rows change.
+    #[doc(hidden)]
+    pub path_free_identity: bool,
     /// Engine-computed: whether a bare `alint fix` would resolve *this*
     /// violation. A rule sets this to `false` at construction (rules do not know
     /// about fixers); the engine overwrites it at result-assembly time as
@@ -264,6 +290,7 @@ impl Violation {
             fix_key: None,
             sensitive: false,
             path_sensitive: false,
+            path_free_identity: false,
             is_fixable: false,
             not_fixable: false,
             proposed_edits: Vec::new(),
@@ -321,10 +348,7 @@ impl Violation {
 
     /// Apply the explicit `sensitive: true` policy to a flattened finding.
     pub fn redact_message(&mut self, rule_id: &str) {
-        let path = self
-            .path
-            .as_deref()
-            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let path = locator_path(self.path.as_deref(), self.path_sensitive);
         let channel = match self.disposition {
             FindingDisposition::Violation => "violation",
             FindingDisposition::Note(kind) => kind.as_str(),
@@ -347,7 +371,9 @@ impl Violation {
         let locator = format!("implicit\0{rule_id}\0{locator}");
         let mut rendered = Vec::new();
         for value in evidence {
-            if value.is_empty() {
+            if value.is_empty() || value.len() > self.message.len() {
+                // Neither `value` nor `format!("{value:?}")` (always >=
+                // `value.len() + 2` bytes) can appear in `self.message`.
                 continue;
             }
             let debug = format!("{value:?}");
@@ -395,6 +421,95 @@ impl Violation {
         })
     }
 
+    /// 1-based line number safe for public reporters (`None` when the path is
+    /// hidden, so line coordinates cannot fingerprint a redacted file).
+    #[must_use]
+    pub const fn report_line(&self) -> Option<usize> {
+        if self.path_sensitive { None } else { self.line }
+    }
+
+    /// 1-based column number safe for public reporters (`None` when the path is
+    /// hidden).
+    #[must_use]
+    pub const fn report_column(&self) -> Option<usize> {
+        if self.path_sensitive {
+            None
+        } else {
+            self.column
+        }
+    }
+
+    /// Source range safe for public reporters (`None` when the path is hidden).
+    #[must_use]
+    pub const fn report_range(&self) -> Option<&SourceRange> {
+        if self.path_sensitive {
+            None
+        } else {
+            self.range.as_ref()
+        }
+    }
+
+    /// Redact a finding selected through a secret-bearing manifest scope (used
+    /// by nested-rule containers such as `for_each_dir` / `for_each_file` whose
+    /// inner rule's `scope_filter` is invisible to the top-level engine).
+    /// Marks the path sensitive first, re-redacts already-sensitive findings
+    /// and analysis failures without hashing the hidden path, and redacts the
+    /// path out of violation/note evidence.
+    #[doc(hidden)]
+    pub fn redact_manifest_scoped(&mut self, rule_id: &str) {
+        self.mark_path_sensitive();
+        if self.analysis_failure_kind().is_some() || self.is_sensitive() {
+            self.redact_message(rule_id);
+            return;
+        }
+        let evidence = path_redaction_evidence(self.path.as_deref());
+        self.redact_evidence(
+            rule_id,
+            "manifest_scope",
+            evidence.iter().map(String::as_str),
+        );
+    }
+
+    /// The message without a leading `"{path}: "` that repeats `path`, for a
+    /// renderer that prints the path itself: many rules start a message with
+    /// the slash-separated path of the file it concerns, as written or, as a
+    /// `constraint` rule's notes do, [escaped](Self::escaped_for_message).
+    #[must_use]
+    pub fn message_after_path(&self, path: &Path) -> &str {
+        fn after<'m>(message: &'m str, path: &str) -> Option<&'m str> {
+            message.strip_prefix(path)?.strip_prefix(": ")
+        }
+        let shown = crate::baseline::canonical_order_path(path);
+        after(&self.message, &shown)
+            .or_else(|| after(&self.message, &Self::escaped_for_message(&shown)))
+            .unwrap_or(&self.message)
+    }
+
+    /// `text` (a path, or words about a file) as a message shows it unquoted:
+    /// each control character, bidi control, zero-width character and other
+    /// character a string's `Debug` form escapes, escaped (`\u{202e}`); quotes
+    /// and `\` as written. Text escaped already shows the same. This is how a
+    /// `constraint` rule's messages and a relation's failures name a file, so
+    /// a renderer that prints a note's path itself, before
+    /// [`message_after_path`](Self::message_after_path), shows it this way.
+    #[must_use]
+    pub fn escaped_for_message(text: &str) -> Cow<'_, str> {
+        let escaped =
+            |c: char| !matches!(c, '"' | '\'' | '\\') && c.escape_debug().nth(1).is_some();
+        if !text.chars().any(escaped) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len() + 8);
+        for c in text.chars() {
+            if escaped(c) {
+                out.extend(c.escape_debug());
+            } else {
+                out.push(c);
+            }
+        }
+        Cow::Owned(out)
+    }
+
     /// Whether public consumers must suppress the primary and related paths.
     #[must_use]
     pub const fn path_is_sensitive(&self) -> bool {
@@ -414,10 +529,7 @@ impl Violation {
         if !self.sensitive {
             return;
         }
-        let path = self
-            .path
-            .as_deref()
-            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let path = locator_path(self.path.as_deref(), self.path_sensitive);
         let channel = match self.disposition {
             FindingDisposition::Violation => "violation",
             FindingDisposition::Note(kind) => kind.as_str(),
@@ -531,6 +643,15 @@ impl Violation {
         self
     }
 
+    /// Identify the finding by its rule and [`Self::baseline_key`] alone, never
+    /// its path ([`Self::path_free_identity`]): for the `constraint` kind.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_path_free_identity(mut self) -> Self {
+        self.path_free_identity = true;
+        self
+    }
+
     /// Attach opaque occurrence identity for the owning fixer.
     #[must_use]
     pub fn with_fix_key(mut self, key: impl Into<Cow<'static, str>>) -> Self {
@@ -622,13 +743,22 @@ impl RuleResult {
     }
 
     /// Hide primary paths derived from protected selector configuration while
-    /// preserving their internal identity for baselines and remediation.
+    /// preserving their internal identity for baselines and remediation. A
+    /// finding the rule already redacted carries markers that hash its path
+    /// (the rule built them before alint knew the path was hidden), so its
+    /// message is redacted again without it.
     pub(crate) fn redact_sensitive_paths(&mut self) {
         for finding in self.violations.iter_mut().chain(&mut self.notes) {
             finding.mark_path_sensitive();
+            if finding.is_sensitive() {
+                finding.redact_message(&self.rule_id);
+            }
         }
         for failure in &mut self.analysis_failures {
             failure.mark_path_sensitive();
+            if failure.is_sensitive() {
+                failure.redact_message(&self.rule_id);
+            }
         }
     }
 
@@ -651,12 +781,9 @@ impl RuleResult {
             .chain(&mut self.notes)
             .enumerate()
         {
-            let path = finding
-                .path
-                .as_deref()
-                .map(|path| path.to_string_lossy().into_owned());
+            let evidence = path_redaction_evidence(finding.path.as_deref());
             let locator = format!("manifest_scope\0{index}");
-            finding.redact_evidence(&self.rule_id, &locator, path.as_deref());
+            finding.redact_evidence(&self.rule_id, &locator, evidence.iter().map(String::as_str));
         }
         for failure in &mut self.analysis_failures {
             failure.redact_message(&self.rule_id);
@@ -673,6 +800,34 @@ impl RuleResult {
 
     pub fn passed(&self) -> bool {
         self.violations.is_empty() && self.analysis_failures.is_empty()
+    }
+}
+
+/// Both the slash-normalized and OS-native renderings of a secret-manifest
+/// path (deduplicated when identical, as on Unix) so evidence redaction always
+/// catches paths rendered via `{path}` (`/`), `slash()`, or `Path::display()`
+/// on every platform (#579).
+fn path_redaction_evidence(path: Option<&Path>) -> Vec<String> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let native = path.to_string_lossy().into_owned();
+    let slash = crate::baseline::canonical_order_path(path).into_owned();
+    if slash == native {
+        vec![native]
+    } else {
+        vec![slash, native]
+    }
+}
+
+/// `path` as a redaction locator names it. A path alint hides is left out:
+/// a marker that hashed it would tell anyone who can list the repository's
+/// files which one it is.
+pub(crate) fn locator_path(path: Option<&Path>, hidden: bool) -> String {
+    match path {
+        Some(_) if hidden => crate::CONFIGURATION_MASK.to_string(),
+        Some(path) => crate::baseline::canonical_order_path(path).into_owned(),
+        None => String::new(),
     }
 }
 
@@ -697,7 +852,15 @@ impl RuleResult {
 ///   actually asks for the value.
 /// - `trace` — optional selected-rule diagnostic sink. Ordinary check/fix/LSP
 ///   contexts always carry `None`.
-#[derive(Debug)]
+///
+/// Built with [`Context::new`] and the `with_*` setters, so a later field is an
+/// addition rather than a breaking change. The fields stay public, to read and
+/// to assign. A copy with one part changed is `ctx.clone().with_vars(None)`.
+///
+/// A field added here also reaches the rules nested in `for_each_dir`, which
+/// builds their context as a clone of its own: decide there whether it should.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Context<'a> {
     pub root: &'a Path,
     pub index: &'a FileIndex,
@@ -711,11 +874,221 @@ pub struct Context<'a> {
     /// production behavior); `Some` means callers must clear the inherited
     /// environment before applying this map.
     pub process_environment: Option<&'a std::collections::BTreeMap<String, String>>,
+    /// What `env.*` in a `when:` condition and a legacy `${VAR}` expansion
+    /// read, when it is not [`Self::process_environment`] (`alint test` leaves
+    /// the host's `PATH` out of it). Read it through
+    /// [`Self::environment_for_conditions`].
+    pub condition_environment: Option<&'a std::collections::BTreeMap<String, String>>,
     #[doc(hidden)]
     pub trace: Option<&'a dyn crate::trace::TraceSink>,
+    /// Per-run or per-file structured-tree cache shared across rules (#548).
+    pub(crate) structured_cache: Option<crate::structured_cache::StructuredCacheRef<'a>>,
+    /// Per-rule finding cap resolved from top-level `limits.findings_per_rule`.
+    pub(crate) findings_per_rule_limit: Option<usize>,
+    /// Whether `limits.findings_per_rule` came from an environment interpolation.
+    pub(crate) findings_per_rule_redacted: bool,
+}
+
+impl<'a> Context<'a> {
+    /// A context for the tree at `root` indexed by `index`, with no registry,
+    /// facts, variables, git data, analysis time or trace, and the inherited
+    /// process environment.
+    #[must_use]
+    pub fn new(root: &'a Path, index: &'a FileIndex) -> Self {
+        Self {
+            root,
+            index,
+            registry: None,
+            facts: None,
+            vars: None,
+            git_tracked: None,
+            git_blame: None,
+            analysis_time: None,
+            process_environment: None,
+            condition_environment: None,
+            trace: None,
+            structured_cache: None,
+            findings_per_rule_limit: None,
+            findings_per_rule_redacted: false,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn findings_per_rule_cap(&self) -> usize {
+        self.findings_per_rule_limit
+            .unwrap_or_else(|| crate::relation::LimitKind::FindingsPerRule.default_value())
+    }
+
+    #[must_use]
+    pub(crate) fn findings_per_rule_is_redacted(&self) -> bool {
+        self.findings_per_rule_redacted
+    }
+
+    /// Sets [`Self::registry`].
+    #[must_use]
+    pub fn with_registry(mut self, registry: Option<&'a RuleRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// Sets [`Self::facts`].
+    #[must_use]
+    pub fn with_facts(mut self, facts: Option<&'a FactValues>) -> Self {
+        self.facts = facts;
+        self
+    }
+
+    /// Sets [`Self::vars`].
+    #[must_use]
+    pub fn with_vars(mut self, vars: Option<&'a HashMap<String, String>>) -> Self {
+        self.vars = vars;
+        self
+    }
+
+    /// Sets [`Self::git_tracked`].
+    #[must_use]
+    pub fn with_git_tracked(
+        mut self,
+        git_tracked: Option<&'a std::collections::HashSet<std::path::PathBuf>>,
+    ) -> Self {
+        self.git_tracked = git_tracked;
+        self
+    }
+
+    /// Sets [`Self::git_blame`].
+    #[must_use]
+    pub fn with_git_blame(mut self, git_blame: Option<&'a crate::git::BlameCache>) -> Self {
+        self.git_blame = git_blame;
+        self
+    }
+
+    /// Sets [`Self::analysis_time`].
+    #[must_use]
+    pub fn with_analysis_time(
+        mut self,
+        analysis_time: Option<&'a crate::AnalysisTimeResolution>,
+    ) -> Self {
+        self.analysis_time = analysis_time;
+        self
+    }
+
+    /// Sets [`Self::process_environment`].
+    #[must_use]
+    pub fn with_process_environment(
+        mut self,
+        process_environment: Option<&'a std::collections::BTreeMap<String, String>>,
+    ) -> Self {
+        self.process_environment = process_environment;
+        self
+    }
+
+    /// Sets [`Self::condition_environment`].
+    #[must_use]
+    pub fn with_condition_environment(
+        mut self,
+        condition_environment: Option<&'a std::collections::BTreeMap<String, String>>,
+    ) -> Self {
+        self.condition_environment = condition_environment;
+        self
+    }
+
+    /// The environment `env.*` in a `when:` condition and a legacy `${VAR}`
+    /// expansion read: [`Self::condition_environment`] when set, else
+    /// [`Self::process_environment`]. `None` reads the host's.
+    #[must_use]
+    pub fn environment_for_conditions(
+        &self,
+    ) -> Option<&'a std::collections::BTreeMap<String, String>> {
+        self.condition_environment.or(self.process_environment)
+    }
+
+    /// Sets the trace sink, an internal hook for `explain --trace`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_trace(mut self, trace: Option<&'a dyn crate::trace::TraceSink>) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    pub(crate) fn run_structured_cache(
+        &self,
+    ) -> Option<&'a crate::structured_cache::StructuredCache> {
+        self.structured_cache
+            .and_then(crate::structured_cache::StructuredCacheRef::run_cache)
+    }
+
+    pub(crate) fn with_read_only_run_cache(&self) -> Self {
+        let mut copy = self.clone();
+        copy.structured_cache = self
+            .run_structured_cache()
+            .map(crate::structured_cache::StructuredCacheRef::RunReadOnly);
+        copy
+    }
+
+    pub(crate) fn with_file_structured_cache<'b>(
+        &'b self,
+        file_cache: &'b crate::structured_cache::FileStructuredCache<'b>,
+    ) -> Context<'b> {
+        Context {
+            root: self.root,
+            index: self.index,
+            registry: self.registry,
+            facts: self.facts,
+            vars: self.vars,
+            git_tracked: self.git_tracked,
+            git_blame: self.git_blame,
+            analysis_time: self.analysis_time,
+            process_environment: self.process_environment,
+            condition_environment: self.condition_environment,
+            trace: self.trace,
+            structured_cache: Some(crate::structured_cache::StructuredCacheRef::File(
+                file_cache,
+            )),
+            findings_per_rule_limit: self.findings_per_rule_limit,
+            findings_per_rule_redacted: self.findings_per_rule_redacted,
+        }
+    }
 }
 
 impl Context<'_> {
+    /// Parse `text` at `path` as `format`, reusing the per-run or per-file
+    /// structured-tree cache when multiple rules inspect the same document
+    /// (#548) and retaining alias-expansion budget leases while live (#582).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format-specific parse or limit error as
+    /// [`crate::Format::parse`].
+    pub fn parse_structured(
+        &self,
+        path: &Path,
+        format: crate::Format,
+        text: &str,
+    ) -> std::result::Result<crate::SharedValue, String> {
+        self.parse_structured_strict(path, format, text, false)
+    }
+
+    /// Like [`Context::parse_structured`], enforcing strict RFC 8259 JSON
+    /// parsing when `format == Format::Json && strict_json` and isolating
+    /// strict vs. tolerant entries in the structured cache (ADR-0050 D7).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format-specific parse or limit error as
+    /// [`crate::Format::parse_with_strict_json`].
+    pub fn parse_structured_strict(
+        &self,
+        path: &Path,
+        format: crate::Format,
+        text: &str,
+        strict_json: bool,
+    ) -> std::result::Result<crate::SharedValue, String> {
+        if let Some(cache) = self.structured_cache {
+            cache.get_or_parse_with_options(path, format, strict_json, text)
+        } else {
+            format.parse_shared_with_strict_json(text, strict_json)
+        }
+    }
     /// True if `rel_path` is in git's index. Returns `false` when no tracked set
     /// was supplied. Production engine dispatch fails an active Git-dependent
     /// owning rule before this method is reached when repository probing failed;
@@ -814,43 +1187,6 @@ impl Context<'_> {
     }
 }
 
-/// How a rule narrows its iteration to git-tracked entries.
-/// Returned by [`Rule::git_tracked_mode`]; the engine reads
-/// this at construction time to pick the right pre-filtered
-/// `FileIndex` (file-only or dir-aware) for each opted-in
-/// rule.
-///
-/// The mode is per-rule (a config might opt in some rules and
-/// not others). The engine builds at most two filtered indexes
-/// per run regardless of how many rules opt in, so the cost
-/// amortises across the whole rule set.
-///
-/// See `docs/design/v0.9/git-tracked-filtered-index.md` for
-/// the v0.9.11 structural fix this enum is the entry point of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitTrackedMode {
-    /// Rule does not consult the git-tracked set. Engine
-    /// routes the rule's evaluation against the unfiltered
-    /// `FileIndex`. The default; do not override unless the
-    /// rule opts into `git_tracked_only:`.
-    Off,
-    /// Rule iterates files (`ctx.index.files()`) and the
-    /// engine narrows that to entries where
-    /// `git_tracked.contains(path)` before the rule sees them.
-    /// File-mode existence rules (`file_exists`, `file_absent`)
-    /// pick this mode when the spec's `git_tracked_only: true`.
-    FileOnly,
-    /// Rule iterates dirs (`ctx.index.dirs()`) and the engine
-    /// narrows that to dirs where
-    /// `dir_has_tracked_files(path, &git_tracked)`. Dir-mode
-    /// existence rules (`dir_exists`, `dir_absent`) pick this
-    /// mode when the spec's `git_tracked_only: true`. The
-    /// filtered index also includes the tracked files
-    /// themselves so a `dir_*` rule's nested per-file checks
-    /// (e.g. `paths:` glob) still match.
-    DirAware,
-}
-
 /// Stamp out the three boilerplate `Rule` impl methods every rule
 /// kind ships: `id`, `level`, `policy_url`. Expects the impl'ing
 /// struct to have fields named `id: String`, `level: Level`, and
@@ -936,12 +1272,28 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
 
     /// Whether this rule reads resources through the relation layer.
     ///
-    /// The engine enables the run-scoped read/decode cache only when an active
-    /// rule opts in, so a configuration without relation rules keeps the
-    /// direct per-file read path unchanged. `key_parity` (R3) and the R2
-    /// test-only relation consumer override this.
+    /// The engine enables the run-scoped read/decode cache only when a
+    /// top-level rule that is not off opts in, so a configuration without
+    /// relation rules keeps the direct per-file read path unchanged. A nested
+    /// `require:` rule does not count: each iteration reads through caches of
+    /// its own. `key_parity`, `cross_file` (for every relation but `identical`)
+    /// and the R2 test-only relation consumer override this.
     fn uses_relations(&self) -> bool {
         false
+    }
+
+    /// The relations of a version 2 plan this rule reads (the `constraint`
+    /// kind's input). The engine evaluates every running rule's, in plan
+    /// order, before rules fan out, so which relation reaches a run-wide
+    /// limit does not depend on rule order. Hidden, as the relation layer is.
+    #[doc(hidden)]
+    fn relation_inputs(
+        &self,
+    ) -> Option<(
+        &std::sync::Arc<crate::relation::plan::Plan>,
+        &[crate::relation::plan::RelationId],
+    )> {
+        None
     }
 
     /// Decorate the configuration-integrity finding produced when
@@ -1037,6 +1389,24 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Under `--changed`, the trigger scope of a full-index rule that reads
+    /// relations ([`crate::relation::TriggerScope`]): in place of
+    /// [`Self::path_scope`], it decides whether the rule runs, never what it
+    /// sees. Default `None`; hidden, as the relation layer is.
+    #[doc(hidden)]
+    fn trigger_scope(&self) -> Option<&crate::relation::TriggerScope> {
+        None
+    }
+
+    /// Whether this rule looks for the file at `path` (root-relative and
+    /// normalized) on disk itself, so it finds the file even where the walk
+    /// leaves it out: `file_exists` with `respect_gitignore: false` on a
+    /// literal path. `fix --dry-run` then predicts a create of `path` without
+    /// asking whether the walk indexes it. Default `false`.
+    fn sees_path_past_walk(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Whether this rule has a file-like scope for which
     /// [`RuleSpec::expect_matches`](crate::RuleSpec::expect_matches) is
     /// meaningful. The default covers ordinary `paths:`-scoped rules.
@@ -1063,7 +1433,11 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
         let scope = self
             .path_scope()
             .or_else(|| self.as_per_file().map(PerFileRule::path_scope));
-        scope.is_some_and(|scope| index.files().any(|entry| scope.matches(&entry.path, index)))
+        scope.is_some_and(|scope| {
+            scope
+                .candidate_files(index)
+                .any(|entry| scope.matches(&entry.path, index))
+        })
     }
 
     /// Whether every file selected by this rule's path scope is secret-bearing
@@ -1102,7 +1476,7 @@ pub trait Rule: Send + Sync + std::fmt::Debug {
             return;
         }
         if let Some(scope) = scope {
-            for entry in ctx.index.files() {
+            for entry in scope.candidate_files(ctx.index) {
                 if scope.matches(&entry.path, ctx.index) {
                     visit(&entry.path);
                 }
@@ -1230,6 +1604,42 @@ pub trait PerFileRule: Send + Sync + std::fmt::Debug {
     fn max_bytes_needed(&self) -> Option<usize> {
         None
     }
+
+    /// Whether this per-file rule enforces the per-rule `findings_per_rule`
+    /// cap across files (ADR-0050 D6). Default `false`.
+    fn enforces_findings_per_rule(&self) -> bool {
+        false
+    }
+}
+
+/// Build the single non-baselinable analysis failure emitted when a rule hits
+/// [`crate::relation::LimitKind::FindingsPerRule`].
+#[must_use]
+pub(crate) fn findings_per_rule_truncation_failure(
+    cap: usize,
+    emitted: usize,
+    suppressed: usize,
+    lower_bound: bool,
+    redacted: bool,
+) -> Violation {
+    let message = if redacted {
+        "relation limit `findings_per_rule` (<redacted>) reached: remaining findings were omitted \
+         to bound run memory and output"
+            .to_string()
+    } else {
+        let omitted = if lower_bound {
+            format!("at least {suppressed}")
+        } else {
+            suppressed.to_string()
+        };
+        let noun = if emitted == 1 { "finding" } else { "findings" };
+        format!(
+            "relation limit `findings_per_rule` ({cap}) reached: emitted {emitted} {noun} and \
+             suppressed {omitted} more; remaining findings were omitted to bound run memory and \
+             output"
+        )
+    };
+    Violation::new(message).as_analysis_failure(AnalysisFailureKind::Evaluation)
 }
 
 /// Rule-major fallback for [`PerFileRule`] implementors.
@@ -1263,14 +1673,40 @@ pub fn eval_per_file<R: PerFileRule + ?Sized>(
     ctx: &Context<'_>,
 ) -> Result<Vec<Violation>> {
     let mut violations = Vec::new();
-    for entry in ctx.index.files() {
-        if !rule.path_scope().matches(&entry.path, ctx.index) {
+    let scope = rule.path_scope();
+    let enforce_cap = rule.enforces_findings_per_rule();
+    let cap = ctx.findings_per_rule_cap();
+    let mut emitted_policy = 0usize;
+    let mut suppressed = 0usize;
+    let mut lower_bound = false;
+    for entry in scope.candidate_files(ctx.index) {
+        if !scope.matches(&entry.path, ctx.index) {
             continue;
+        }
+        if enforce_cap && suppressed > 0 {
+            lower_bound = true;
+            break;
         }
         let full = ctx.root.join(&entry.path);
         match crate::walker::read_for_analysis(&full, entry.size) {
             crate::walker::AnalysisRead::Bytes(bytes) => {
-                violations.extend(rule.evaluate_file(ctx, &entry.path, &bytes)?);
+                let batch = rule.evaluate_file(ctx, &entry.path, &bytes)?;
+                if enforce_cap {
+                    for v in batch {
+                        if v.disposition == FindingDisposition::Violation {
+                            if emitted_policy < cap {
+                                emitted_policy += 1;
+                                violations.push(v);
+                            } else {
+                                suppressed = suppressed.saturating_add(1);
+                            }
+                        } else {
+                            violations.push(v);
+                        }
+                    }
+                } else {
+                    violations.extend(batch);
+                }
             }
             crate::walker::AnalysisRead::Missing => {
                 violations.push(missing_file_violation(&entry.path));
@@ -1282,6 +1718,15 @@ pub fn eval_per_file<R: PerFileRule + ?Sized>(
                 violations.push(unreadable_file_violation(&entry.path, &e));
             }
         }
+    }
+    if enforce_cap && suppressed > 0 {
+        violations.push(findings_per_rule_truncation_failure(
+            cap,
+            emitted_policy,
+            suppressed,
+            lower_bound,
+            ctx.findings_per_rule_is_redacted(),
+        ));
     }
     Ok(violations)
 }
@@ -1314,7 +1759,13 @@ pub fn unreadable_file_violation(rel: &Path, err: &std::io::Error) -> Violation 
 }
 
 /// Runtime context for applying a fix.
+///
+/// Built with [`FixContext::new`] and the `with_*` setters, so a later field is
+/// an addition rather than a breaking change. The fields stay public, to read
+/// and to assign.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FixContext<'a> {
     pub root: &'a Path,
     /// When true, fixers must describe what they would do without
@@ -1352,231 +1803,149 @@ pub struct FixContext<'a> {
     pub stage_ops: Option<&'a RefCell<Vec<FixEdit>>>,
     /// Complete child-process environment; see [`Context::process_environment`].
     pub process_environment: Option<&'a std::collections::BTreeMap<String, String>>,
+    /// The rule's path selection reads the environment, so its findings show
+    /// `<redacted>` for the path. A fixer's warning on stderr, which no
+    /// embedder scrubs, shows the same ([`Self::shown_path`]).
+    pub paths_sensitive: bool,
+    /// An `extends:`'d ruleset or a nested config, sources that may not run
+    /// commands, contributed to the owning rule
+    /// ([`RuleSpec::extended_source`](crate::RuleSpec::extended_source)). Its
+    /// fixes never write alint's own configuration, which may
+    /// ([`Self::write_refusal`]), and never outside the root, whatever
+    /// [`Self::allow_out_of_root`] says.
+    pub extended_source: bool,
+    /// The resolved files the loaded configuration came from (its top-level
+    /// file and local `extends:` targets), which a fix from an
+    /// [`extended_source`](Self::extended_source) rule never writes. Empty by
+    /// default; files with a name configuration discovery accepts are refused
+    /// regardless.
+    pub config_files: &'a [PathBuf],
+    /// Subset of [`Self::config_files`] reachable only via an environment-chosen
+    /// `extends:` entry: a refusal on one of these structurally displays
+    /// `<redacted>` instead of quoting the path.
+    #[doc(hidden)]
+    pub environment_config_files: &'a [PathBuf],
+    /// The walk of [`Self::root`], while it still matches the tree: a file it
+    /// reached without a symlink needs no file system call to tell that a fix
+    /// stays out of a Git directory ([`Self::write_refusal`]). The engine sets
+    /// it for each pass and clears it at the first rule whose op may move or
+    /// remove a file. `None` checks each path on disk.
+    pub index: Option<&'a crate::walker::FileIndex>,
 }
 
-impl FixContext<'_> {
-    /// Persist a whole-file write of `bytes` for the file whose absolute path
-    /// is `abs`. In compose mode the bytes are buffered for the engine's single
-    /// per-file flush; otherwise they are written atomically now — byte-for-byte
-    /// the same as a direct [`write_atomic`]. Content fixers call this instead
-    /// of `write_atomic` so the engine can unify the write path.
-    ///
-    /// The compose buffer is keyed by the *resolved write target*
-    /// (`resolve_write_target`): a symlink and its in-tree target coalesce to
-    /// one entry, so two fixers touching the same underlying file through
-    /// different paths compose (the second reads the first's buffered write)
-    /// exactly as they would when writing straight to disk.
-    ///
-    /// # Errors
-    /// Propagates the underlying [`write_atomic`] I/O error in direct mode;
-    /// buffering in compose mode is infallible.
-    pub fn commit_write(&self, abs: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        // A dry run must write NOTHING: every fixer guards `if ctx.dry_run` before
-        // reaching here, and the fixpoint's cap-confirmation pass relies on that
-        // (it runs `fix_run(dry_run=true)` purely to test convergence). Assert the
-        // invariant at the choke point so a fixer that forgets the guard fails
-        // loudly in tests/debug rather than silently mutating the tree.
-        debug_assert!(
-            !self.dry_run,
-            "commit_write reached during a dry run; a fixer must check ctx.dry_run before writing"
-        );
-        // Release-safe backstop (the assert is compiled out in release): a dry run
-        // writes NOTHING, so a fixer that forgot its `ctx.dry_run` guard becomes a
-        // silent no-op here instead of mutating the tree during, e.g., the
-        // fixpoint's cap-confirmation pass.
-        if self.dry_run {
-            return Ok(());
-        }
-        match self.compose {
-            Some(buf) => {
-                buf.borrow_mut()
-                    .insert(resolve_write_target(abs), bytes.to_vec());
-                Ok(())
-            }
-            None => write_atomic(abs, bytes),
-        }
-    }
-
-    /// True when a content fixer earlier in this pass has already composed a
-    /// pending whole-file write for `abs` (coalesced by resolved target, so a
-    /// symlink and its target share the answer). A whole-file op (remove /
-    /// rename) MUST yield when this is true: the pending content write is
-    /// flushed *after* the fixer loop, so acting on the pre-edit file now would
-    /// let the flush resurrect the removed/renamed path or strand the composed
-    /// bytes at a vacated path (a file-duplication corruption). Returns `false`
-    /// when there is no compose buffer (a `--dry-run` pass composes nothing).
-    pub fn has_pending_write(&self, abs: &Path) -> bool {
-        self.compose
-            .is_some_and(|buf| buf.borrow().contains_key(&resolve_write_target(abs)))
-    }
-}
-
-/// The result of applying (or simulating) one fix against one violation.
-#[derive(Debug, Clone)]
-pub enum FixOutcome {
-    /// The fix was applied (or would be, under `dry_run`). The string
-    /// is a human-readable one-liner — e.g. `"created LICENSE"`,
-    /// `"would remove target/debug.log"`.
-    Applied(String),
-    /// The fixer intentionally did nothing; the string explains why
-    /// (e.g. `"already exists"`, `"no path on violation"`). This is
-    /// distinct from a hard error returned via `Result::Err`.
-    Skipped(String),
-}
-
-/// A proposed fix expressed as data, so a caller can turn it into an
-/// editor edit (an LSP `WorkspaceEdit`) instead of writing the file.
-/// Returned by [`Fixer::fix_edit`]. Paths are relative to the alint
-/// root, matching [`Violation::path`].
-///
-/// `fix_edit` is the non-writing sibling of [`Fixer::apply`]: `apply`
-/// mutates the filesystem (for `alint fix`); `fix_edit` describes the
-/// same change so the editor can apply it to the buffer (with undo).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FixEdit {
-    /// Replace the full contents of an existing file.
-    SetContent { path: PathBuf, content: Vec<u8> },
-    /// Create a file that doesn't exist yet.
-    CreateFile { path: PathBuf, content: Vec<u8> },
-    /// Delete a file.
-    DeleteFile { path: PathBuf },
-    /// Rename a file (same directory or not).
-    RenameFile { from: PathBuf, to: PathBuf },
-    /// Replace the half-open byte range `[range.start, range.end)` of an
-    /// existing file with `content`. The range is in bytes against the
-    /// file's current contents. This is the workhorse of *located* edits
-    /// (Phase 1+): several disjoint `ReplaceRange`s against one file can
-    /// be batched, ordered, and spliced in a single pass. No Phase-0
-    /// fixer emits one, but the primitive splice and the batching engine
-    /// are built and tested here.
-    ReplaceRange {
-        path: PathBuf,
-        range: std::ops::Range<usize>,
-        content: Vec<u8>,
-    },
-    /// Set the permission bits of a file (a `chmod`). `mode` is the full
-    /// mode word (e.g. `0o755`). Applied only on Unix; on other platforms the
-    /// host rule never fires, so this is unreachable. Emitted by the `ChmodFixer`
-    /// (the `chmod` fix op on `executable_bit` / `shebang_has_executable`); the
-    /// fixer performs the `set_permissions` itself and records this in the stage
-    /// sink so `fix --diff` renders the mode change.
-    SetMode { path: PathBuf, mode: u32 },
-}
-
-/// How safe a fix is to apply automatically. A [`CollectedEdit`] declares
-/// its tier; `alint fix` filters against the user's chosen threshold
-/// (`Safe` by default, `Unsafe` with `--unsafe-fixes`).
-///
-/// The `Ord` is the application order: `Safe < Unsafe < Suggestion <
-/// Never`, so "would this apply at `threshold`?" is `self <= threshold`
-/// for the two *applying* tiers. `Suggestion` is shown but never applied;
-/// `Never` is collected for provenance only and neither applied nor
-/// suggested. See auto-fix.md 5.5 and ADR-0017.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Applicability {
-    /// Behavior-preserving; applied by a bare `alint fix`.
-    Safe,
-    /// May change semantics; applied only with `--unsafe-fixes`.
-    Unsafe,
-    /// Never applied automatically; surfaced as [`FixStatus::Suggested`](crate::FixStatus).
-    Suggestion,
-    /// Collected for analysis/provenance only; never applied, never
-    /// suggested for automatic application.
-    Never,
-}
-
-impl Applicability {
-    /// Whether an edit at this tier is *applied* when the user opted into
-    /// applying up to `threshold` (`Safe` for a bare `alint fix`, `Unsafe`
-    /// for `--unsafe-fixes`). `Suggestion` and `Never` never apply.
+impl<'a> FixContext<'a> {
+    /// A context for fixing the tree at `root`, writing straight to disk (or
+    /// only describing, when `dry_run`), with no size cap, root confinement,
+    /// no compose buffer or stage sink, the inherited process environment,
+    /// and paths shown as they are.
     #[must_use]
-    pub fn applies_at(self, threshold: Applicability) -> bool {
-        matches!(self, Applicability::Safe | Applicability::Unsafe) && self <= threshold
-    }
-
-    /// Whether an edit at this tier is *suggested* (shown, not applied)
-    /// under `threshold`: an `Unsafe` edit the user did not opt into, or a
-    /// `Suggestion`. `Never` is never suggested; an applied tier is not
-    /// "merely" suggested.
-    #[must_use]
-    pub fn suggested_at(self, threshold: Applicability) -> bool {
-        match self {
-            Applicability::Suggestion => true,
-            Applicability::Unsafe => !self.applies_at(threshold),
-            Applicability::Safe | Applicability::Never => false,
+    pub fn new(root: &'a Path, dry_run: bool) -> Self {
+        Self {
+            root,
+            dry_run,
+            fix_size_limit: None,
+            allow_out_of_root: false,
+            compose: None,
+            stage_ops: None,
+            process_environment: None,
+            paths_sensitive: false,
+            extended_source: false,
+            config_files: &[],
+            environment_config_files: &[],
+            index: None,
         }
     }
-}
 
-/// The value a structured edit's target query must hold *after* the edit
-/// applies — the right-hand side of the localized-equivalence (`PutGet`)
-/// check the engine runs before committing a located edit.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ExpectedValue {
-    /// The query must resolve to exactly this scalar.
-    Scalar(serde_json::Value),
-    /// The query must match nothing (used by `*_path_absent` /
-    /// `remove_value`: after a batched multi-node removal, array indices
-    /// shift, so only re-running the query and asserting zero matches is
-    /// correct).
-    Absent,
-    /// The query must resolve to a STRING that matches this regex (its source).
-    /// Used by `*_path_matches` + `replace`: the fixer rewrites the value so it
-    /// satisfies the rule's `matches:` pattern, and this re-checks that goal
-    /// (stored as the source string, since `regex::Regex` is not `PartialEq`).
-    Matches(String),
-}
+    /// Sets [`Self::fix_size_limit`].
+    #[must_use]
+    pub fn with_fix_size_limit(mut self, fix_size_limit: Option<u64>) -> Self {
+        self.fix_size_limit = fix_size_limit;
+        self
+    }
 
-/// An executable post-edit check the engine can run *without knowing the
-/// op* that produced the edit. This is the load-bearing verification
-/// obligation the design's translation-validation rests on (R-VERIFY): a
-/// fixer returns not just an edit but the means to prove the edit did what
-/// the rule wanted, so the engine can demote an edit whose result does not
-/// verify to a [`FixStatus::Suggested`](crate::FixStatus) instead of writing bad bytes.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EditVerifier {
-    /// No semantic check (whole-file normalizers): the edit is its own
-    /// specification. The engine still confirms the write succeeded.
-    None,
-    /// Re-parse the post-edit bytes in `format` (syntactic validity) and
-    /// re-run the `JSONPath` `query` against them, asserting the result
-    /// matches `expect`.
-    ///
-    /// `query` is the *owned* `JSONPath` source string (the rule's
-    /// `path_src`), NOT a borrowed `serde_json_path::NormalizedPath`: a
-    /// `NormalizedPath` borrows the parsed `Value` that drops when
-    /// `collect_edits` returns (a dangling borrow), and it cannot express
-    /// `Absent` after index shifts anyway. Re-running the source query is
-    /// the only correct check.
-    Structured {
-        format: crate::structured_format::Format,
-        query: String,
-        expect: ExpectedValue,
-    },
-}
+    /// Sets [`Self::allow_out_of_root`].
+    #[must_use]
+    pub fn with_allow_out_of_root(mut self, allow_out_of_root: bool) -> Self {
+        self.allow_out_of_root = allow_out_of_root;
+        self
+    }
 
-/// A tag marking edits that must not co-apply in a single pass even when
-/// their byte ranges are disjoint (e.g. two rewrites of the same logical
-/// node reached by different queries). The concrete grouping policy is
-/// pinned when the first isolation-needing op ships (Phase 2+); Phase 0
-/// carries the field and exercises exclusion with a fixture rule.
-pub type GroupId = u32;
+    /// Sets [`Self::compose`].
+    #[must_use]
+    pub fn with_compose(
+        mut self,
+        compose: Option<&'a RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
+    ) -> Self {
+        self.compose = compose;
+        self
+    }
 
-/// A single proposed edit plus everything the engine needs to decide
-/// whether and how to apply it *without knowing the op that produced it*:
-/// its tier, its post-edit verification obligation, and its
-/// mutual-exclusion group. Returned by [`Fixer::collect_edits`].
-///
-/// This refines ADR-0017 decision 1 / auto-fix.md 5.2.1, whose
-/// `collect_edits -> Vec<(FixEdit, Applicability)>` cannot carry the
-/// verifier the Safe acceptance test needs.
-#[derive(Debug, Clone)]
-pub struct CollectedEdit {
-    pub edit: FixEdit,
-    pub applicability: Applicability,
-    pub verify: EditVerifier,
-    pub isolation_group: Option<GroupId>,
+    /// Sets [`Self::stage_ops`].
+    #[must_use]
+    pub fn with_stage_ops(mut self, stage_ops: Option<&'a RefCell<Vec<FixEdit>>>) -> Self {
+        self.stage_ops = stage_ops;
+        self
+    }
+
+    /// Sets [`Self::process_environment`].
+    #[must_use]
+    pub fn with_process_environment(
+        mut self,
+        process_environment: Option<&'a std::collections::BTreeMap<String, String>>,
+    ) -> Self {
+        self.process_environment = process_environment;
+        self
+    }
+
+    /// Sets [`Self::paths_sensitive`].
+    #[must_use]
+    pub fn with_paths_sensitive(mut self, paths_sensitive: bool) -> Self {
+        self.paths_sensitive = paths_sensitive;
+        self
+    }
+
+    /// Sets [`Self::extended_source`].
+    #[must_use]
+    pub fn with_extended_source(mut self, extended_source: bool) -> Self {
+        self.extended_source = extended_source;
+        self
+    }
+
+    /// Sets [`Self::config_files`].
+    #[must_use]
+    pub fn with_config_files(mut self, config_files: &'a [PathBuf]) -> Self {
+        self.config_files = config_files;
+        self
+    }
+
+    /// Sets [`Self::environment_config_files`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_environment_config_files(
+        mut self,
+        environment_config_files: &'a [PathBuf],
+    ) -> Self {
+        self.environment_config_files = environment_config_files;
+        self
+    }
+
+    /// Sets [`Self::index`].
+    #[must_use]
+    pub fn with_index(mut self, index: Option<&'a crate::walker::FileIndex>) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// `path` as a fixer's stderr warning may print it: `<redacted>` when
+    /// [`Self::paths_sensitive`].
+    #[must_use]
+    pub fn shown_path<'p>(&self, path: &'p Path) -> std::borrow::Cow<'p, str> {
+        if self.paths_sensitive {
+            std::borrow::Cow::Borrowed(crate::CONFIGURATION_MASK)
+        } else {
+            path.to_string_lossy()
+        }
+    }
 }
 
 /// A mechanical corrector for a specific rule's violations.
@@ -1701,233 +2070,58 @@ pub trait Fixer: Send + Sync + std::fmt::Debug {
         let _ = violation;
         true
     }
+
+    /// The directory this fixer creates, as configured (root-relative), for a
+    /// fixer that creates one (`dir_create`) and so has no [`FixEdit`] form.
+    /// `fix --dry-run` checks it against the walk, as it checks a
+    /// [`FixEdit::CreateFile`]. Default `None`.
+    fn created_dir(&self) -> Option<&Path> {
+        None
+    }
+
+    /// The file this fixer creates for `violation` and its content, resolved
+    /// as [`apply`](Self::apply) resolves them under the owning rule's
+    /// `allow_out_of_root`, for a fixer that creates one (`file_create`,
+    /// `create_and_register`'s missing member). `fix --dry-run` checks it
+    /// against the walk, and reads a created ignore file's content from it.
+    /// [`fix_edit`](Self::fix_edit) cannot serve: the editor form never leaves
+    /// the root, for the target or for a `content_from`. Default `None`.
+    fn created_file(
+        &self,
+        violation: &Violation,
+        root: &Path,
+        allow_out_of_root: bool,
+    ) -> Option<(PathBuf, Vec<u8>)> {
+        let _ = (violation, root, allow_out_of_root);
+        None
+    }
+
+    /// Whether the file this fixer creates ([`created_file`](Self::created_file))
+    /// needs its directory to exist already (`file_create` with
+    /// `create_parents: false`). A real `fix` declines the create until it
+    /// does. Another create in the same run can make the directory, so a
+    /// preview (`--dry-run`, `--diff`) reports the create from
+    /// [`apply`](Self::apply) and the engine declines it after the pass unless
+    /// the directory exists or a create in the pass makes it. Default `false`.
+    fn needs_existing_directory(&self) -> bool {
+        false
+    }
 }
 
-/// Result of [`read_for_fix`] — either the bytes of the file,
-/// or a [`FixOutcome::Skipped`] the caller should return.
-///
-/// Content-editing fixers (`file_prepend`, `file_append`,
-/// `file_trim_trailing_whitespace`, …) funnel their initial read
-/// through this helper so the `fix_size_limit` guard is enforced
-/// uniformly: over-limit files are reported as `Skipped` with a
-/// clear reason, and a one-line warning is printed to stderr so
-/// scripted runs notice.
-#[derive(Debug)]
-pub enum ReadForFix {
-    Bytes(Vec<u8>),
-    Skipped(FixOutcome),
-}
+#[path = "rule_git_tracked.rs"]
+mod git_tracked;
+pub use git_tracked::GitTrackedMode;
 
-/// Check whether `abs` is within the `fix_size_limit` on `ctx`.
-/// Returns `Some(outcome)` when the file is over-limit (the
-/// caller returns this directly); returns `None` when the fix
-/// can proceed. Emits a one-line stderr warning on over-limit.
-///
-/// Use this in fixers that modify the file without reading the
-/// full body (e.g. streaming append). For read-modify-write
-/// flows, prefer [`read_for_fix`] which folds the check in.
-pub fn check_fix_size(
-    abs: &Path,
-    display_path: &std::path::Path,
-    ctx: &FixContext<'_>,
-) -> Result<Option<FixOutcome>> {
-    let Some(limit) = ctx.fix_size_limit else {
-        return Ok(None);
-    };
-    let metadata = std::fs::metadata(abs).map_err(|source| crate::error::Error::Io {
-        path: abs.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > limit {
-        let reason = format!(
-            "{} is {} bytes; exceeds fix_size_limit ({}). Raise \
-             `fix_size_limit` in .alint.yml (or set it to `null` to disable) \
-             to fix files this large.",
-            display_path.display(),
-            metadata.len(),
-            limit,
-        );
-        eprintln!("alint: warning: {reason}");
-        return Ok(Some(FixOutcome::Skipped(reason)));
-    }
-    Ok(None)
-}
+#[path = "rule_fix_edit.rs"]
+mod fix_edit;
+pub use fix_edit::{
+    Applicability, CollectedEdit, EditVerifier, ExpectedValue, FixEdit, FixOutcome, GroupId,
+};
 
-/// Read `abs` subject to the size limit on `ctx`. Over-limit
-/// files return `ReadForFix::Skipped(Outcome::Skipped(_))` and
-/// emit a one-line stderr warning; in-limit files return
-/// `ReadForFix::Bytes(...)`. Pass-through I/O errors propagate.
-pub fn read_for_fix(
-    abs: &Path,
-    display_path: &std::path::Path,
-    ctx: &FixContext<'_>,
-) -> Result<ReadForFix> {
-    // In compose mode, an earlier fixer's write for this file lives in the
-    // buffer, not on disk; read it back so fixers compose in config order.
-    // Keyed by the resolved write target (matching `commit_write`), so a read
-    // through a symlink sees a write made through the target and vice versa.
-    // The bytes were already size-checked on their first (disk) read, so the
-    // cap is not re-applied to in-memory bytes.
-    if let Some(buf) = ctx.compose
-        && let Some(bytes) = buf.borrow().get(&resolve_write_target(abs))
-    {
-        return Ok(ReadForFix::Bytes(bytes.clone()));
-    }
-    // Refuse a non-regular file (FIFO / socket / device) BEFORE the read: a bare
-    // `std::fs::read` opens a named pipe `O_RDONLY` and BLOCKS until a writer
-    // appears, hanging the whole `fix` run -- including the `--dry-run` / `--diff`
-    // previews users run to stay safe. The walker prunes special files at index
-    // time, but a fixer can be handed a config-verbatim path that skips the walker
-    // (a `sync_from` `targets:` list entry or `source:`), so this direct-read path
-    // must guard exactly as `read_capped` / `open_regular` do. A stat error (e.g. a
-    // missing file) falls through so the read surfaces the same I/O error callers
-    // already handle.
-    if std::fs::metadata(abs).is_ok_and(|m| !m.is_file()) {
-        return Ok(ReadForFix::Skipped(FixOutcome::Skipped(format!(
-            "{} is not a regular file",
-            display_path.display()
-        ))));
-    }
-    if let Some(outcome) = check_fix_size(abs, display_path, ctx)? {
-        return Ok(ReadForFix::Skipped(outcome));
-    }
-    let bytes = std::fs::read(abs).map_err(|source| crate::error::Error::Io {
-        path: abs.to_path_buf(),
-        source,
-    })?;
-    Ok(ReadForFix::Bytes(bytes))
-}
-
-/// The canonical underlying file a write to `path` ultimately modifies, with
-/// EVERY symlink in the path resolved — a symlinked file AND a file reached
-/// through a symlinked directory both collapse to the same real path. The
-/// compose buffer keys on this so two paths that alias one underlying file
-/// coalesce to a single entry and compose, exactly as the direct-write path
-/// does (a temp+rename through either alias lands on the same real file).
-///
-/// This is a FULL canonicalization, deliberately stronger than
-/// [`write_atomic`]'s own final-component symlink check (which exists only to
-/// preserve the final link node during its rename): keying must reflect the
-/// real file, not the spelling. Falls back to `path` when it cannot be
-/// canonicalized (e.g. a race deleted it), so a key is never lost.
-#[must_use]
-pub(crate) fn resolve_write_target(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Write `bytes` to `path` atomically: write a uniquely-named sibling temp
-/// file, copy the original's permissions onto it (so an existing mode — notably
-/// the executable bit — survives), `fsync`, then rename it over `path`. Unlike
-/// `std::fs::write` (open-truncate-then-write), a crash or I/O error mid-write
-/// leaves the original intact rather than truncated. The temp is a sibling so
-/// the rename is atomic on the same filesystem, and it is cleaned up on
-/// failure. Writes THROUGH a symlink to its canonical target, preserving the
-/// link. (Manual temp, no `tempfile` runtime dependency.) An existing
-/// read-only target is refused with `PermissionDenied` rather than replaced
-/// (the rename would otherwise succeed on directory permissions alone).
-///
-/// Lives in `alint-core` so both the fixers (`alint-rules`) and the engine's
-/// compose flush share one implementation; `alint-rules::io` re-exports it.
-///
-/// # Errors
-/// Propagates any I/O error from creating, writing, syncing, or renaming.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    // Unique sibling name: the pid distinguishes concurrent processes, the
-    // atomic counter distinguishes concurrent threads in this process.
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // Write THROUGH a symlink to its (canonical) target, preserving the link.
-    // A bare temp+rename on the link path would replace the link NODE with a
-    // regular file, silently diverging it from its target (common for a
-    // symlinked LICENSE / README in a monorepo). `canonicalize` needs the
-    // target to exist, which it does: every caller has just read the file. A
-    // broken symlink errors here rather than clobbering the link (unlike the
-    // key-only `resolve_write_target`, which falls back so a key is never lost).
-    let resolved = match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
-        _ => path.to_path_buf(),
-    };
-    let path = resolved.as_path();
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf);
-    // Refuse to replace a file we could not write in place. A temp+rename only
-    // needs write access to the DIRECTORY, so without this check a `chmod 444`
-    // file (or a Perforce checkout not yet opened for edit) would be silently
-    // rewritten -- unlike a plain in-place write, which fails with EACCES. The
-    // caller reports the error (the engine downgrades the item to a fix error),
-    // so the violation stands visibly instead.
-    if let Ok(meta) = std::fs::metadata(path) {
-        refuse_unwritable(path, &meta)?;
-    }
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    // A short, fixed-shape name: the target's own name is NOT embedded, so a
-    // long basename (> ~230 bytes) cannot push the temp past NAME_MAX (255 on
-    // most filesystems; the old `.{name}.alint-fix.{pid}.{n}` failed with
-    // ENAMETOOLONG / os error 36). pid + counter keep it unique.
-    let tmp = dir.join(format!(".alint-fix.{}.{n}.tmp", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        // Preserve the original file's mode when it exists (a rewrite) -- AFTER
-        // the write, not before. A `write()` clears the setuid/setgid bits (the
-        // kernel's `should_remove_suid`), so copying the mode before writing
-        // would silently drop S_ISUID/S_ISGID from a setgid group helper or the
-        // like. Applying the mode after the last write preserves the full mode
-        // word (the plain executable bit survived either way, which is why the
-        // ordering bug went unnoticed).
-        if let Ok(meta) = std::fs::metadata(path) {
-            f.set_permissions(meta.permissions())?;
-        }
-        f.sync_all()
-    };
-    if let Err(e) = write().and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// `Err(PermissionDenied)` when the existing file at `path` is not writable in
-/// place by this process.
-///
-/// `Permissions::readonly()` alone is not enough: on unix it is true only when
-/// EVERY write bit is clear, so a `0464` file (owner may not write, group may)
-/// or a `0644` file owned by another user passed. The authoritative check is
-/// the kernel's own: open the file for writing (append mode, no truncation, no
-/// bytes written; mtime is untouched). `readonly()` is kept as well so a
-/// `chmod 444` file stays refused even for root, whose open would succeed.
-/// Only a regular file is probed (opening a FIFO for writing could block).
-fn refuse_unwritable(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
-    let refuse = |msg: String| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            msg,
-        ))
-    };
-    if meta.permissions().readonly() {
-        return refuse(format!(
-            "refusing to overwrite read-only file {}",
-            path.display()
-        ));
-    }
-    if meta.is_file() {
-        match std::fs::OpenOptions::new().append(true).open(path) {
-            Ok(_) => {}
-            // Vanished since `metadata`: nothing to protect; the write creates it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return refuse(format!(
-                    "refusing to overwrite {}: not writable in place ({e})",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+#[path = "rule_fix_io.rs"]
+mod fix_io;
+pub(crate) use fix_io::resolve_write_target;
+pub use fix_io::{ReadForFix, check_fix_size, read_for_fix, read_source_for_fix, write_atomic};
 
 #[cfg(test)]
 #[path = "rule_tests.rs"]

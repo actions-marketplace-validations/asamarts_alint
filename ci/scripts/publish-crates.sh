@@ -96,7 +96,7 @@ fi
 crate_version_exists() {
   local crate="$1" version="$2"
   curl -sS -o /dev/null -w '%{http_code}' \
-    -A "alint-publish-script/${VERSION} (https://github.com/asamarts/alint)" \
+    -A "alint-publish-script/${VERSION} (https://github.com/zeropier/alint)" \
     "https://crates.io/api/v1/crates/${crate}/${version}" \
     | grep -q '^200$'
 }

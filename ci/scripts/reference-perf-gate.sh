@@ -11,10 +11,13 @@
 #      Nothing is committed as a baseline, so neither the host nor the
 #      toolchain can drift it.
 #   2. Syscalls. read/stat-family counts for the alint process (spawned
-#      children excluded, see syscall-counts.py) on the 10k trees. A family
+#      children excluded, see syscall-counts.py) on the 10k trees. Any family
+#      (including `probe`, stats of `.git`, `.jj`, `.gitignore` and `.ignore`)
 #      more than 32 calls over the reference fails: fixed per-run probes differ
-#      by a few calls, a per-file regression by thousands. A run strace could
-#      not trace, or one alint did not complete, is a tooling failure.
+#      by a few calls, a per-file or per-directory regression by hundreds or
+#      thousands (ADR-0048 decision 5a retired ADR-0045's per-directory probe
+#      allowance once the owned parallel walker landed, #573). A run strace
+#      could not trace, or one alint did not complete, is a tooling failure.
 #
 # S4 is not compared: it extends bundled rulesets that arrived in v0.19, so the
 # reference binary cannot load it. A breach exits 1; so does a gate that cannot
@@ -57,7 +60,7 @@ for tool in valgrind strace; do
   fi
 done
 if [[ "$(gungraun-runner --version 2>/dev/null | awk '{print $NF}')" != "$GUNGRAUN_VERSION" ]]; then
-  cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked \
+  RUSTFLAGS='' cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked \
     || tooling_failure "could not install gungraun-runner v${GUNGRAUN_VERSION}"
 fi
 
@@ -143,12 +146,13 @@ for scenario in "${SCENARIOS[@]}"; do
   while read -r family ref_count; do
     head_count="$(awk -v f="$family" '$1 == f {print $2}' "$work/$scenario-head.counts")"
     extra=$((head_count - ref_count))
+    allowance="$SYSCALL_ALLOWANCE"
     mark=""
-    if (( extra > SYSCALL_ALLOWANCE )); then
+    if (( extra > allowance )); then
       mark=" (over)"
       syscall_breach=true
     fi
-    syscall_rows+="| ${scenario}_10k | ${family} | ${ref_count} | ${head_count} | ${extra}${mark} |"$'\n'
+    syscall_rows+="| ${scenario}_10k | ${family} | ${ref_count} | ${head_count} | ${extra}${mark} | ${allowance} |"$'\n'
   done < "$work/$scenario-reference.counts"
 done
 
@@ -160,7 +164,7 @@ fi
 summary "### Reference perf gate (${REFERENCE}): ${verdict}" "" \
   "S1-S3, HEAD against the ${REFERENCE} binary, both measured by HEAD's harness." "" \
   "| Bench | ${REFERENCE} | HEAD | Delta (limit +${IR_LIMIT}%) |" "|---|---:|---:|---:|" "$ir_rows" "" \
-  "| Tree | Family | ${REFERENCE} | HEAD | Extra (allowance ${SYSCALL_ALLOWANCE}) |" "|---|---|---:|---:|---:|" \
+  "| Tree | Family | ${REFERENCE} | HEAD | Extra | Allowance |" "|---|---|---:|---:|---:|---:|" \
   "$syscall_rows"
 printf '%s\n' "$syscall_rows"
 if [[ "$verdict" != pass ]]; then

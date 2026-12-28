@@ -11,9 +11,6 @@ model {
   alint.cli.alintBin -> alint.cli.rules
   alint.cli.alintBin -> alint.tooling.testkit
   alint.tooling.bench -> alint.cli.core
-  alint.tooling.bench -> alint.cli.dsl
-  alint.tooling.bench -> alint.cli.output
-  alint.tooling.bench -> alint.cli.rules
   alint.cli.dsl -> alint.cli.core
   alint.lspServer.lspd -> alint.cli.core
   alint.lspServer.lspd -> alint.cli.dsl
@@ -30,17 +27,21 @@ model {
   alint.tooling.xtask -> alint.cli.rules
   alint.tooling.xtask -> alint.tooling.testkit
   // Dev/build-only edges (dashed via the `dev` kind).
+  alint.tooling.bench -[dev]-> alint.cli.dsl
+  alint.tooling.bench -[dev]-> alint.cli.output
+  alint.tooling.bench -[dev]-> alint.cli.rules
   alint.cli.dsl -[dev]-> alint.cli.rules
   alint.tooling.e2e -[dev]-> alint.cli.core
   alint.tooling.e2e -[dev]-> alint.cli.dsl
   alint.tooling.e2e -[dev]-> alint.cli.output
   alint.tooling.e2e -[dev]-> alint.cli.rules
   alint.tooling.e2e -[dev]-> alint.tooling.testkit
+  alint.tooling.consumer -[dev]-> alint.cli.core
 }
 
 views {
   view crateGraph {
     title 'Crate dependency graph'
-    include alint.cli.alintBin, alint.cli.core, alint.cli.dsl, alint.cli.output, alint.cli.rules, alint.lspServer.lspd, alint.tooling.bench, alint.tooling.e2e, alint.tooling.testkit, alint.tooling.xtask
+    include alint.cli.alintBin, alint.cli.core, alint.cli.dsl, alint.cli.output, alint.cli.rules, alint.lspServer.lspd, alint.tooling.bench, alint.tooling.consumer, alint.tooling.e2e, alint.tooling.testkit, alint.tooling.xtask
   }
 }

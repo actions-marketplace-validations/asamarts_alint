@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use alint_core::template::{PathTokens, TokenSet, render_message, render_path};
+use alint_core::template::{PathTemplate, PathTokens, render_message};
 use alint_core::{
     Context, Error, Level, RelatedLocation, Result, Rule, RuleSpec, Scope, Violation,
 };
@@ -54,7 +54,7 @@ pub struct UniqueByRule {
     policy_url: Option<String>,
     message: Option<String>,
     select_scope: Scope,
-    key_template: String,
+    key_template: PathTemplate,
     case_insensitive: bool,
 }
 
@@ -70,6 +70,30 @@ impl Rule for UniqueByRule {
         true
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&std::path::Path),
+    ) {
+        let manifest_sensitive = self
+            .select_scope
+            .sensitive_manifest_sources()
+            .next()
+            .is_some();
+        for path in self.select_scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        for entry in self.select_scope.candidate_files(ctx.index) {
+            if self.select_scope.matches(&entry.path, ctx.index) {
+                visit(&entry.path);
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         // Group in a hash map (one hash per file instead of ~log2(n) string
         // comparisons in an ordered map), then sort only the colliding groups
@@ -77,13 +101,13 @@ impl Rule for UniqueByRule {
         // Storing `Arc<Path>` re-uses the walker's per-file allocation rather
         // than copying bytes through a `PathBuf`.
         let mut groups: HashMap<String, Vec<std::sync::Arc<std::path::Path>>> = HashMap::new();
-        let needed = TokenSet::of(&self.key_template);
-        for entry in ctx.index.files() {
+        let needed = self.key_template.tokens();
+        for entry in self.select_scope.candidate_files(ctx.index) {
             if !self.select_scope.matches(&entry.path, ctx.index) {
                 continue;
             }
             let tokens = PathTokens::from_path_with(&entry.path, needed);
-            let mut key = render_path(&self.key_template, &tokens);
+            let mut key = self.key_template.render(&tokens).into_owned();
             if self.case_insensitive {
                 key = key.to_lowercase();
             }
@@ -127,7 +151,7 @@ impl UniqueByRule {
     fn format_message(&self, key: &str, paths: &[std::sync::Arc<std::path::Path>]) -> String {
         let paths_joined = paths
             .iter()
-            .map(|p| p.display().to_string())
+            .map(crate::slash)
             .collect::<Vec<_>>()
             .join(", ");
         if let Some(user) = self.message.as_deref() {
@@ -193,6 +217,15 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "unique_by `key` must not be empty",
         ));
     }
+    let key_template = if spec.extra.contains_key("key") {
+        PathTemplate::new(opts.key, spec)
+    } else {
+        // When `key:` is omitted inside a nested rule (`spec.rendered == true`),
+        // serde's default `"{basename}"` must still expand per matched file
+        // rather than treating `"{basename}"` as a literal rendered string.
+        let unrendered = RuleSpec::new(&spec.id, &spec.kind, spec.level);
+        PathTemplate::new(opts.key, &unrendered)
+    };
     let select_scope = Scope::from_patterns(&[opts.select])?;
     Ok(Box::new(UniqueByRule {
         id: spec.id.clone(),
@@ -200,7 +233,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         policy_url: spec.policy_url.clone(),
         message: spec.message.clone(),
         select_scope,
-        key_template: opts.key,
+        key_template,
         case_insensitive: opts.case_insensitive,
     }))
 }
@@ -235,25 +268,14 @@ mod tests {
             policy_url: None,
             message: None,
             select_scope: Scope::from_patterns(&[select.to_string()]).unwrap(),
-            key_template: key.to_string(),
+            key_template: key.into(),
             case_insensitive,
         }
     }
 
     fn eval(rule: &UniqueByRule, files: &[&str]) -> Vec<Violation> {
         let idx = index(files);
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx);
         rule.evaluate(&ctx).unwrap()
     }
 
@@ -351,7 +373,7 @@ mod tests {
             policy_url: None,
             message: None,
             select_scope: Scope::from_patterns(&["**/*".to_string()]).unwrap(),
-            key_template: default_key(),
+            key_template: default_key().as_str().into(),
             case_insensitive: false,
         };
         let v = eval(&r, &["src/a/mod.rs", "src/b/mod.rs"]);
@@ -366,7 +388,7 @@ mod tests {
             policy_url: None,
             message: None,
             select_scope: Scope::from_patterns(&["**/*".to_string()]).unwrap(),
-            key_template: default_key(),
+            key_template: default_key().as_str().into(),
             case_insensitive: false,
         };
         let v = eval(&r, &["src/foo.rs", "src/foo.md"]);

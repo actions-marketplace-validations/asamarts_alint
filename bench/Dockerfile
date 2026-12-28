@@ -10,7 +10,7 @@
 # tool requires re-publishing the image and re-running the
 # competitive numbers.
 #
-# Built + pushed to `ghcr.io/asamarts/alint-bench:<tag>` by
+# Built + pushed to `ghcr.io/zeropier/alint-bench:<tag>` by
 # `.github/workflows/bench-docker.yml` on tag pushes and on
 # manual dispatch.
 #
@@ -22,7 +22,7 @@
 # The xtask `--docker` flag is a thin wrapper that runs:
 #
 #   docker run --rm -v "$PWD:/work" \
-#     ghcr.io/asamarts/alint-bench:<tag> --tools all ...
+#     ghcr.io/zeropier/alint-bench:<tag> --tools all ...
 #
 # Direct invocation works too — the entrypoint forwards all
 # args to `xtask bench-scale`.
@@ -70,6 +70,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         findutils \
         git \
+        time \
         valgrind \
     && rm -rf /var/lib/apt/lists/*
 
@@ -110,6 +111,11 @@ VOLUME ["/cargo-target"]
 # Tag the image so consumers can detect they're inside the
 # bench env (e.g. for skipping interactive prompts).
 ENV ALINT_BENCH_DOCKER=1
+
+# Default non-root user for direct `docker run` invocations (`xtask bench-scale --docker`
+# overrides with `--user $(id -u):$(id -g)` so host-mounted outputs match the caller).
+RUN useradd -m -s /bin/bash bench
+USER bench
 
 # Default entrypoint = the bench harness. Args after the image
 # name flow into `xtask bench-scale ...` so a user can run:

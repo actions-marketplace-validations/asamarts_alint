@@ -176,7 +176,7 @@ else
       case "$f" in
         docs/site/integrations/github-actions.md|docs/rules.md) continue ;;
       esac
-      if grep -qE 'uses:[[:space:]]*asamarts/alint@' "$f"; then
+      if grep -qE 'uses:[[:space:]]*zeropier/alint@' "$f"; then
         action_doc_files+=("$f")
       fi
     done < <(find README.md docs/site -type f \( -name '*.md' -o -name '*.mdx' \) -print0)
@@ -188,10 +188,10 @@ else
         failed=1
         continue
       fi
-      file_uses=$(grep -cE 'uses:[[:space:]]*asamarts/alint@[0-9a-f]{40}[[:space:]]+# v[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
+      file_uses=$(grep -cE 'uses:[[:space:]]*zeropier/alint@[0-9a-f]{40}[[:space:]]+# v[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
       uses_count=$((uses_count + file_uses))
-      mismatched=$(grep -nE 'uses:[[:space:]]*asamarts/alint@' "$f" |
-        grep -vF "asamarts/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}" || true)
+      mismatched=$(grep -nE 'uses:[[:space:]]*zeropier/alint@' "$f" |
+        grep -vF "zeropier/alint@${ACTION_DOC_SHA} # v${ACTION_DOC_VERSION}" || true)
       if [[ -n "$mismatched" ]]; then
         echo "[version-pin] $f: Action pin differs from $ACTION_PIN_FILE" >&2
         printf '    %s\n' "${mismatched//$'\n'/$'\n    '}" >&2
@@ -201,7 +201,7 @@ else
       explicit_count=$((explicit_count + file_explicit))
     done
     if [[ "$uses_count" -eq 0 ]]; then
-      echo "[version-pin] no documented asamarts/alint Action pins found" >&2
+      echo "[version-pin] no documented zeropier/alint Action pins found" >&2
       failed=1
     elif [[ "$ACTION_DOC_REQUIRES_EXPLICIT_VERSION" == true && "$explicit_count" -ne "$uses_count" ]]; then
       echo "[version-pin] v${ACTION_DOC_VERSION} requires one explicit version input per Action snippet ($explicit_count for $uses_count)" >&2
@@ -213,7 +213,11 @@ else
   fi
 fi
 
-if [[ -f npm/package.json ]]; then
+# Committed, like every manifest below: a missing one is a failure, not a skip.
+if [[ ! -f npm/package.json ]]; then
+  echo "[version-pin] npm/package.json is missing" >&2
+  failed=1
+else
   NPM_VER=$(awk -F'"' '/^[[:space:]]*"version":/ { print $4; exit }' npm/package.json)
   if [[ -z "$NPM_VER" ]]; then
     echo "[version-pin] npm/package.json: could not parse version field" >&2
@@ -222,6 +226,22 @@ if [[ -f npm/package.json ]]; then
     echo "[version-pin] npm/package.json: version $NPM_VER != workspace $WORKSPACE_VER" >&2
     failed=1
   fi
+  # The platform packages are exact-version optionalDependencies (ADR-0031);
+  # publish-npm restamps them from the tag, but HEAD should already match.
+  # test-npm-shim checks that they name exactly npm/platforms.json's rows.
+  npm_platform_pins=$(sed -nE 's/^[[:space:]]*"(@asamarts\/alint-[a-z0-9-]+)":[[:space:]]*"([^"]*)",?[[:space:]]*$/\1 \2/p' \
+    npm/package.json)
+  if [[ -z "$npm_platform_pins" ]]; then
+    echo "[version-pin] npm/package.json: no @asamarts/alint-<os>-<cpu> optionalDependencies" >&2
+    failed=1
+  fi
+  while read -r name pin; do
+    [[ -z "$name" ]] && continue
+    if [[ "$pin" != "$WORKSPACE_VER" ]]; then
+      echo "[version-pin] npm/package.json: $name pinned at $pin != workspace $WORKSPACE_VER" >&2
+      failed=1
+    fi
+  done <<<"$npm_platform_pins"
 fi
 
 # Zed extension manifests: the registry builds from source at the committed
@@ -229,14 +249,30 @@ fi
 # the workspace. (VS Code/JetBrains are version-stamped at publish, so their
 # committed versions are intentionally allowed to lag and are NOT gated here.)
 for zf in editors/zed/extension.toml editors/zed/Cargo.toml; do
-  if [[ -f "$zf" ]]; then
+  if [[ ! -f "$zf" ]]; then
+    echo "[version-pin] $zf is missing" >&2
+    failed=1
+  else
     ZED_VER=$(awk -F'"' '/^version = / { print $2; exit }' "$zf")
     if [[ "$ZED_VER" != "$WORKSPACE_VER" ]]; then
-      echo "[version-pin] $zf: version $ZED_VER != workspace $WORKSPACE_VER" >&2
+      echo "[version-pin] $zf: version ${ZED_VER:-<missing>} != workspace $WORKSPACE_VER" >&2
       failed=1
     fi
   fi
 done
+# Its lockfile records the extension's own version too; the editors job builds
+# with --locked, so a stale entry would fail there instead of here.
+if [[ ! -f editors/zed/Cargo.lock ]]; then
+  echo "[version-pin] editors/zed/Cargo.lock is missing" >&2
+  failed=1
+else
+  ZED_LOCK_VER=$(awk -F'"' '/^name = "alint-zed"$/ { want = 1; next } want && /^version = / { print $2; exit }' \
+    editors/zed/Cargo.lock)
+  if [[ "$ZED_LOCK_VER" != "$WORKSPACE_VER" ]]; then
+    echo "[version-pin] editors/zed/Cargo.lock: alint-zed ${ZED_LOCK_VER:-<missing>} != workspace $WORKSPACE_VER" >&2
+    failed=1
+  fi
+fi
 
 if [[ "$failed" -ne 0 ]]; then
   echo "" >&2

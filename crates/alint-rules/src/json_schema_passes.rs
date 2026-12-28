@@ -82,8 +82,31 @@ impl TargetFormat {
     }
 }
 
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "an optional key written as null; give it a value, or leave the key out",
+        )),
+    }
+}
+
+fn no_default(schema: &mut schemars::Schema) {
+    schema.remove("default");
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "allOf" = [{
+        "if": { "required": ["strict", "format"], "properties": { "format": { "type": "string" } } },
+        "then": { "properties": { "format": { "const": "json" } } }
+    }]
+))]
 struct Options {
     /// Path to a JSON Schema file relative to the lint root. The schema must
     /// itself be JSON even when validating YAML / TOML targets.
@@ -95,6 +118,13 @@ struct Options {
     /// for the `.env` family.
     #[serde(default)]
     format: Option<TargetFormat>,
+    /// When `true`, enforce strict RFC 8259 JSON parsing on JSON targets
+    /// (rejecting comments, trailing commas, leading UTF-8 BOM, and empty
+    /// files; ADR-0050 D7). Rejected at build time when `format:` is explicitly
+    /// non-JSON.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "bool", transform = no_default)]
+    strict: Option<bool>,
 }
 
 crate::options_schema_for!(Options);
@@ -114,6 +144,8 @@ pub struct JsonSchemaPassesRule {
     /// `None`, the format is detected per-file from the
     /// extension.
     format_override: Option<Format>,
+    /// Enforce strict RFC 8259 JSON parsing on JSON target files.
+    strict: bool,
     /// Schema is loaded + compiled at most once per `Rule`
     /// instance. The `Result` lets us cache load failures so a
     /// missing or malformed schema produces a single
@@ -140,6 +172,35 @@ impl Rule for JsonSchemaPassesRule {
 
     fn set_allow_out_of_root(&mut self, allow: bool) {
         self.allow_out_of_root = allow;
+    }
+
+    fn path_contents_sensitive_by_default(&self) -> bool {
+        self.format_override.is_some_and(Format::redacts_by_default)
+    }
+
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        let manifest_sensitive = self.scope.sensitive_manifest_sources().next().is_some();
+        for path in self.scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        let default_sensitive = self.path_contents_sensitive_by_default();
+        for entry in self.scope.candidate_files(ctx.index) {
+            if !self.scope.matches(&entry.path, ctx.index) {
+                continue;
+            }
+            let file_sensitive = self
+                .format_override
+                .or_else(|| Format::detect_from_path(&entry.path))
+                .is_some_and(Format::redacts_by_default);
+            if explicit || manifest_sensitive || default_sensitive || file_sensitive {
+                visit(&entry.path);
+            }
+        }
     }
 
     // Linear read/parse/validate handling keeps each failure owned by its input file.
@@ -175,6 +236,12 @@ impl Rule for JsonSchemaPassesRule {
                 );
                 return Ok(violations);
             }
+            crate::pathsafe::Confined::GitDirectory => {
+                violations.push(crate::pathsafe::git_directory_read_failure(
+                    &self.schema_path,
+                ));
+                return Ok(violations);
+            }
         };
         let schema_abs = ctx.root.join(&schema_rel);
         let validator_res = self
@@ -192,13 +259,13 @@ impl Rule for JsonSchemaPassesRule {
             }
         };
 
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
             let full = ctx.root.join(&entry.path);
-            let text = match crate::io::read_capped(&full) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            let raw_bytes = match crate::io::read_capped(&full) {
+                Ok(b) => b,
                 Err(crate::io::ReadCapError::TooLarge(n)) => {
                     violations.push(alint_core::too_large_file_violation(&entry.path, n));
                     continue;
@@ -228,14 +295,34 @@ impl Rule for JsonSchemaPassesRule {
                 continue;
             };
 
-            let parsed = match format.parse(&text) {
-                Ok(v) => v,
-                Err(err) => {
+            let strict_json = self.strict && format == Format::Json;
+            let text = if strict_json {
+                let Ok(s) = std::str::from_utf8(&raw_bytes) else {
                     violations.push(
-                        Violation::new(format!("not a valid {} document: {err}", format.label()))
+                        Violation::new("not a valid JSON document: input is not valid UTF-8")
                             .with_path(entry.path.clone())
                             .as_analysis_failure(AnalysisFailureKind::ResourceParse),
                     );
+                    continue;
+                };
+                std::borrow::Cow::Borrowed(s)
+            } else {
+                String::from_utf8_lossy(&raw_bytes)
+            };
+
+            let sensitive = format.redacts_by_default();
+            let parsed = match ctx.parse_structured_strict(&entry.path, format, &text, strict_json)
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let mut finding =
+                        Violation::new(format!("not a valid {} document: {err}", format.label()))
+                            .with_path(entry.path.clone())
+                            .as_analysis_failure(AnalysisFailureKind::ResourceParse);
+                    if sensitive {
+                        finding.redact_message(&self.id);
+                    }
+                    violations.push(finding);
                     continue;
                 }
             };
@@ -243,21 +330,33 @@ impl Rule for JsonSchemaPassesRule {
             for error in validator.iter_errors(&parsed) {
                 // jsonschema 0.36+ privatised `instance_path` and exposes
                 // it via the `instance_path()` accessor method.
-                let detail = format!("schema violation at `{}`: {error}", error.instance_path());
+                // Never include raw `jsonschema::ValidationError` text for
+                // sensitive formats (.env / .properties): it quotes instance
+                // values directly.
+                let detail = if sensitive {
+                    format!(
+                        "schema violation at `{}` (details redacted)",
+                        error.instance_path()
+                    )
+                } else {
+                    format!("schema violation at `{}`: {error}", error.instance_path())
+                };
                 let msg = self.message.clone().unwrap_or(detail);
                 // One document can fail N schema constraints; without a key the
                 // N path-only findings collapse to one fingerprint and a new
                 // schema violation would be masked. Key on the (data location,
                 // schema constraint) pair — stable and reword-proof.
-                violations.push(
-                    Violation::new(msg)
-                        .with_path(entry.path.clone())
-                        .with_baseline_key(format!(
-                            "schema\u{0}{}\u{0}{}",
-                            error.instance_path(),
-                            error.schema_path()
-                        )),
-                );
+                let mut finding = Violation::new(msg)
+                    .with_path(entry.path.clone())
+                    .with_baseline_key(format!(
+                        "schema\u{0}{}\u{0}{}",
+                        error.instance_path(),
+                        error.schema_path()
+                    ));
+                if sensitive {
+                    finding.redact_message(&self.id);
+                }
+                violations.push(finding);
             }
         }
         Ok(violations)
@@ -337,6 +436,12 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
 
     let format_override = opts.format.map(TargetFormat::to_format);
+    if opts.strict.is_some() && format_override.is_some_and(|f| f != Format::Json) {
+        return Err(Error::rule_config(
+            &spec.id,
+            "`strict` applies only to JSON targets; remove `strict` or set `format: json`",
+        ));
+    }
 
     if spec.fix.is_some() {
         return Err(Error::rule_config(
@@ -344,6 +449,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "json_schema_passes has no fix op - alint can't synthesize correct content",
         ));
     }
+    crate::pathsafe::reject_git_directory_read(&spec.id, "schema_path", &opts.schema_path)?;
 
     Ok(Box::new(JsonSchemaPassesRule {
         id: spec.id.clone(),
@@ -354,6 +460,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         schema_path: opts.schema_path,
         allow_out_of_root: false,
         format_override,
+        strict: opts.strict.unwrap_or(false),
         compiled: OnceLock::new(),
     }))
 }
@@ -394,6 +501,7 @@ mod tests {
             schema_path: "/etc/hostname".into(),
             allow_out_of_root: false,
             format_override: None,
+            strict: false,
             compiled: OnceLock::new(),
         };
         let (tmp, idx) = tempdir_with_files(&[("data.json", b"{}")]);
@@ -424,6 +532,7 @@ mod tests {
             schema_path: schema.clone(),
             allow_out_of_root: true,
             format_override: None,
+            strict: false,
             compiled: OnceLock::new(),
         };
         let (tmp, idx) = tempdir_with_files(&[("data.json", b"{}")]);
@@ -571,6 +680,37 @@ mod tests {
     }
 
     #[test]
+    fn compile_never_retrieves_external_references() {
+        // alint never fetches what a config names over the network or from
+        // outside the checkout. jsonschema retrieves `file` and `http(s)`
+        // references only with its `resolve-file` / `resolve-http` features,
+        // which the workspace leaves off. If a crate turned them back on, the
+        // `file` reference below would compile, since its target exists.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, r#"{"type": "string"}"#).unwrap();
+        let file_url = format!(
+            "file:///{}",
+            target
+                .to_str()
+                .unwrap()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        for (reference, refusal) in [
+            (file_url.as_str(), "`resolve-file`"),
+            ("https://alint.invalid/schema.json", "`resolve-http`"),
+        ] {
+            let path = dir.path().join("schema.json");
+            std::fs::write(&path, serde_json::json!({ "$ref": reference }).to_string()).unwrap();
+            let (kind, message) =
+                compile_schema(&path, std::path::Path::new("schema.json")).expect_err(reference);
+            assert_eq!(kind, AnalysisFailureKind::ResourceParse, "{reference}");
+            assert!(message.contains(refusal), "{reference}: {message}");
+        }
+    }
+
+    #[test]
     fn detect_from_path_handles_standard_extensions() {
         assert_eq!(
             Format::detect_from_path(std::path::Path::new("a.json")),
@@ -705,6 +845,38 @@ mod tests {
         assert!(
             v.is_empty(),
             "empty / whitespace / comment-only files must satisfy {{\"type\":\"object\"}}: {v:?}"
+        );
+    }
+
+    #[test]
+    fn dotenv_and_properties_targets_are_marked_sensitive_and_redacted() {
+        use crate::test_support::{ctx, spec_yaml, tempdir_with_files};
+        let (tmp, idx) = tempdir_with_files(&[
+            (
+                "schema.json",
+                br#"{"type":"object","properties":{"API_KEY":{"type":"integer"}},"required":["API_KEY"]}"#,
+            ),
+            (".env", b"API_KEY=super-secret-token-value\n"),
+        ]);
+        let spec = spec_yaml(
+            "id: t\n\
+             kind: json_schema_passes\n\
+             paths: \".env\"\n\
+             schema_path: schema.json\n\
+             level: error\n",
+        );
+        let rule = build(&spec).unwrap();
+        let mut sensitive = Vec::new();
+        rule.visit_sensitive_paths(false, &ctx(tmp.path(), &idx), &mut |p| {
+            sensitive.push(p.to_path_buf());
+        });
+        assert_eq!(sensitive, vec![std::path::PathBuf::from(".env")]);
+        let v = rule.evaluate(&ctx(tmp.path(), &idx)).unwrap();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(
+            !v[0].message.contains("super-secret-token-value"),
+            "secret dotenv value leaked into violation message: {}",
+            v[0].message
         );
     }
 }

@@ -1,0 +1,25 @@
+<!-- alint:start -->
+
+## Lint rules enforced by alint
+
+Generated from `.alint.yml` by `alint export-agents-md`. Re-run after editing the lint config - these directives must stay in sync with what alint blocks at commit time. Manual edits inside this section are overwritten.
+
+### Errors (commit will fail)
+
+- **`has-readme`**: Every repository has a README.md.
+
+### Named selectors and relations
+
+Declared by this `version: 2` config (experimental), each with the config file that declares it.
+
+- selector `manifests`: `deps.yml`
+- selector `docs`: `.alint.yml`
+- relation `ranges`: `deps.yml`
+- relation `titles`: `.alint.yml`
+- relation `pinned`: `.alint.yml`
+
+The `extends:` aliases that reach those files:
+
+- `deps.yml`: as `deps` in `.alint.yml`
+
+<!-- alint:end -->

@@ -6,9 +6,10 @@
 //! range with our bytes; the engine then re-parses and re-runs the query
 //! ([`EditVerifier::Structured`](crate::rule::EditVerifier)) before committing.
 //!
-//! HCL (`hcl::edit`), XML (`roxmltree` node/attribute ranges), and INI +
-//! properties (a hand-rolled re-scan of the raw text, since those parsers keep no
-//! spans) are span-capable today; TOML is document-rewrite (`toml_edit`); dotenv
+//! HCL (`hcl::edit`), XML (`roxmltree` node/attribute ranges), `.properties`
+//! (the internal spanned parser), and INI (a hand-rolled
+//! re-scan of the raw text, since the INI parser keeps no spans) are
+//! span-capable today; TOML is document-rewrite (`toml_edit`); dotenv
 //! consumes `adotenv`'s native verified [`adotenv::TextEdit`] ranges and
 //! replacements (see [`uses_verified_edits`]). Other formats use their
 //! span-resolver or whole-document branches instead. Any unresolved operation
@@ -30,6 +31,13 @@
 use crate::structured_format::Format;
 use std::ops::Range;
 
+mod exact;
+pub use exact::{
+    Intent, checked_removal_edits, checked_removal_edits_strict, checked_value_edits,
+    checked_value_edits_strict, checks_whole_document, intended, is_exact_edit,
+    is_exact_edit_strict,
+};
+
 /// One concrete step of a resolved `JSONPath` location: an object key or an
 /// array index. The `alint-rules` fixer converts a
 /// `serde_json_path::NormalizedPath` into a `Vec<PathSeg>` so this crate need
@@ -48,6 +56,18 @@ pub enum PathSeg {
 /// does not parse. Never panics.
 #[must_use]
 pub fn resolve_value_span(format: Format, bytes: &[u8], path: &[PathSeg]) -> Option<Range<usize>> {
+    resolve_value_span_strict(format, bytes, path, false)
+}
+
+/// Like [`resolve_value_span`], enforcing strict RFC 8259 JSON parsing when
+/// `format == Format::Json && strict`.
+#[must_use]
+pub fn resolve_value_span_strict(
+    format: Format,
+    bytes: &[u8],
+    path: &[PathSeg],
+    strict: bool,
+) -> Option<Range<usize>> {
     let text = std::str::from_utf8(bytes).ok()?;
     match format {
         Format::Hcl => hcl::hcl_value_span(text, path),
@@ -55,7 +75,7 @@ pub fn resolve_value_span(format: Format, bytes: &[u8], path: &[PathSeg]) -> Opt
         Format::Dotenv => dotenv::dotenv_value_span(text, path),
         Format::Ini => ini::ini_value_span(text, path),
         Format::Properties => properties::properties_value_span(text, path),
-        Format::Json => json_::json_value_span(text, path),
+        Format::Json => json_::json_value_span(text, path, strict),
         Format::Yaml => yaml_::yaml_value_span(text, path),
         // TOML is a document-rewrite format (see `document_set`), not a span
         // splice; named (not a wildcard) so a future span format is compile-forced.
@@ -66,7 +86,9 @@ pub fn resolve_value_span(format: Format, bytes: &[u8], path: &[PathSeg]) -> Opt
 /// The byte range `remove_value` deletes for the node at `path` -- the node and
 /// its format-specific separator (for HCL, the whole `key = value` line
 /// including its trailing newline). `None` under the same conditions as
-/// [`resolve_value_span`].
+/// [`resolve_value_span`], and for the only entry of a YAML block mapping,
+/// which a removal replaces with `{}` rather than deletes (see
+/// [`resolve_removal_edits`]).
 #[must_use]
 pub fn resolve_removal_span(
     format: Format,
@@ -85,6 +107,108 @@ pub fn resolve_removal_span(
         // TOML removal goes via `document_remove` (`uses_document_rewrite`).
         Format::Json | Format::Toml => None,
     }
+}
+
+/// [`resolve_value_span`] for each of `paths`, in order. YAML, `.properties`,
+/// and HCL documents are parsed once for all of them, so a fix with many
+/// matches costs one parse, not one per match; other formats resolve each path
+/// on their own.
+#[must_use]
+pub fn resolve_value_spans(
+    format: Format,
+    bytes: &[u8],
+    paths: &[Vec<PathSeg>],
+) -> Vec<Option<Range<usize>>> {
+    resolve_value_spans_strict(format, bytes, paths, false)
+}
+
+/// Like [`resolve_value_spans`], enforcing strict RFC 8259 JSON parsing when
+/// `format == Format::Json && strict`.
+#[must_use]
+pub fn resolve_value_spans_strict(
+    format: Format,
+    bytes: &[u8],
+    paths: &[Vec<PathSeg>],
+    strict: bool,
+) -> Vec<Option<Range<usize>>> {
+    match (format, std::str::from_utf8(bytes)) {
+        (Format::Yaml, Ok(text)) => yaml_::yaml_value_spans(text, paths),
+        (Format::Properties, Ok(text)) => properties::properties_value_spans(text, paths),
+        (Format::Hcl, Ok(text)) => hcl::hcl_value_spans(text, paths),
+        _ => paths
+            .iter()
+            .map(|path| resolve_value_span_strict(format, bytes, path, strict))
+            .collect(),
+    }
+}
+
+/// [`resolve_removal_span`] for each of `paths`, in order, with one parse of a
+/// YAML, `.properties`, or HCL document for all of them (see
+/// [`resolve_value_spans`]).
+/// Each range is the path's alone: where the paths remove every entry of a YAML
+/// block mapping, deleting all their ranges leaves the mapping's key with no
+/// value, which reads as null, and [`resolve_removal_edits`] gives the edits
+/// that keep it a mapping.
+#[must_use]
+pub fn resolve_removal_spans(
+    format: Format,
+    bytes: &[u8],
+    paths: &[Vec<PathSeg>],
+) -> Vec<Option<Range<usize>>> {
+    match (format, std::str::from_utf8(bytes)) {
+        (Format::Yaml, Ok(text)) => yaml_::yaml_removal_spans(text, paths),
+        (Format::Properties, Ok(text)) => properties::properties_removal_spans(text, paths),
+        (Format::Hcl, Ok(text)) => hcl::hcl_removal_spans(text, paths),
+        _ => paths
+            .iter()
+            .map(|path| resolve_removal_span(format, bytes, path))
+            .collect(),
+    }
+}
+
+/// Context-aware batch value edits for `.properties`: parses the document once
+/// and escapes leading `=` / `:` with `\` when the target entry uses a
+/// whitespace-only separator so the spliced bytes cannot be re-parsed as an
+/// explicit separator.
+pub(super) fn properties_value_edits(
+    text: &str,
+    sets: &[(Vec<PathSeg>, serde_json::Value)],
+) -> Vec<Option<(Range<usize>, Vec<u8>)>> {
+    properties::properties_value_edits(text, sets)
+}
+
+/// The edit `remove_value` makes for each of `paths`, in order: the range it
+/// replaces and what it puts there. That is [`resolve_removal_span`]'s range,
+/// deleted, but in YAML, where the paths remove every entry of a block
+/// mapping: that mapping's last entry becomes `{}`, which keeps it a mapping,
+/// as JSON's `{}` and TOML's table are, where an empty block mapping reads as
+/// null. The fixer checks the result against the whole document
+/// ([`checked_removal_edits`]).
+#[must_use]
+pub fn resolve_removal_edits(
+    format: Format,
+    bytes: &[u8],
+    paths: &[Vec<PathSeg>],
+) -> Vec<Option<(Range<usize>, Vec<u8>)>> {
+    match (format, std::str::from_utf8(bytes)) {
+        (Format::Yaml, Ok(text)) => yaml_::yaml_removal_edits(text, paths)
+            .into_iter()
+            .map(|edit| edit.map(|(range, with)| (range, with.as_bytes().to_vec())))
+            .collect(),
+        _ => resolve_removal_spans(format, bytes, paths)
+            .into_iter()
+            .map(|range| range.map(|range| (range, Vec::new())))
+            .collect(),
+    }
+}
+
+/// How many YAML documents this thread has parsed to resolve spans. Test and
+/// diagnostic only: the located fixers' tests count with it that a file is
+/// parsed once however many nodes a fix edits.
+#[doc(hidden)]
+#[must_use]
+pub fn yaml_span_reads() -> usize {
+    yaml_::reads()
 }
 
 /// Render `value` (a scalar: string, number, bool, or null) as `format`-correct
@@ -139,10 +263,22 @@ pub fn document_set(
 /// could be removed (so the fixer declines rather than emit a no-op edit).
 #[must_use]
 pub fn document_remove(format: Format, bytes: &[u8], paths: &[Vec<PathSeg>]) -> Option<Vec<u8>> {
+    document_remove_strict(format, bytes, paths, false)
+}
+
+/// Like [`document_remove`], enforcing strict RFC 8259 JSON parsing when
+/// `format == Format::Json && strict`.
+#[must_use]
+pub fn document_remove_strict(
+    format: Format,
+    bytes: &[u8],
+    paths: &[Vec<PathSeg>],
+    strict: bool,
+) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     match format {
         Format::Toml => toml_::document_remove(text, paths),
-        Format::Json => json_::json_document_remove(text, paths),
+        Format::Json => json_::json_document_remove(text, paths, strict),
         _ => None,
     }
 }
@@ -328,6 +464,14 @@ mod hcl {
         attr_span: Option<Range<usize>>,
     }
 
+    /// Strip leading BOMs (`hcl-rs` rejects them) and parse the HCL CST once.
+    fn parse_bom_stripped(text: &str) -> Option<(&str, usize, Body)> {
+        let stripped = text.trim_start_matches('\u{feff}');
+        let bom_len = text.len() - stripped.len();
+        let body = crate::structured_format::parse_hcl_edit_body(stripped).ok()?;
+        Some((stripped, bom_len, body))
+    }
+
     /// Parse `text` into a spanned CST and return the VALUE span at `path`
     /// (what `set_value` overwrites).
     pub(super) fn hcl_value_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
@@ -336,11 +480,23 @@ mod hcl {
         // BOM length -- else a BOM-prefixed HCL file is advertised fixable yet
         // always skipped (HCL was the lone format not offsetting the BOM; the
         // other 7 do). `trim_start_matches` drops any run of BOMs.
-        let stripped = text.trim_start_matches('\u{feff}');
-        let bom_len = text.len() - stripped.len();
-        let body = hcl::edit::parser::parse_body(stripped).ok()?;
+        let (_, bom_len, body) = parse_bom_stripped(text)?;
         let span = resolve_in_body(&body, path).map(|t| t.value_span)?;
         Some(span.start + bom_len..span.end + bom_len)
+    }
+
+    /// Batch version of [`hcl_value_span`]: parses `text` once for all `paths`.
+    pub(super) fn hcl_value_spans(text: &str, paths: &[Vec<PathSeg>]) -> Vec<Option<Range<usize>>> {
+        let Some((_, bom_len, body)) = parse_bom_stripped(text) else {
+            return vec![None; paths.len()];
+        };
+        paths
+            .iter()
+            .map(|path| {
+                resolve_in_body(&body, path)
+                    .map(|t| t.value_span.start + bom_len..t.value_span.end + bom_len)
+            })
+            .collect()
     }
 
     /// Resolve `path` within a block body to a single unambiguous target. A
@@ -359,26 +515,51 @@ mod hcl {
             return None;
         };
         let mut found: Option<Target> = None;
+        let mut matched_block: Option<&Block> = None;
         let mut matches = 0usize;
+        let mut has_attr = false;
+        let mut has_block = false;
         for structure in body {
             if let Some(attr) = structure.as_attribute() {
                 if attr.key.as_str() == key {
+                    has_attr = true;
                     matches += 1;
                     found = resolve_in_attribute(attr, rest);
                 }
             } else if let Some(block) = structure.as_block()
                 && block.ident.as_str() == key
-                && labels_match(block, rest)
             {
-                matches += 1;
-                found = resolve_block_body(block, &rest[block.labels.len()..]);
+                has_block = true;
+                if labels_match(block, rest) {
+                    matches += 1;
+                    matched_block = Some(block);
+                    found = resolve_block_body(block, &rest[block.labels.len()..]);
+                }
             }
         }
-        // Exactly one structure matched the key (and, for a block, its labels).
-        // Two matches -- an attribute AND a block, or two blocks sharing
-        // ident+labels -- is ambiguous: decline.
-        if matches != 1 {
+        // Any attribute+block name clash (even when the block has labels) or
+        // repeated match shadows earlier definitions in `Format::Hcl.parse`:
+        // decline so we never splice a dead node.
+        if (has_attr && has_block) || matches != 1 {
             return None;
+        }
+        // Also decline if another block with the same `ident` has labels that
+        // strictly prefix (or are strictly prefixed by) the matched block's
+        // labels: `Format::Hcl.parse` merges `Body` with `Map` and overwrites
+        // one of them.
+        if let Some(matched) = matched_block {
+            let clash = body.iter().filter_map(|s| s.as_block()).any(|other| {
+                other.ident.as_str() == key
+                    && other.labels.len() != matched.labels.len()
+                    && other
+                        .labels
+                        .iter()
+                        .zip(&matched.labels)
+                        .all(|(a, b)| a.as_str() == b.as_str())
+            });
+            if clash {
+                return None;
+            }
         }
         found
     }
@@ -423,8 +604,11 @@ mod hcl {
 
     /// Navigate an object `Expression` by `rest`, returning the target member's
     /// value span. IDENT keys only (`{ a = 1 }`); a quoted / expression key
-    /// (`{ "a" = 1 }`) or an ambiguous match declines.
-    fn object_value_span(expr: &Expression, rest: &[PathSeg]) -> Option<Range<usize>> {
+    /// (`{ "a" = 1 }`) or an ambiguous/shadowed match declines.
+    fn object_value_span(mut expr: &Expression, rest: &[PathSeg]) -> Option<Range<usize>> {
+        while let Some(parens) = expr.as_parenthesis() {
+            expr = parens.inner();
+        }
         let object = expr.as_object()?;
         let (seg, sub) = rest.split_first()?;
         let PathSeg::Key(key) = seg else {
@@ -433,9 +617,20 @@ mod hcl {
         let mut found = None;
         let mut matches = 0usize;
         for (k, v) in object {
-            if k.as_ident().is_some_and(|i| i.as_str() == key.as_str()) {
-                matches += 1;
-                found = Some(v);
+            if let Some(ident) = k.as_ident() {
+                if ident.as_str() == key.as_str() {
+                    matches += 1;
+                    found = Some(v);
+                }
+            } else if let Some(mut key_expr) = k.as_expr() {
+                while let Some(parens) = key_expr.as_parenthesis() {
+                    key_expr = parens.inner();
+                }
+                // A quoted `"Team" = ...` or dynamic expression key can shadow
+                // an ident `Team = ...` in `Format::Hcl.parse` (last write wins).
+                if key_expr.as_str().is_none_or(|s| s == key.as_str()) {
+                    return None;
+                }
             }
         }
         if matches != 1 {
@@ -449,22 +644,13 @@ mod hcl {
         }
     }
 
-    /// The byte range `remove_value` deletes for the leaf attribute `path`
-    /// names. Removes the whole physical line (`key = value`, a trailing
-    /// `# comment`, and the newline) when the attribute OWNS its line; when the
-    /// attribute shares its line with a single-line block wrapper
-    /// (`ident { key = value }`), removes ONLY the attribute span, leaving the
-    /// wrapper (`ident {  }`) -- never engulfing the `{`/`}` (the single-line
-    /// block over-deletion the audit found). Declines (`None`) for an object
-    /// member (comma surgery deferred) or a block.
-    pub(super) fn hcl_removal_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        // Strip a leading BOM (hcl-rs rejects it) and offset the result back into
-        // the original byte space -- see `hcl_value_span`. All line math below is
-        // on the stripped text.
-        let stripped = text.trim_start_matches('\u{feff}');
-        let bom_len = text.len() - stripped.len();
-        let body = hcl::edit::parser::parse_body(stripped).ok()?;
-        let attr_span = resolve_in_body(&body, path)?.attr_span?;
+    fn hcl_removal_span_in_body(
+        stripped: &str,
+        bom_len: usize,
+        body: &Body,
+        path: &[PathSeg],
+    ) -> Option<Range<usize>> {
+        let attr_span = resolve_in_body(body, path)?.attr_span?;
         let bytes = stripped.as_bytes();
         let line_start = bytes[..attr_span.start]
             .iter()
@@ -489,6 +675,33 @@ mod hcl {
         Some(span.start + bom_len..span.end + bom_len)
     }
 
+    /// The byte range `remove_value` deletes for the leaf attribute `path`
+    /// names. Removes the whole physical line (`key = value`, a trailing
+    /// `# comment`, and the newline) when the attribute OWNS its line; when the
+    /// attribute shares its line with a single-line block wrapper
+    /// (`ident { key = value }`), removes ONLY the attribute span, leaving the
+    /// wrapper (`ident {  }`) -- never engulfing the `{`/`}` (the single-line
+    /// block over-deletion the audit found). Declines (`None`) for an object
+    /// member (comma surgery deferred) or a block.
+    pub(super) fn hcl_removal_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
+        let (stripped, bom_len, body) = parse_bom_stripped(text)?;
+        hcl_removal_span_in_body(stripped, bom_len, &body, path)
+    }
+
+    /// Batch version of [`hcl_removal_span`]: parses `text` once for all `paths`.
+    pub(super) fn hcl_removal_spans(
+        text: &str,
+        paths: &[Vec<PathSeg>],
+    ) -> Vec<Option<Range<usize>>> {
+        let Some((stripped, bom_len, body)) = parse_bom_stripped(text) else {
+            return vec![None; paths.len()];
+        };
+        paths
+            .iter()
+            .map(|path| hcl_removal_span_in_body(stripped, bom_len, &body, path))
+            .collect()
+    }
+
     /// Whether the bytes from an attribute's end to the line end are only
     /// whitespace, or whitespace then a trailing comment -- i.e. the attribute
     /// owns the rest of its line. A `}` (single-line block close) or any other
@@ -496,12 +709,21 @@ mod hcl {
     /// closes on this same line (the tail ends with `*/`); a multi-line block
     /// comment's tail would not end with `*/`, so removal stays conservative
     /// (attribute-span only) and never splits the comment.
-    fn line_tail_is_blank_or_comment(after: &str) -> bool {
-        let tail = after.trim_matches(char::is_whitespace);
-        tail.is_empty()
-            || tail.starts_with('#')
-            || tail.starts_with("//")
-            || (tail.starts_with("/*") && tail.ends_with("*/"))
+    pub(super) fn line_tail_is_blank_or_comment(mut tail: &str) -> bool {
+        loop {
+            tail = tail.trim_start_matches(char::is_whitespace);
+            if tail.is_empty() || tail.starts_with('#') || tail.starts_with("//") {
+                return true;
+            }
+            if let Some(rest) = tail.strip_prefix("/*") {
+                let Some(end) = rest.find("*/") else {
+                    return false;
+                };
+                tail = &rest[end + 2..];
+                continue;
+            }
+            return false;
+        }
     }
 
     /// Serialize a scalar `Value` as HCL bytes. Strings are quoted with HCL
@@ -581,14 +803,22 @@ mod xml {
     }
 
     pub(super) fn xml_value_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        let doc = Document::parse(text).ok()?;
-        resolve(&doc, path)?.value_span
+        let stripped = text.trim_start_matches('\u{feff}');
+        let bom_len = text.len() - stripped.len();
+        crate::structured_format::xml_within_parse_limits(stripped).ok()?;
+        let doc = Document::parse(stripped).ok()?;
+        let r = resolve(&doc, path)?.value_span?;
+        Some(r.start + bom_len..r.end + bom_len)
     }
 
     pub(super) fn xml_removal_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        let doc = Document::parse(text).ok()?;
+        let stripped = text.trim_start_matches('\u{feff}');
+        let bom_len = text.len() - stripped.len();
+        crate::structured_format::xml_within_parse_limits(stripped).ok()?;
+        let doc = Document::parse(stripped).ok()?;
         let target = resolve(&doc, path)?;
-        let removal = target.removal_span?;
+        let raw_removal = target.removal_span?;
+        let removal = raw_removal.start + bom_len..raw_removal.end + bom_len;
         if target.is_attribute {
             // ` name="value"` -> also drop the single leading space separating it
             // from the previous attribute or the tag name.
@@ -681,7 +911,10 @@ mod xml {
                     return None;
                 }
                 Some(XmlTarget {
-                    value_span: Some(attr.range_value()),
+                    value_span: crate::structured_format::xml_attr_value_span(
+                        elem.document().input_text(),
+                        attr,
+                    ),
                     removal_span: Some(attr.range()),
                     is_attribute: true,
                 })
@@ -793,7 +1026,7 @@ mod xml {
     }
 }
 
-/// Dotenv spans and edits delegated to `adotenv` 0.2's lossless document model.
+/// Dotenv spans and edits delegated to `adotenv`'s lossless document model.
 /// The fixer consumes the crate's native verified edit ranges and replacements;
 /// it does not reconstruct or diff the edited document. A key that appears more
 /// than once is ambiguous and therefore declines rather than guessing which
@@ -813,139 +1046,165 @@ mod dotenv {
     /// The original value-token range for one uniquely assigned flat key.
     /// A bare declaration has no value token and therefore no value span.
     pub(super) fn dotenv_value_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        let (document, offset) = crate::dotenv::parse_document(text).ok()?;
-        let range = document.unique(flat_key(path)?).ok()?.value_span()?;
-        Some(range.start + offset..range.end + offset)
+        let document = crate::dotenv::parse_document(text).ok()?;
+        document.unique(flat_key(path)?).ok()?.value_span()
     }
 
     /// The whole statement range for one unique flat key. Multiline quoted
     /// assignments include every physical line in the statement.
     pub(super) fn dotenv_removal_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        let (document, offset) = crate::dotenv::parse_document(text).ok()?;
-        let range = document.unique(flat_key(path)?).ok()?.line_span();
-        Some(range.start + offset..range.end + offset)
+        let document = crate::dotenv::parse_document(text).ok()?;
+        Some(document.unique(flat_key(path)?).ok()?.line_span())
     }
 
-    /// Bound the complete prospective source before native serialization and
-    /// verification allocate tokens, a new document, or decoded escape maps.
-    /// Double-quoted size is a conservative upper bound for other styles, except
-    /// preserved single quotes whose literal body and size are known exactly.
-    fn set_within_budget(
-        text: &str,
-        entry: adotenv::Entry<'_>,
-        offset: usize,
-        value: &str,
-    ) -> bool {
-        let range = entry
-            .value_span()
-            .unwrap_or_else(|| entry.key_span().end..entry.key_span().end);
-        let Some(token_len) = value.len().checked_add(2) else {
-            return false;
-        };
-        if token_len > crate::dotenv::MAX_DOTENV_BYTES {
+    /// Lower-bound preflight before calling `adotenv::Document::edit_with_options`
+    /// so an oversized or escape-/line-amplifying replacement cannot trigger an
+    /// unbounded intermediate encoding allocation inside `adotenv`. Never rejects
+    /// a replacement that could actually fit within `MAX_DOTENV_BYTES` and
+    /// `MAX_PHYSICAL_LINES`.
+    fn within_set_preflight(text: &str, entry: adotenv::Entry<'_>, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        // Reject unrepresentable control chars immediately before allocating.
+        if bytes
+            .iter()
+            .any(|&b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+        {
             return false;
         }
-        let single = entry.quote() == adotenv::Quote::Single && !value.contains('\'');
-        let escapes = if single {
-            0
-        } else {
+        let retained_bytes = text.len() - entry.value_span().map_or(0, |r| r.len());
+        let bare_eq = usize::from(entry.value_span().is_none());
+        if entry.quote() == adotenv::Quote::Single && !bytes.contains(&b'\'') {
+            // Exact retained single-quote encoding: `'value'` with literal line breaks.
+            let needed = retained_bytes.saturating_add(value.len()).saturating_add(2);
+            if needed > crate::dotenv::MAX_DOTENV_BYTES {
+                return false;
+            }
+            let mut breaks = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\r' => {
+                        breaks += 1;
+                        i += if bytes.get(i + 1) == Some(&b'\n') {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    b'\n' => {
+                        breaks += 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                if breaks >= crate::dotenv::MAX_PHYSICAL_LINES {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let must_double_quote = entry.quote() == adotenv::Quote::Double
+            || matches!(bytes.first(), Some(b' ' | b'\t' | b'"' | b'\'' | b'#'))
+            || matches!(bytes.last(), Some(b' ' | b'\t'))
+            || bytes.iter().any(|&b| matches!(b, b'\n' | b'\r' | b'\t'))
+            || bytes.windows(2).any(|w| matches!(w, [b' ' | b'\t', b'#']));
+        let min_token_len = if must_double_quote {
+            let guaranteed_escapes = bytes
+                .iter()
+                .filter(|&&b| matches!(b, b'\\' | b'"' | b'\n' | b'\r' | b'\t'))
+                .count();
             value
-                .bytes()
-                .filter(|&byte| matches!(byte, b'\\' | b'"' | b'\n' | b'\r' | b'\t'))
-                .count()
+                .len()
+                .saturating_add(2)
+                .saturating_add(guaranteed_escapes)
+        } else {
+            value.len()
         };
-        let separator = entry
-            .tokens()
-            .inline_comment
-            .as_ref()
-            .is_some_and(|comment| comment.start == range.end);
-        let Some(byte_len) = text
-            .len()
-            .checked_sub(range.len())
-            .and_then(|len| len.checked_add(token_len))
-            .and_then(|len| len.checked_add(escapes))
-            .and_then(|len| len.checked_add(usize::from(entry.value_span().is_none())))
-            .and_then(|len| len.checked_add(usize::from(separator)))
-        else {
-            return false;
-        };
-        // Quotes stand in for all non-line-ending syntax, including '=' and any
-        // comment separator. Only a preserved single-quoted body has raw CR/LF.
-        crate::dotenv::check_budget(
-            byte_len,
-            [
-                &text[..range.start + offset],
-                "'",
-                if single { value } else { "" },
-                "'",
-                &text[range.end + offset..],
-            ],
-        )
-        .is_ok()
+        retained_bytes
+            .saturating_add(bare_eq)
+            .saturating_add(min_token_len)
+            <= crate::dotenv::MAX_DOTENV_BYTES
     }
 
     /// Produce the exact native edit that assigns `want` to one unique key.
-    /// `adotenv` handles both assigned and bare declarations, retaining an
-    /// existing exact quote style when possible and selecting a context-safe
+    /// `adotenv` handles both assigned and bare declarations, enforces output
+    /// byte/line budgets via [`crate::dotenv::EDIT_OPTIONS`], retains an
+    /// existing exact quote style when possible, and selects a context-safe
     /// representation otherwise.
     pub(super) fn dotenv_verified_set(
         text: &str,
         path: &[PathSeg],
         want: &serde_json::Value,
     ) -> Option<(Range<usize>, Vec<u8>)> {
-        let (document, offset) = crate::dotenv::parse_document(text).ok()?;
-        let entry = document.unique(flat_key(path)?).ok()?;
         let value = scalar_text(want)?;
-        if !set_within_budget(text, entry, offset, value.as_ref()) {
+        if value.len() > crate::dotenv::MAX_DOTENV_BYTES {
+            return None;
+        }
+        let document = crate::dotenv::parse_document(text).ok()?;
+        let entry = document.unique(flat_key(path)?).ok()?;
+        if !within_set_preflight(text, entry, value.as_ref()) {
             return None;
         }
         let verified = document
-            .edit(&[adotenv::Edit::Set {
-                entry: entry.id(),
-                value: value.as_ref(),
-            }])
+            .edit_with_options(
+                &[adotenv::Edit::Set {
+                    entry: entry.id(),
+                    value: value.as_ref(),
+                }],
+                crate::dotenv::EDIT_OPTIONS,
+            )
             .ok()?;
         let mut edits = verified.into_edits();
         if edits.len() != 1 {
             return None;
         }
         let edit = edits.pop()?;
-        Some((
-            edit.range.start + offset..edit.range.end + offset,
-            edit.replacement.into_bytes(),
-        ))
+        Some((edit.range, edit.replacement.into_bytes()))
     }
 
     /// Produce one verified native removal edit per selected unique flat key.
-    /// The complete batch is verified atomically by `adotenv`; if any combined
-    /// removal would reinterpret unselected source, no spans are returned.
+    /// Uses `document.unique` for single-key removals, `LookupIndex::unique`
+    /// for linear batch resolution, and verifies the complete batch atomically
+    /// via `adotenv` with [`crate::dotenv::EDIT_OPTIONS`].
     pub(super) fn dotenv_verified_removal_spans(
         text: &str,
         paths: &[Vec<PathSeg>],
     ) -> Vec<Range<usize>> {
-        let Ok((document, offset)) = crate::dotenv::parse_document(text) else {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let Ok(document) = crate::dotenv::parse_document(text) else {
             return Vec::new();
         };
         let mut item_ids = Vec::with_capacity(paths.len());
-        for path in paths {
-            let Some(key) = flat_key(path) else {
+        if let [only] = paths {
+            let Some(key) = flat_key(only) else {
                 return Vec::new();
             };
             let Ok(entry) = document.unique(key) else {
                 return Vec::new();
             };
             item_ids.push(entry.item_id());
-        }
-        item_ids.sort_unstable();
-        item_ids.dedup();
-        if item_ids.is_empty() {
-            return Vec::new();
+        } else {
+            let index = document.lookup_index();
+            for path in paths {
+                let Some(key) = flat_key(path) else {
+                    return Vec::new();
+                };
+                let Ok(entry) = index.unique(key) else {
+                    return Vec::new();
+                };
+                item_ids.push(entry.item_id());
+            }
+            item_ids.sort_unstable();
+            item_ids.dedup();
         }
         let operations: Vec<_> = item_ids
             .into_iter()
             .map(|item| adotenv::Edit::Remove { item })
             .collect();
-        let Ok(verified) = document.edit(&operations) else {
+        let Ok(verified) = document.edit_with_options(&operations, crate::dotenv::EDIT_OPTIONS)
+        else {
             return Vec::new();
         };
         let mut edits = verified.into_edits();
@@ -953,10 +1212,7 @@ mod dotenv {
             return Vec::new();
         }
         edits.sort_unstable_by_key(|edit| edit.range.start);
-        edits
-            .into_iter()
-            .map(|edit| edit.range.start + offset..edit.range.end + offset)
-            .collect()
+        edits.into_iter().map(|edit| edit.range).collect()
     }
 
     /// The text of a scalar (`null` and non-scalars have none in dotenv).
@@ -980,8 +1236,8 @@ mod dotenv {
 
 /// INI / `.cfg` span resolution + value serialization.
 ///
-/// Like dotenv, the [`crate::ini`] parser keeps no byte offsets, so this
-/// re-scans the raw text, mirroring the parser (BOM strip, `str::lines()`,
+/// The [`crate::ini`] parser keeps no byte offsets, so this re-scans the raw
+/// text, mirroring the parser (BOM strip, `str::lines()`,
 /// leading `[section]` scope, earliest `=`/`:` split, `trim`ed literal value,
 /// full-line `;`/`#` comments, configparser indentation-continuation). A path is
 /// a GLOBAL key `[Key(k)]` or a SECTION key `[Key(section), Key(key)]`; anything
@@ -1046,10 +1302,8 @@ mod ini {
     /// lines (so `remove_value` deletes the whole multi-line value), while its
     /// `value` is `None` for a multi-line value (so `set_value` declines it).
     fn locate(text: &str, want_section: Option<&str>, want_key: &str) -> Option<Located> {
-        let (body, base) = match text.strip_prefix('\u{feff}') {
-            Some(rest) => (rest, '\u{feff}'.len_utf8()),
-            None => (text, 0),
-        };
+        let body = text.trim_start_matches('\u{feff}');
+        let base = text.len() - body.len();
         let mut matches: Vec<Located> = Vec::new();
         let mut section: Option<String> = None;
         // The current key's indent, and its index in `matches` when it is the
@@ -1057,14 +1311,16 @@ mod ini {
         // marks it multi-line). `None` after a section header or a separator-less
         // line resets the current key.
         let mut cur: Option<(usize, Option<usize>)> = None;
-        let mut cursor = 0usize;
-        for chunk in body.split_inclusive('\n') {
-            let line_start = base + cursor;
-            let line_end = line_start + chunk.len();
-            cursor += chunk.len();
-            let content = chunk
-                .strip_suffix('\n')
-                .map_or(chunk, |c| c.strip_suffix('\r').unwrap_or(c));
+        let body_bytes = body.as_bytes();
+        for (rel_start, content) in crate::physical_lines(body) {
+            let line_start = base + rel_start;
+            let after_content = rel_start + content.len();
+            let nl_len = match body_bytes.get(after_content) {
+                Some(&b'\r') if body_bytes.get(after_content + 1) == Some(&b'\n') => 2,
+                Some(&b'\n' | &b'\r') => 1,
+                _ => 0,
+            };
+            let line_end = base + after_content + nl_len;
             let indent = content
                 .chars()
                 .take_while(|&c| c == ' ' || c == '\t')
@@ -1154,45 +1410,102 @@ mod ini {
     }
 }
 
-/// Java `.properties` span resolution + value serialization (CONSERVATIVE).
+/// Java `.properties` span resolution + value serialization, backed directly
+/// by [`crate::properties::for_each_entry`].
 ///
-/// The parse uses `java-properties` (escape-aware; `=`/`:`/whitespace separators,
-/// `\`-continuation, `\uXXXX`) and keeps no spans, so this re-scans the raw text.
-/// It is DELIBERATELY conservative -- it resolves ONLY a simple single physical
-/// line `key = value` / `key : value` with NO backslash (no escaped separator, no
-/// continuation, no `\uXXXX`) and an EXPLICIT `=`/`:` separator, and DECLINES
-/// everything else (a whitespace-only separator, a `\`-continuation or escaped
-/// line, a duplicate key) so an ambiguous edit degrades to a Suggestion. Escaped
-/// / continued / space-separated properties are deferred. These are all
-/// DOCUMENT-dependent declines, so `check`'s static `can_fix` (which cannot
-/// inspect the file) may advertise such a key "fixable" while `fix` then skips it
-/// -- the tolerated over-promise in the safe direction (check never claims LESS
-/// than fix resolves), which the conservative resolver simply hits more often
-/// here (a `\uXXXX` value is common). It never corrupts: fix skips, exit stays 1.
+/// Because the internal parser preserves exact byte spans across escapes,
+/// backslash line continuations, and `=`/`:`/whitespace separators, both
+/// `set_value` and `remove_value` resolve unique entries directly without a
+/// separate conservative re-scanner. Duplicate keys still decline (ambiguous),
+/// and a bare separator-less key (`flag\n`) declines `set_value` because
+/// splicing at its empty value span would fuse into the key token.
 ///
-/// Properties is FLAT (a path is one `Key`), and each simple key owns its physical
-/// line. The parser strips LEADING value whitespace but keeps TRAILING whitespace,
-/// so the value span runs from after the separator to the END of the line. Lines
-/// split on `\r\n` / bare `\r` / `\n` -- `java-properties`'s line model (see
-/// `locate`), so a CR-separated neighbor is never over-deleted.
+/// Properties is FLAT (a path is one `Key`), and each logical entry owns its
+/// full span across continuations and its trailing `\r\n` / `\r` / `\n`.
+/// Leading value whitespace is stripped while trailing whitespace is kept, so
+/// the value span runs from after the separator to the end of the final
+/// physical line's content.
 mod properties {
     use super::PathSeg;
+    use crate::properties::{PropertyEntry, Separator};
+    use std::collections::HashMap;
     use std::ops::Range;
 
-    /// A located simple assignment line.
-    struct Located {
-        /// The whole physical line INCLUDING its trailing newline (removal).
-        full: Range<usize>,
-        /// The value span (after the separator, to end of line).
-        value: Range<usize>,
-    }
-
     pub(super) fn properties_value_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        locate(text, single_key(path)?).map(|l| l.value)
+        let entry = locate_unique(text, single_key(path)?)?;
+        (entry.separator != Separator::None).then_some(entry.value_span)
     }
 
     pub(super) fn properties_removal_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        locate(text, single_key(path)?).map(|l| l.full)
+        locate_unique(text, single_key(path)?).map(|entry| entry.full_span)
+    }
+
+    pub(super) fn properties_value_spans(
+        text: &str,
+        paths: &[Vec<PathSeg>],
+    ) -> Vec<Option<Range<usize>>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let Some(index) = index_unique(text) else {
+            return vec![None; paths.len()];
+        };
+        paths
+            .iter()
+            .map(|path| {
+                let entry = index.get(single_key(path)?)?.as_ref()?;
+                (entry.separator != Separator::None).then(|| entry.value_span.clone())
+            })
+            .collect()
+    }
+
+    pub(super) fn properties_removal_spans(
+        text: &str,
+        paths: &[Vec<PathSeg>],
+    ) -> Vec<Option<Range<usize>>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let Some(index) = index_unique(text) else {
+            return vec![None; paths.len()];
+        };
+        paths
+            .iter()
+            .map(|path| {
+                let entry = index.get(single_key(path)?)?.as_ref()?;
+                Some(entry.full_span.clone())
+            })
+            .collect()
+    }
+
+    pub(super) fn properties_value_edits(
+        text: &str,
+        sets: &[(Vec<PathSeg>, serde_json::Value)],
+    ) -> Vec<Option<(Range<usize>, Vec<u8>)>> {
+        if sets.is_empty() {
+            return Vec::new();
+        }
+        let Some(index) = index_unique(text) else {
+            return vec![None; sets.len()];
+        };
+        sets.iter()
+            .map(|(path, value)| {
+                let entry = index.get(single_key(path)?)?.as_ref()?;
+                if entry.separator == Separator::None {
+                    return None;
+                }
+                let mut bytes = properties_serialize_scalar(value)?;
+                // On a whitespace-separated entry (`key value`), a replacement
+                // starting with `=` or `:` would be re-parsed as an explicit
+                // separator and drop its leading character unless escaped.
+                if entry.separator == Separator::Whitespace
+                    && matches!(bytes.first(), Some(b'=' | b':'))
+                {
+                    bytes.insert(0, b'\\');
+                }
+                Some((entry.value_span.clone(), bytes))
+            })
+            .collect()
     }
 
     /// A properties path is FLAT: exactly one `Key` segment.
@@ -1203,85 +1516,38 @@ mod properties {
         }
     }
 
-    /// Scan for the UNIQUE simple assignment line of `name`. `None` if it is
-    /// absent, appears more than once, or is a complex (escaped / continued /
-    /// space-separated) line the conservative resolver declines.
-    ///
-    /// Lines are split on `\r\n`, a bare `\r`, OR `\n` -- `java-properties`'s line
-    /// model. This MUST match the parser: a bare `\r` (classic-Mac / hand-edited
-    /// files) is a line terminator there, so splitting on `\n` only would see two
-    /// CR-separated assignments as one line and OVER-DELETE the neighbor (the span
-    /// runs to end-of-line). Byte-scanning for `\r`/`\n` is UTF-8-safe -- both are
-    /// ASCII and never occur inside a multibyte char.
-    fn locate(text: &str, name: &str) -> Option<Located> {
-        let (body, base) = match text.strip_prefix('\u{feff}') {
-            Some(rest) => (rest, '\u{feff}'.len_utf8()),
-            None => (text, 0),
-        };
-        let bytes = body.as_bytes();
-        let mut found: Option<Located> = None;
-        let mut i = 0usize; // byte offset of the current line's start within `body`
-        while i < bytes.len() {
-            // Content runs to the next `\r` or `\n` (or EOF).
-            let mut j = i;
-            while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
-                j += 1;
+    /// Locate the unique logical entry whose decoded key equals `name` in O(1)
+    /// memory while still validating the whole document. Returns `None` if
+    /// parsing fails, the key is absent, or it appears more than once
+    /// (including when duplicates use different escape spellings).
+    fn locate_unique(text: &str, name: &str) -> Option<PropertyEntry> {
+        let mut found: Option<PropertyEntry> = None;
+        let mut duplicate = false;
+        crate::properties::for_each_entry(text, None, false, |entry| {
+            if entry.key == name {
+                if found.is_some() {
+                    duplicate = true;
+                } else {
+                    found = Some(entry);
+                }
             }
-            // Terminator: `\r\n` (2), a lone `\r`/`\n` (1), or none at EOF (0).
-            let term = if j >= bytes.len() {
-                0
-            } else if bytes[j] == b'\r' && bytes.get(j + 1) == Some(&b'\n') {
-                2
-            } else {
-                1
-            };
-            let content = &body[i..j];
-            let line_start = base + i;
-            let line_end = base + j + term;
-            i = j + term;
-            let Some(value) = value_span_in_line(content, name) else {
-                continue;
-            };
-            if found.is_some() {
-                return None; // a second occurrence -> ambiguous, decline
-            }
-            found = Some(Located {
-                full: line_start..line_end,
-                value: line_start + value.start..line_start + value.end,
-            });
-        }
-        found
+        })
+        .ok()?;
+        if duplicate { None } else { found }
     }
 
-    /// If `content` is a SIMPLE `key = value` / `key : value` line for `name`
-    /// (no backslash, an explicit `=`/`:` separator), return the value span as a
-    /// range WITHIN `content`; else `None`.
-    fn value_span_in_line(content: &str, name: &str) -> Option<Range<usize>> {
-        // Any backslash means an escape or a line-continuation -- too complex for
-        // the conservative resolver, decline the whole line.
-        if content.contains('\\') {
-            return None;
-        }
-        let trimmed = content.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
-            return None;
-        }
-        let lead = content.len() - trimmed.len();
-        // The key runs to the first separator character (`=`, `:`, or whitespace).
-        let key_end = trimmed.find(|c: char| c == '=' || c == ':' || c.is_whitespace())?;
-        if trimmed[..key_end] != *name {
-            return None;
-        }
-        // The separator must be an explicit `=`/`:` (with optional surrounding
-        // whitespace); a whitespace-ONLY separator is declined.
-        let after_key = &trimmed[key_end..];
-        let ws1 = after_key.len() - after_key.trim_start().len();
-        let after_sep = after_key.trim_start().strip_prefix(['=', ':'])?;
-        let ws2 = after_sep.len() - after_sep.trim_start().len();
-        // Value: leading whitespace stripped, TRAILING whitespace kept -> to the
-        // end of the line. `=`/`:` are 1 ASCII byte.
-        let vstart = lead + key_end + ws1 + 1 + ws2;
-        Some(vstart..content.len())
+    /// Parse all entries once into a key -> unique entry index (`None` marks a
+    /// duplicate key) without allocating decoded value strings.
+    fn index_unique(text: &str) -> Option<HashMap<String, Option<PropertyEntry>>> {
+        let mut index: HashMap<String, Option<PropertyEntry>> = HashMap::new();
+        crate::properties::for_each_entry(text, None, false, |entry| {
+            index
+                .entry(entry.key.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(entry));
+        })
+        .ok()?;
+        Some(index)
     }
 
     /// Serialize a scalar as a RAW properties value, declining any value that
@@ -1498,46 +1764,24 @@ mod toml_ {
 mod json_ {
     use super::PathSeg;
     use jsonc_parser::common::Ranged;
-    use jsonc_parser::{CollectOptions, CommentCollectionStrategy, ParseOptions, parse_to_ast};
+    use jsonc_parser::{CollectOptions, CommentCollectionStrategy, parse_to_ast};
     use std::ops::Range;
-
-    /// The JSON dialect the fix side parses: comments + trailing commas (JSONC),
-    /// nothing else -- exactly what the check side (`serde_json` + `strip_jsonc`)
-    /// accepts. jsonc-parser's JSON5-ish extensions (single quotes, missing commas,
-    /// hex / `+` / bare-decimal / non-finite numbers, `\x` escapes; 0.26 accepted
-    /// the first two unconditionally) became toggles in 0.28-0.34 that all DEFAULT
-    /// ON, so every field is spelled out (no
-    /// `..Default::default()`): a future option is then a compile error here, not a
-    /// silent dialect widening.
-    fn parse_options() -> ParseOptions {
-        ParseOptions {
-            allow_comments: true,
-            allow_trailing_commas: true,
-            allow_loose_object_property_names: false,
-            allow_missing_commas: false,
-            allow_single_quoted_strings: false,
-            allow_hexadecimal_numbers: false,
-            allow_unary_plus_numbers: false,
-            allow_bare_decimal_point_numbers: false,
-            allow_non_finite_numbers: false,
-            allow_extended_string_escapes: false,
-        }
-    }
 
     /// The byte range of the value at `path` (what `set_value` overwrites). `None`
     /// if the source does not parse or the path does not resolve to a node.
-    pub(super) fn json_value_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        // Mirror `Format::parse`: strip leading UTF-8 BOM(s) before parsing.
-        // `jsonc-parser` rejects a `\u{FEFF}` prefix as a syntax error, but the
-        // check side strips it (so a BOM-prefixed file DOES fire the rule and
-        // advertise a fix). Resolve against the stripped text, then shift the
-        // span back into the ORIGINAL byte space by the stripped BOM length --
-        // the caller splices the raw file bytes, BOM included. Without this,
-        // every BOM-prefixed JSON was advertised fixable yet always skipped
-        // (JSON was the outlier: dotenv/INI/properties offset it, TOML restores
-        // it). `trim_start_matches` drops any run of consecutive BOMs, matching
-        // `Format::parse`.
-        let stripped = text.trim_start_matches('\u{feff}');
+    pub(super) fn json_value_span(
+        text: &str,
+        path: &[PathSeg],
+        strict: bool,
+    ) -> Option<Range<usize>> {
+        crate::structured_format::Format::Json
+            .parse_with_strict_json(text, strict)
+            .ok()?;
+        let stripped = if strict {
+            text
+        } else {
+            text.trim_start_matches('\u{feff}')
+        };
         let bom_len = text.len() - stripped.len();
         let ast = parse_to_ast(
             stripped,
@@ -1545,7 +1789,7 @@ mod json_ {
                 comments: CommentCollectionStrategy::Off,
                 tokens: false,
             },
-            &parse_options(),
+            &crate::extract::json_parse_options(strict),
         )
         .ok()?;
         let mut node = ast.value.as_ref()?;
@@ -1579,13 +1823,26 @@ mod json_ {
     /// leaves the target absent). The CST round-trips byte-identically, so an
     /// unmodified region is untouched. `None` if the source does not parse or NO
     /// path resolved (nothing removed).
-    pub(super) fn json_document_remove(text: &str, paths: &[Vec<PathSeg>]) -> Option<Vec<u8>> {
+    pub(super) fn json_document_remove(
+        text: &str,
+        paths: &[Vec<PathSeg>],
+        strict: bool,
+    ) -> Option<Vec<u8>> {
         use jsonc_parser::cst::CstRootNode;
-        // The check side strips a leading BOM; strip before the CST parse (which
-        // rejects it) and re-prepend it to the reserialized output.
-        let stripped = text.trim_start_matches('\u{feff}');
+        crate::structured_format::Format::Json
+            .parse_with_strict_json(text, strict)
+            .ok()?;
+        // In tolerant mode strip any leading BOM before the CST parse and
+        // re-prepend it to the reserialized output; in strict mode leading BOM
+        // was already rejected above.
+        let stripped = if strict {
+            text
+        } else {
+            text.trim_start_matches('\u{feff}')
+        };
         let bom = &text[..text.len() - stripped.len()];
-        let root = CstRootNode::parse(stripped, &parse_options()).ok()?;
+        let root =
+            CstRootNode::parse(stripped, &crate::extract::json_parse_options(strict)).ok()?;
         // Resolve ALL target handles FIRST, then remove -- removing by handle (not
         // by re-navigating) is index-shift-safe for array elements and order-free
         // for object members. But DROP any path that is a strict DESCENDANT of
@@ -1651,284 +1908,41 @@ mod json_ {
     }
 }
 
-/// YAML span resolution + value serialization via `saphyr::MarkedYaml`.
+/// YAML span resolution + value serialization over `ayaml`'s spanned events.
 ///
-/// `MarkedYaml` is a spanned YAML node tree, so `set_value` is a SPAN-splice of
-/// the target scalar's range (like JSON): the span covers the full scalar token
-/// (quotes included for quoted scalars, trailing comment/whitespace EXCLUDED after
-/// the clamp below), so the splice never disturbs a neighbour. The check side
-/// parses YAML via `yaml_serde`/libyaml-rs, which exposes no spans, hence this
-/// separate spanned view; a JSON scalar is valid YAML with the same value+type
-/// (YAML is a superset of JSON), so the serializer reuses `serde_json`.
+/// The resolver parses the document once into a flat tree (collections hold node
+/// indices) and resolves every path against it, so a fix with many matches parses
+/// the file once. `set_value` is a SPAN-splice of the target scalar's range (like
+/// JSON): `ayaml` reports native UTF-8 byte spans tight to the scalar token
+/// (quotes included for quoted scalars, trailing comment/whitespace excluded, and
+/// leading `&anchor` / `!tag` properties outside the scalar span), so the splice
+/// never disturbs a neighbour and the anchor survives. Both the check side and
+/// structured-fix spans read YAML through `ayaml`'s compatibility reader; a JSON
+/// scalar is valid YAML with the same value+type (YAML is a superset of JSON),
+/// so the serializer reuses `serde_json`.
+///
+/// The resolver walks `ayaml`'s event stream iteratively (never recursively),
+/// declines a document that nests past 128 levels, block or flow (the check
+/// side's limit), stops at a second document, and keeps an alias as one node,
+/// never a copy of what it names. A deep document and an alias bomb each cost
+/// one pass over their events.
 ///
 /// CONSERVATIVE by design: for SET the resolver declines a multi-document stream, a
-/// non-scalar target, an aliased value (`saphyr` leaves aliases un-expanded as
-/// `Alias` nodes, so it never expands a billion-laughs bomb -- but the path then
-/// resolves to a non-scalar and declines), a non-string mapping key, a BLOCK (`|` /
-/// `>`) or line-folded scalar (multi-line span), and an IMPLICIT null (`x:` --
-/// saphyr's zero-width span sits at the colon). `remove_value` (`yaml_removal_span`)
-/// deletes a single-line block-mapping entry's whole line (saphyr is read-only, so
-/// this is a hand-rolled line scan kept provably minimal -- it declines a
-/// sequence-element path, a multi-line / non-scalar value, and a flow member whose
-/// key does not own its line).
-///
-/// THREE `saphyr` quirks handled here (all verified empirically + gated; re-checked
-/// on 0.2.2, which still resolves an empty plain node to `""`, not null): (1)
-/// `Marker::index` is a CHAR offset despite the `index()` rustdoc claiming bytes,
-/// so spans are converted char->byte; a bump must re-verify this. (2) a
-/// QUOTED scalar's `span.end` runs to end-of-line (past a trailing comment), so
-/// `clamp_quoted_scalar_span` tightens it to the closing quote -- else a splice
-/// silently deletes the comment (the audit's HIGH finding; a plain scalar's end is
-/// already tight). (3) `saphyr` does not bound recursion, so a defensive flow-depth
-/// guard mirrors the check side's `Format::parse` (which the fixer runs first
-/// anyway) to keep this resolver self-safe on deeply-nested flow input. A leading
-/// BOM is stripped + offset (the check side strips it but saphyr rejects it).
-mod yaml_ {
-    use super::PathSeg;
-    use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
-    use std::ops::Range;
-
-    /// The byte range of the scalar value at `path`. `None` if the source does not
-    /// parse, is a multi-document stream, or the path does not resolve to a scalar.
-    pub(super) fn yaml_value_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        // Defensive DoS guard (parser-guard parity): `saphyr` is recursive-descent
-        // and unbounded. The fixer runs `Format::parse` (which applies this) before
-        // reaching here, but guard directly so the resolver is self-safe.
-        if !crate::yaml_depth::flow_depth_within_limit(text) {
-            return None;
-        }
-        // Strip a leading UTF-8 BOM before parsing: the check side (`Format::parse`)
-        // strips it, but `saphyr` rejects a `\u{FEFF}` prefix, so a BOM file would
-        // else be advertised-fixable yet always skipped. Resolve against the stripped
-        // text, then shift the span back into ORIGINAL byte coordinates by the
-        // stripped length (the caller splices the raw file bytes, BOM included).
-        let stripped = text.trim_start_matches('\u{feff}');
-        let bom_len = text.len() - stripped.len();
-        let docs = MarkedYaml::load_from_str(stripped).ok()?;
-        // Conservative: only a single-document stream (multi-doc `$path` resolution
-        // is ambiguous).
-        let [doc] = docs.as_slice() else {
-            return None;
-        };
-        let mut node = doc;
-        for seg in path {
-            node = match seg {
-                PathSeg::Key(k) => get_key(node, k)?,
-                PathSeg::Index(i) => get_index(node, *i)?,
-            };
-        }
-        // Only a SCALAR leaf is a set_value target (a mapping/sequence/tagged node
-        // declines).
-        if !matches!(node.data, YamlData::Value(_) | YamlData::Representation(..)) {
-            return None;
-        }
-        // `saphyr`'s `Marker::index` is a CHAR offset -> convert to bytes.
-        let raw = char_span_to_byte(stripped, node.span.start.index(), node.span.end.index())?;
-        let at = stripped.get(raw.clone())?;
-        // Decline two saphyr span shapes a flow-scalar splice cannot safely replace
-        // (both are verify-gated anyway, but decline cleanly rather than emit an
-        // un-appliable suggestion / trust a bogus span):
-        //   - an EMPTY span: an IMPLICIT null (`x:`) -- saphyr places a zero-width
-        //     span AT THE COLON, a bogus splice point (explicit `~` / `""` are fine);
-        //   - a MULTI-LINE span: a block (`|` / `>`) or line-folded scalar -- the
-        //     span is the block CONTENT, so splicing a flow scalar leaves the block
-        //     indicator and changes meaning.
-        if at.is_empty() || at.contains('\n') {
-            return None;
-        }
-        // Decline a YAML ALIAS reference (`use: *anchor`): saphyr resolves it to the
-        // anchored VALUE but leaves the span on the `*ref` text, so a splice would
-        // silently DE-ALIAS it (replace the reference with a literal) -- a semantic
-        // change, so decline (conservative). A plain scalar can never begin with the
-        // reserved `*`; an anchor DEFINITION value (`&a 5`) has span `5` (the `&a` is
-        // excluded) and stays fixable. A quoted `"*x"` string's span starts with `"`.
-        if at.starts_with('*') {
-            return None;
-        }
-        // Tighten the trailing edge of a QUOTED scalar: saphyr's span end runs to
-        // END-OF-LINE (over trailing whitespace + a `#` comment), whereas a plain
-        // scalar's end is tight. Without this, a splice over `"old"  # keep` DELETES
-        // the comment and COMMITS (a comment is not part of the value, so re-verify
-        // cannot catch it) -- the audit's HIGH silent-data-loss finding.
-        let span = clamp_quoted_scalar_span(stripped, raw);
-        Some(span.start + bom_len..span.end + bom_len)
-    }
-
-    /// Clamp a quoted scalar's span end to just after its closing quote. `saphyr`
-    /// over-extends a quoted scalar's `span.end` to end-of-line (past trailing
-    /// whitespace + a comment); a plain / block scalar's end is already tight, so
-    /// its span is returned unchanged. Byte-scanning is UTF-8-safe: the quote and
-    /// backslash bytes are ASCII and never collide with a multibyte continuation.
-    fn clamp_quoted_scalar_span(text: &str, span: Range<usize>) -> Range<usize> {
-        let bytes = text.as_bytes();
-        let open = bytes[span.start];
-        if open != b'"' && open != b'\'' {
-            return span; // plain / block scalar: `span.end` is already tight.
-        }
-        let mut i = span.start + 1;
-        while i < span.end {
-            match bytes[i] {
-                // A double-quote escape (`\"`, `\\`, `\n`, ... all ASCII) skips 2.
-                b'\\' if open == b'"' => i += 2,
-                b if b == open => {
-                    // In a single-quoted scalar `''` is a literal quote, not a close.
-                    if open == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        return span.start..i + 1; // just after the closing quote
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-        span // unterminated within the span (unreachable for a valid parsed scalar)
-    }
-
-    /// The mapping value for a STRING key `key` (declines a non-mapping node or a
-    /// non-string key -- the conservative common case).
-    fn get_key<'a, 'i>(node: &'a MarkedYaml<'i>, key: &str) -> Option<&'a MarkedYaml<'i>> {
-        let YamlData::Mapping(m) = &node.data else {
-            return None;
-        };
-        m.iter().find_map(|(k, v)| match &k.data {
-            YamlData::Value(Scalar::String(s)) if s == key => Some(v),
-            _ => None,
-        })
-    }
-
-    /// The `i`th sequence element (declines a non-sequence node).
-    fn get_index<'a, 'i>(node: &'a MarkedYaml<'i>, i: usize) -> Option<&'a MarkedYaml<'i>> {
-        let YamlData::Sequence(seq) = &node.data else {
-            return None;
-        };
-        seq.get(i)
-    }
-
-    /// Map a `[cs, ce)` CHAR span to a `[bs, be)` BYTE span over `text`. An offset
-    /// equal to the total char count is the end of the string.
-    fn char_span_to_byte(text: &str, cs: usize, ce: usize) -> Option<Range<usize>> {
-        if cs > ce {
-            return None;
-        }
-        let (mut bs, mut be) = (None, None);
-        let mut count = 0usize;
-        for (b, _) in text.char_indices() {
-            if count == cs {
-                bs = Some(b);
-            }
-            if count == ce {
-                be = Some(b);
-            }
-            count += 1;
-        }
-        if cs == count {
-            bs = Some(text.len());
-        }
-        if ce == count {
-            be = Some(text.len());
-        }
-        Some(bs?..be?)
-    }
-
-    /// Serialize a scalar as YAML bytes. A JSON scalar is valid YAML with the same
-    /// value + type (YAML is a superset of JSON): a number/bool renders bare, `null`
-    /// as `null`, a string double-quoted + escaped -- and it re-parses to the same
-    /// value so the `equals` re-verify holds. `None` for a non-scalar (routed to a
-    /// Suggestion).
-    pub(super) fn yaml_serialize_scalar(value: &serde_json::Value) -> Option<Vec<u8>> {
-        use serde_json::Value as J;
-        match value {
-            J::String(_) | J::Number(_) | J::Bool(_) | J::Null => serde_json::to_vec(value).ok(),
-            J::Array(_) | J::Object(_) => None,
-        }
-    }
-
-    /// The byte range `remove_value` deletes for the block-mapping entry at `path`:
-    /// the target key's WHOLE physical line (through its trailing newline), so the
-    /// splice is a clean line removal. `saphyr` is read-only (no edit CST), so this
-    /// is a hand-rolled line scan -- CONSERVATIVE to stay provably minimal (the
-    /// over-deletion class): resolves ONLY when
-    ///   - the last path segment is a mapping KEY (sequence-element removal declines);
-    ///   - the value is a single-line SCALAR (a block `|`/`>` or nested mapping /
-    ///     sequence value spans lines -> declines, else the line delete would orphan
-    ///     the continuation);
-    ///   - the KEY OWNS its line (only indentation precedes it) -- so a FLOW-mapping
-    ///     member (`x: {a: 1, b: 2}`, key not at line start) declines rather than
-    ///     delete the whole `x:` line and eat its siblings.
-    ///
-    /// Deleting exactly that one line removes exactly the one entry (block mappings
-    /// are one entry per line); a trailing `# comment` on the line goes with it. The
-    /// `Absent` re-verify catches any residual syntax breakage (e.g. a now-dangling
-    /// anchor alias). A leading BOM is stripped before parse + the span offset back.
-    pub(super) fn yaml_removal_span(text: &str, path: &[PathSeg]) -> Option<Range<usize>> {
-        if !crate::yaml_depth::flow_depth_within_limit(text) {
-            return None;
-        }
-        let stripped = text.trim_start_matches('\u{feff}');
-        let bom_len = text.len() - stripped.len();
-        let docs = MarkedYaml::load_from_str(stripped).ok()?;
-        let [doc] = docs.as_slice() else {
-            return None;
-        };
-        // The last segment must be a mapping KEY (sequence-element removal deferred).
-        let (PathSeg::Key(target), parents) = path.split_last()? else {
-            return None;
-        };
-        let mut node = doc;
-        for seg in parents {
-            node = match seg {
-                PathSeg::Key(k) => get_key(node, k)?,
-                PathSeg::Index(i) => get_index(node, *i)?,
-            };
-        }
-        // Find the `target` (key_node, value_node) pair in the parent mapping.
-        let YamlData::Mapping(m) = &node.data else {
-            return None;
-        };
-        let (knode, vnode) = m
-            .iter()
-            .find(|(k, _)| matches!(&k.data, YamlData::Value(Scalar::String(s)) if s == target))?;
-        // The value must be a SCALAR (a mapping/sequence value is multi-line).
-        if !matches!(
-            vnode.data,
-            YamlData::Value(_) | YamlData::Representation(..)
-        ) {
-            return None;
-        }
-        // The entry, from the key start to the value end, must be single-line.
-        let entry = char_span_to_byte(stripped, knode.span.start.index(), vnode.span.end.index())?;
-        if stripped.get(entry.clone())?.contains('\n') {
-            return None;
-        }
-        // The KEY must OWN its line: only indentation before it (excludes a flow
-        // member, whose deletion would eat siblings on the same physical line).
-        let line_start = stripped[..entry.start].rfind('\n').map_or(0, |i| i + 1);
-        if !stripped[line_start..entry.start]
-            .bytes()
-            .all(|b| b == b' ' || b == b'\t')
-        {
-            return None;
-        }
-        // Delete the whole line, through its trailing newline (or to EOF).
-        let line_end = stripped[entry.end..]
-            .find('\n')
-            .map_or(stripped.len(), |i| entry.end + i + 1);
-        // The value must also be the LAST content on its physical line: the tail
-        // after it may be only whitespace and/or a `#` comment. Without this, a
-        // MULTI-LINE flow mapping (`x: {\n  a: 1, b: 2\n}` -- where the key starts a
-        // physical line it SHARES with sibling members after the value) would have
-        // the whole-line delete engulf those siblings: an over-deletion that still
-        // parses, so the `Absent` re-verify is blind to it (the audit HIGH bug --
-        // symmetric to the leading `line_start..entry.start` guard, mirroring HCL).
-        let tail = stripped[entry.end..line_end]
-            .trim_end_matches(['\r', '\n'])
-            .trim_start_matches([' ', '\t']);
-        if !(tail.is_empty() || tail.starts_with('#')) {
-            return None;
-        }
-        Some(line_start + bom_len..line_end + bom_len)
-    }
-}
+/// non-scalar target, a path through or onto an alias (an edit inside the anchored
+/// node would change every alias of it; a splice over `*ref` would replace the
+/// reference with a literal), a document whose mapping repeats a key, a
+/// non-string mapping key, a scalar under a tag outside the core schema or one
+/// its core tag cannot read, a BLOCK (`|` / `>`) or line-folded scalar
+/// (multi-line span), an IMPLICIT null (`x:`: zero-width span), a property
+/// abutting a plain scalar without intervening whitespace, and a core tag
+/// written before an anchor. A set keeps the anchor (`&a 5` becomes `&a 6`) and
+/// replaces a core-schema tag with the value, whose serialized form carries its
+/// own type (`!!str 5` set to the number 6 becomes `6`).
+/// `remove_value` (`removal_span`) deletes a single-line block-mapping entry's
+/// whole line (a hand-rolled line scan kept provably minimal: it declines a
+/// sequence-element path, a multi-line / non-scalar value, and a flow member
+/// whose key does not own its line). A leading BOM is stripped + offset.
+mod yaml_;
 
 #[cfg(test)]
 mod tests;

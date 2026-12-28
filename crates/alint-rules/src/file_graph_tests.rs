@@ -5,7 +5,7 @@ use alint_core::{FileEntry, FileIndex, Format};
 fn require_spec_error_names_accepted_forms_not_internal_enum() {
     // A value that is neither a mode name nor a map is rejected with a
     // message naming the accepted forms, not the internal untagged enum.
-    let err = yaml_serde::from_str::<RequireSpec>("42").unwrap_err();
+    let err = alint_core::yaml::from_str::<RequireSpec>("42").unwrap_err();
     assert!(
         err.to_string().contains("a mode name"),
         "expected a friendly message, got: {err}"
@@ -14,6 +14,40 @@ fn require_spec_error_names_accepted_forms_not_internal_enum() {
         !err.to_string().contains("RequireSpec"),
         "message leaks the internal enum name: {err}"
     );
+}
+
+#[test]
+fn a_mode_name_is_taken_only_as_a_string() {
+    // serde writes a variant as a one-entry map or a tag; an untagged
+    // `RequireSpec` read the mode from serde's buffered copy, which took
+    // `{acyclic: ~}` for `acyclic`.
+    for written in [
+        "{acyclic: ~}",
+        "{no_dangling: null}",
+        "!acyclic ~",
+        "!acyclic acyclic",
+    ] {
+        let error = alint_core::yaml::from_str::<RequireSpec>(written)
+            .expect_err(written)
+            .to_string();
+        assert!(!error.is_empty(), "{written}");
+    }
+    // The map form's own fields still decode, and the names themselves.
+    for written in [
+        "acyclic",
+        "no_dangling",
+        "no_orphans",
+        "{no_orphans: {roots: [a]}}",
+    ] {
+        alint_core::yaml::from_str::<RequireSpec>(written)
+            .unwrap_or_else(|error| panic!("{written}: {error}"));
+    }
+    // A map's `fresh.hash` is an enum too.
+    let error =
+        alint_core::yaml::from_str::<RequireSpec>("{fresh: {hash: {sha256: ~}, marker: 'x(.*)'}}")
+            .expect_err("a one-entry map for `hash`")
+            .to_string();
+    assert!(error.contains("hash"), "{error}");
 }
 
 fn index(files: &[&str]) -> FileIndex {
@@ -96,18 +130,7 @@ fn acyclic(nodes: &str, regex: &str, resolve: Resolve) -> FileGraphRule {
 }
 
 fn eval(r: &FileGraphRule, root: &Path, idx: &FileIndex) -> Vec<Violation> {
-    let ctx = Context {
-        root,
-        index: idx,
-        registry: None,
-        facts: None,
-        vars: None,
-        git_tracked: None,
-        git_blame: None,
-        analysis_time: None,
-        process_environment: None,
-        trace: None,
-    };
+    let ctx = Context::new(root, idx);
     r.evaluate(&ctx).expect("evaluate ok")
 }
 
@@ -485,7 +508,7 @@ fn no_orphans_roots_exempts_entry_point() {
         r#"import\s+"([^"]+)""#,
         Resolve::RelativeToRepoRoot,
         Require::NoOrphans {
-            roots: Some(scope("proto/a.proto")),
+            roots: Some(Box::new(scope("proto/a.proto"))),
         },
     );
     assert!(

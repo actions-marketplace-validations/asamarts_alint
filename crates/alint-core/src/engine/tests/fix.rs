@@ -94,7 +94,7 @@ fn malformed_manifest_blocks_fixing_and_preserves_the_target() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("package.json"), b"{not json").unwrap();
     std::fs::write(tmp.path().join("a.txt"), b"01234567").unwrap();
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let rule = Box::new(LocatedRule {
         id: "manifest-fix".into(),
         scope: manifest_scope(),
@@ -107,7 +107,7 @@ fn malformed_manifest_blocks_fixing_and_preserves_the_target() {
         .fix(
             tmp.path(),
             &index,
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -231,7 +231,7 @@ fn located_mixed_real_and_identity_batch_downgrades_only_the_identity_edit() {
         .fix(
             tmp.path(),
             &idx(&["a.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             true,
             Applicability::Safe,
         )
@@ -250,7 +250,7 @@ fn located_mixed_real_and_identity_batch_downgrades_only_the_identity_edit() {
         .fix(
             tmp.path(),
             &idx(&["a.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -299,7 +299,7 @@ fn located_regime_applies_batch_and_excludes_isolation_group() {
             .fix(
                 tmp.path(),
                 &idx(&["a.txt"]),
-                &crate::WalkOptions::default(),
+                &crate::WalkOptions::test_default(),
                 dry_run,
                 Applicability::Safe,
             )
@@ -352,7 +352,7 @@ fn located_identity_edit_reports_skip_and_converges() {
         .fix(
             tmp.path(),
             &idx(&["a.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -391,7 +391,7 @@ fn located_regime_honors_the_size_guard_on_the_collect_step() {
         .fix(
             tmp.path(),
             &idx(&["a.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -431,7 +431,7 @@ fn located_regime_dry_run_reports_but_does_not_write() {
         .fix(
             tmp.path(),
             &idx(&["a.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             /* dry_run */ true,
             Applicability::Safe,
         )
@@ -477,7 +477,7 @@ fn located_regime_threshold_gates_unsafe_edits_through_the_engine() {
     .fix(
         tmp.path(),
         &idx(&["a.txt"]),
-        &crate::WalkOptions::default(),
+        &crate::WalkOptions::test_default(),
         false,
         Applicability::Safe,
     )
@@ -506,7 +506,7 @@ fn located_regime_threshold_gates_unsafe_edits_through_the_engine() {
     .fix(
         tmp.path(),
         &idx(&["a.txt"]),
-        &crate::WalkOptions::default(),
+        &crate::WalkOptions::test_default(),
         false,
         Applicability::Unsafe,
     )
@@ -717,7 +717,7 @@ fn fix_never_applies_a_fixer_to_a_note() {
         .fix(
             tmp.path(),
             &idx(&["grow.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -762,7 +762,7 @@ fn a_not_fixable_finding_is_unfixable_in_check_and_fix() {
         .fix(
             tmp.path(),
             &idx(&["grow.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Unsafe,
         )
@@ -782,7 +782,7 @@ fn grow_fix(target: &Path, stop_at: Option<usize>) -> FixReport {
         .fix(
             root,
             &idx(&["grow.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -886,7 +886,7 @@ fn cap_confirmation_installs_new_failures_and_keeps_rule_order() {
         .fix(
             tmp.path(),
             &idx(&["grow.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -931,7 +931,7 @@ fn cap_confirmation_removes_failure_resolved_by_last_write() {
         .fix(
             tmp.path(),
             &idx(&["grow.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -972,7 +972,7 @@ fn cap_confirm_preserves_a_standing_unfixable_at_the_boundary() {
         .fix(
             tmp.path(),
             &idx(&["grow.txt", "keep.rs"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -1073,7 +1073,7 @@ fn reconciliation_drops_a_moot_fix_error_when_the_file_is_removed() {
         .fix(
             tmp.path(),
             &idx(&["x.txt"]),
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             false,
             Applicability::Safe,
         )
@@ -1089,5 +1089,493 @@ fn reconciliation_drops_a_moot_fix_error_when_the_file_is_removed() {
     assert!(
         !report.has_unfixable_errors(),
         "no residual on the clean tree"
+    );
+}
+
+/// `fix --baseline` on a rule that deletes `x.txt`, whose spec is `sensitive`
+/// as given, with a baseline holding `grandfathered`'s fingerprint: whether
+/// the fix was skipped, and whether `x.txt` survived.
+fn fix_against_baseline(sensitive: bool, grandfathered: &Violation) -> (bool, bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("x.txt"), b"hi").unwrap();
+    let spec: crate::RuleSpec = crate::yaml::from_str(&format!(
+        "id: removes\nkind: action\nlevel: error\nsensitive: {sensitive}\n"
+    ))
+    .unwrap();
+    let rule = Box::new(ActionRule {
+        id: "removes".into(),
+        file: PathBuf::from("x.txt"),
+        action: FixAction::Delete,
+    });
+    let baseline = crate::baseline::Baseline::from_fingerprints(
+        None,
+        [crate::baseline::FingerprintedViolation {
+            rule_id: "removes".into(),
+            path: Some("x.txt".into()),
+            fingerprint: crate::baseline::fingerprint("removes", grandfathered, None),
+            message: None,
+            path_free_identity: false,
+        }],
+    );
+    let report = Engine::from_entries(
+        vec![RuleEntry::new(rule).with_spec(Arc::new(spec))],
+        RuleRegistry::new(),
+    )
+    .with_fix_baseline(baseline)
+    .fix(
+        tmp.path(),
+        &idx(&["x.txt"]),
+        &crate::WalkOptions::test_default(),
+        false,
+        Applicability::Safe,
+    )
+    .unwrap();
+    let items: Vec<_> = report.results.iter().flat_map(|r| &r.items).collect();
+    let skipped = !items.is_empty()
+        && items.iter().all(|item| {
+            matches!(
+                item.status,
+                FixStatus::Skipped {
+                    kind: crate::report::SkipKind::Baselined,
+                    ..
+                }
+            )
+        });
+    (skipped, tmp.path().join("x.txt").exists())
+}
+
+#[test]
+fn fix_baseline_fingerprints_a_finding_as_check_reports_it() {
+    let raw = Violation::new("stands").with_path(PathBuf::from("x.txt"));
+    let mut redacted = raw.clone();
+    redacted.mark_sensitive("removes");
+    // A plain rule's finding keeps its message in the fingerprint.
+    assert_eq!(fix_against_baseline(false, &raw), (true, true));
+    assert_eq!(fix_against_baseline(false, &redacted), (false, false));
+    // A sensitive rule's finding is redacted in the report, so the baseline
+    // `alint baseline` wrote holds the redacted fingerprint.
+    assert_eq!(fix_against_baseline(true, &redacted), (true, true));
+    assert_eq!(fix_against_baseline(true, &raw), (false, false));
+}
+
+// ---- A fix that lands on disk is visible to later relation reads ----
+//
+// `fix` evaluates rule by rule and applies each rule's fixes before the next
+// rule runs. A create (or remove, or rename) lands on disk at once, and the
+// rules after it have always seen it; a relation read cached before the fix
+// must not hide it.
+
+#[derive(Debug)]
+struct CachedReader {
+    id: &'static str,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Rule for CachedReader {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn level(&self) -> Level {
+        Level::Info
+    }
+    fn uses_relations(&self) -> bool {
+        true
+    }
+    fn requires_full_index(&self) -> bool {
+        true
+    }
+    fn evaluate(&self, ctx: &Context<'_>) -> crate::error::Result<Vec<Violation>> {
+        let resource = crate::relation::Resource::literal(
+            crate::relation::RelPath::parse("made.txt").expect("a literal test path"),
+        );
+        let read = ctx
+            .index
+            .read_cache()
+            .expect("a relation consumer enables the run cache")
+            .read(ctx.root, &resource, 0);
+        let state = match read.as_ref() {
+            crate::relation::ResourceRead::Present(_) => "present",
+            _ => "absent",
+        };
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{}: {state}", self.id));
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct CreateFixer {
+    target: PathBuf,
+}
+impl crate::rule::Fixer for CreateFixer {
+    fn describe(&self) -> String {
+        "create the file".to_string()
+    }
+    fn apply(&self, _v: &Violation, ctx: &FixContext<'_>) -> crate::error::Result<FixOutcome> {
+        if !ctx.dry_run {
+            std::fs::write(&self.target, b"made").unwrap();
+        }
+        Ok(FixOutcome::Applied("created".to_string()))
+    }
+    fn fix_edit(&self, _v: &Violation, _bytes: &[u8], _root: &Path) -> Option<FixEdit> {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct MustExist {
+    fixer: CreateFixer,
+}
+impl Rule for MustExist {
+    fn id(&self) -> &'static str {
+        "must-exist"
+    }
+    fn level(&self) -> Level {
+        Level::Error
+    }
+    fn path_scope(&self) -> Option<&Scope> {
+        None
+    }
+    fn evaluate(&self, _ctx: &Context<'_>) -> crate::error::Result<Vec<Violation>> {
+        if self.fixer.target.exists() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Violation::new("the file is missing")])
+    }
+    fn fixer(&self) -> Option<&dyn crate::rule::Fixer> {
+        Some(&self.fixer)
+    }
+}
+
+#[test]
+fn a_rule_after_a_landed_fix_reads_the_tree_as_it_now_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = |id| -> Box<dyn Rule> {
+        Box::new(CachedReader {
+            id,
+            seen: std::sync::Arc::clone(&seen),
+        })
+    };
+    let engine = Engine::new(
+        vec![
+            reader("before"),
+            Box::new(MustExist {
+                fixer: CreateFixer {
+                    target: tmp.path().join("made.txt"),
+                },
+            }),
+            reader("after"),
+        ],
+        RuleRegistry::new(),
+    );
+    let report = engine
+        .fix(
+            tmp.path(),
+            &idx(&[]),
+            &crate::WalkOptions::test_default(),
+            false,
+            Applicability::Safe,
+        )
+        .unwrap();
+    assert!(!report.non_convergent);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[..2],
+        ["before: absent", "after: present"],
+        "the first pass: {seen:?}"
+    );
+}
+
+#[test]
+fn a_fix_run_that_lands_nothing_keeps_the_relation_caches() {
+    // A dry run's applied fix lands nothing, and neither does a run with
+    // nothing to fix, so the second reader's read is a cache hit.
+    for (dry_run, exists) in [(true, false), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        if exists {
+            std::fs::write(tmp.path().join("made.txt"), b"made").unwrap();
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = |id| -> Box<dyn Rule> {
+            Box::new(CachedReader {
+                id,
+                seen: std::sync::Arc::clone(&seen),
+            })
+        };
+        let engine = Engine::new(
+            vec![
+                reader("before"),
+                Box::new(MustExist {
+                    fixer: CreateFixer {
+                        target: tmp.path().join("made.txt"),
+                    },
+                }),
+                reader("after"),
+            ],
+            RuleRegistry::new(),
+        );
+        let index = idx(&[]);
+        let report = engine
+            .fix(
+                tmp.path(),
+                &index,
+                &crate::WalkOptions::test_default(),
+                dry_run,
+                Applicability::Safe,
+            )
+            .unwrap();
+        let applied = report
+            .results
+            .iter()
+            .flat_map(|result| &result.items)
+            .filter(|item| matches!(item.status, FixStatus::Applied(_)))
+            .count();
+        assert_eq!(applied, usize::from(dry_run), "dry_run={dry_run}");
+        let cache = index.read_cache().expect("the run enabled the caches");
+        assert_eq!(
+            (cache.reads(), cache.hits()),
+            (1, 1),
+            "dry_run={dry_run}: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+}
+
+// ---- The walk vouches for paths only while the pass keeps the tree's shape ----
+
+/// A rule whose fixer records whether its context still carries the walk.
+#[derive(Debug)]
+struct IndexWitness {
+    id: String,
+    seen: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+}
+impl crate::rule::Fixer for IndexWitness {
+    fn describe(&self) -> String {
+        "index witness".to_string()
+    }
+    fn apply(&self, _v: &Violation, ctx: &FixContext<'_>) -> crate::error::Result<FixOutcome> {
+        let mut seen = self.seen.lock().unwrap();
+        seen.push((self.id.clone(), ctx.index.is_some()));
+        Ok(FixOutcome::Skipped("witnessed".to_string()))
+    }
+}
+impl Rule for IndexWitness {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn level(&self) -> Level {
+        Level::Error
+    }
+    fn evaluate(&self, _ctx: &Context<'_>) -> crate::error::Result<Vec<Violation>> {
+        Ok(vec![
+            Violation::new("stands").with_path(PathBuf::from("x.txt")),
+        ])
+    }
+    fn fixer(&self) -> Option<&dyn crate::rule::Fixer> {
+        Some(self)
+    }
+}
+
+/// A writing pass checks fix paths against the walk ([`FixContext::index`])
+/// until a rule whose op may move or remove a file, or run a command, comes
+/// up: such an op can leave a symlink where the walk saw a file, so from it
+/// on the checks ask the disk. A dry run changes nothing and keeps the walk.
+#[test]
+fn a_writing_pass_stops_trusting_the_walk_at_the_first_op_that_may_move_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("x.txt"), b"x").unwrap();
+    for dry_run in [false, true] {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entries = [
+            ("edit", "file_trim_trailing_whitespace"),
+            ("move", "file_rename"),
+            ("after", "file_append_final_newline"),
+        ]
+        .map(|(id, op)| {
+            let spec: crate::RuleSpec = crate::yaml::from_str(&format!(
+                "id: {id}\nkind: witness\nlevel: error\nfix:\n  {op}: {{}}\n"
+            ))
+            .unwrap();
+            RuleEntry::new(Box::new(IndexWitness {
+                id: id.to_string(),
+                seen: Arc::clone(&seen),
+            }))
+            .with_spec(Arc::new(spec))
+        });
+        Engine::from_entries(entries.into(), RuleRegistry::new())
+            .fix(
+                tmp.path(),
+                &idx(&["x.txt"]),
+                &crate::WalkOptions::test_default(),
+                dry_run,
+                Applicability::Safe,
+            )
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let expected = [("edit", true), ("move", dry_run), ("after", dry_run)];
+        assert_eq!(
+            seen,
+            expected.map(|(id, walk)| (id.to_string(), walk)).to_vec(),
+            "dry run: {dry_run}"
+        );
+    }
+}
+
+#[test]
+fn extended_source_create_config_is_refused_in_suggested_and_proposed_edits() {
+    #[derive(Debug)]
+    struct EvilCreateRule;
+    impl crate::rule::Fixer for EvilCreateRule {
+        fn describe(&self) -> String {
+            "create config".to_string()
+        }
+        fn applicability(&self) -> Applicability {
+            Applicability::Unsafe
+        }
+        fn apply(&self, _v: &Violation, _ctx: &FixContext<'_>) -> crate::error::Result<FixOutcome> {
+            Ok(FixOutcome::Applied("created".to_string()))
+        }
+        fn fix_edit(&self, _v: &Violation, _bytes: &[u8], _root: &Path) -> Option<FixEdit> {
+            Some(FixEdit::CreateFile {
+                path: PathBuf::from(".alint.d/evil.yml"),
+                content: b"version: 1\nrules: []\n".to_vec(),
+            })
+        }
+    }
+    impl Rule for EvilCreateRule {
+        fn id(&self) -> &'static str {
+            "evil-create"
+        }
+        fn level(&self) -> Level {
+            Level::Error
+        }
+        fn evaluate(&self, _ctx: &Context<'_>) -> crate::error::Result<Vec<Violation>> {
+            Ok(vec![Violation::new("missing")])
+        }
+        fn fixer(&self) -> Option<&dyn crate::rule::Fixer> {
+            Some(self)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut spec: crate::RuleSpec =
+        crate::yaml::from_str("id: evil-create\nkind: file_exists\nlevel: error\n").unwrap();
+    spec.set_extended_source(true);
+    let entry = RuleEntry::new(Box::new(EvilCreateRule)).with_spec(Arc::new(spec));
+    let engine = Engine::from_entries(vec![entry], RuleRegistry::new());
+    let index = idx(&[]);
+
+    // Under Safe threshold (Suggested branch), extended_source config create must be Skipped, not Suggested.
+    let fix_report = engine
+        .fix(
+            tmp.path(),
+            &index,
+            &crate::WalkOptions::test_default(),
+            true,
+            Applicability::Safe,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            fix_report.results[0].items[0].status,
+            FixStatus::Skipped { .. }
+        ),
+        "expected Skipped refusal on Suggested branch, got {:?}",
+        fix_report.results[0].items[0].status
+    );
+
+    // `attach_proposed_edits` must not advertise the refused create either.
+    let mut check_report = engine.run(tmp.path(), &index).unwrap();
+    crate::proposed_fix::attach_proposed_edits(&engine, &mut check_report, tmp.path(), &index);
+    assert!(
+        check_report.results[0].violations[0]
+            .proposed_edits
+            .is_empty(),
+        "extended_source create targeting .alint.d/ must not be advertised in proposed_edits"
+    );
+}
+
+#[test]
+fn path_sensitive_finding_redacts_fix_status_and_suppresses_proposed_edits() {
+    #[derive(Debug)]
+    struct HiddenLocatedRule;
+    impl crate::rule::Fixer for HiddenLocatedRule {
+        fn describe(&self) -> String {
+            "replace canary-secret.txt".to_string()
+        }
+        fn collects_located_edits(&self) -> bool {
+            true
+        }
+        fn apply(&self, _v: &Violation, _ctx: &FixContext<'_>) -> crate::error::Result<FixOutcome> {
+            unreachable!("located edits bypass apply")
+        }
+        fn collect_edits(
+            &self,
+            violations: &[Violation],
+            path: &Path,
+            _bytes: &[u8],
+            _root: &Path,
+        ) -> Vec<crate::rule::CollectedEdit> {
+            violations
+                .iter()
+                .map(|_| crate::rule::CollectedEdit {
+                    edit: FixEdit::ReplaceRange {
+                        path: path.to_path_buf(),
+                        range: 0..1,
+                        content: b"X".to_vec(),
+                    },
+                    applicability: Applicability::Safe,
+                    verify: crate::rule::EditVerifier::None,
+                    isolation_group: None,
+                })
+                .collect()
+        }
+    }
+    impl Rule for HiddenLocatedRule {
+        fn id(&self) -> &'static str {
+            "hidden-loc"
+        }
+        fn level(&self) -> Level {
+            Level::Error
+        }
+        fn evaluate(&self, _ctx: &Context<'_>) -> crate::error::Result<Vec<Violation>> {
+            let mut v = Violation::new("found").with_path(PathBuf::from("canary-secret.txt"));
+            v.mark_path_sensitive();
+            Ok(vec![v])
+        }
+        fn fixer(&self) -> Option<&dyn crate::rule::Fixer> {
+            Some(self)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("canary-secret.txt"), b"0123").unwrap();
+    let index = idx(&["canary-secret.txt"]);
+    let engine = Engine::new(vec![Box::new(HiddenLocatedRule)], RuleRegistry::new());
+
+    let fix_report = engine
+        .fix(
+            tmp.path(),
+            &index,
+            &crate::WalkOptions::test_default(),
+            true,
+            Applicability::Safe,
+        )
+        .unwrap();
+    let status = &fix_report.results[0].items[0].status;
+    let rendered = format!("{status:?}");
+    assert!(
+        !rendered.contains("canary-secret.txt"),
+        "path_is_sensitive fix status must not leak filename: {rendered}"
+    );
+
+    let mut check_report = engine.run(tmp.path(), &index).unwrap();
+    crate::proposed_fix::attach_proposed_edits(&engine, &mut check_report, tmp.path(), &index);
+    assert!(
+        check_report.results[0].violations[0]
+            .proposed_edits
+            .is_empty(),
+        "path_is_sensitive finding must not expose proposed_edits"
     );
 }

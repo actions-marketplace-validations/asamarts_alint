@@ -240,6 +240,7 @@ fn runtime_when_error_is_a_condition_failure_in_check_and_fix() {
             &crate::WalkOptions {
                 respect_gitignore: true,
                 extra_ignores: Vec::new(),
+                global_git_excludes: false,
             },
             true,
             Applicability::Safe,
@@ -275,7 +276,7 @@ fn skip_for_changed_returns_false_for_full_check() {
 
 /// A scope with `scope_filter: { has_ancestor: Cargo.toml }` over `**/*.rs`.
 fn ancestor_scope() -> Scope {
-    let spec: crate::RuleSpec = yaml_serde::from_str(
+    let spec: crate::RuleSpec = crate::yaml::from_str(
             "id: a\nkind: x\nlevel: error\npaths: \"**/*.rs\"\nscope_filter:\n  has_ancestor: Cargo.toml\n",
         )
         .unwrap();
@@ -311,20 +312,29 @@ fn tree_files_are_shared_only_for_a_rule_that_looks_them_up_on_the_filtered_inde
 
     // No `has_ancestor` anywhere: never shared.
     let plain = engine(vec![stub("t", "**/*.rs")], changed.clone());
-    assert!(!plain.needs_tree_files(&index, None, false));
-    assert!(!plain.needs_tree_files(&index, None, true));
+    let needs = |engine: &Engine, per_file_on_filtered: bool| {
+        engine.needs_tree_files(&engine.changed_pass(&index, None), per_file_on_filtered)
+    };
+    assert!(!needs(&plain, false));
+    assert!(!needs(&plain, true));
     // A rule-by-rule rule with a lookup and a changed in-scope file: shared.
-    assert!(engine(vec![rule_major(false)], changed.clone()).needs_tree_files(&index, None, false));
+    assert!(needs(
+        &engine(vec![rule_major(false)], changed.clone()),
+        false
+    ));
     // ...but not when it is `--changed`-skipped (no in-scope file changed),
     let other: HashSet<PathBuf> = [PathBuf::from("README.md")].into();
-    assert!(!engine(vec![rule_major(false)], other).needs_tree_files(&index, None, false));
+    assert!(!needs(&engine(vec![rule_major(false)], other), false));
     // ...nor when it is full-index (it gets the full index anyway).
-    assert!(!engine(vec![rule_major(true)], changed.clone()).needs_tree_files(&index, None, false));
+    assert!(!needs(
+        &engine(vec![rule_major(true)], changed.clone()),
+        false
+    ));
     // A per-file rule: `check` matches its scope on the full index (no share);
     // `fix` evaluates it on the filtered index (share).
     let pf = engine(vec![per_file()], changed);
-    assert!(!pf.needs_tree_files(&index, None, false));
-    assert!(pf.needs_tree_files(&index, None, true));
+    assert!(!needs(&pf, false));
+    assert!(needs(&pf, true));
 }
 
 #[test]
@@ -343,7 +353,7 @@ fn dispatch_flip_routes_per_file_rule_through_file_major_loop() {
     });
     let engine = Engine::new(vec![rule], RuleRegistry::new());
 
-    let opts = crate::WalkOptions::default();
+    let opts = crate::WalkOptions::test_default();
     let index = crate::walk(tmp.path(), &opts).unwrap();
     let report = engine.run(tmp.path(), &index).unwrap();
 
@@ -380,7 +390,7 @@ fn dispatch_flip_aggregates_multiple_per_file_rules() {
     });
     let engine = Engine::new(vec![rule_a, rule_b], RuleRegistry::new());
 
-    let opts = crate::WalkOptions::default();
+    let opts = crate::WalkOptions::test_default();
     let index = crate::walk(tmp.path(), &opts).unwrap();
     let report = engine.run(tmp.path(), &index).unwrap();
 
@@ -420,7 +430,7 @@ fn passing_per_file_rule_appears_in_the_report() {
     });
     let engine = Engine::new(vec![rule], RuleRegistry::new());
 
-    let opts = crate::WalkOptions::default();
+    let opts = crate::WalkOptions::test_default();
     let index = crate::walk(tmp.path(), &opts).unwrap();
     let report = engine.run(tmp.path(), &index).unwrap();
 
@@ -451,7 +461,7 @@ fn run_for_file_runs_only_in_scope_per_file_rules() {
     let cross = stub("cross", "**/*.txt");
     let engine = Engine::new(vec![in_scope, out_of_scope, cross], RuleRegistry::new());
 
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let results = engine
         .run_for_file(tmp.path(), &index, Path::new("a.txt"), b"no magic")
         .unwrap();
@@ -470,14 +480,14 @@ fn run_for_file_applies_explicit_sensitivity_before_returning() {
         scope: Scope::from_patterns(&["**/*.txt".to_string()]).unwrap(),
         prefix: b"MAGIC".to_vec(),
     });
-    let spec: crate::RuleSpec = yaml_serde::from_str(
+    let spec: crate::RuleSpec = crate::yaml::from_str(
         "id: needs-magic\nkind: file_content_matches\npaths: \"**/*.txt\"\n\
              pattern: MAGIC\nsensitive: true\nlevel: error\n",
     )
     .unwrap();
     let entry = RuleEntry::new(rule).with_spec(std::sync::Arc::new(spec));
     let engine = Engine::from_entries(vec![entry], RuleRegistry::new());
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
 
     let results = engine
         .run_for_file(
@@ -503,7 +513,7 @@ fn explicit_sensitive_scope_covers_an_unindexed_editor_file() {
         scope: Scope::from_patterns(&["**/*.txt".to_string()]).unwrap(),
         prefix: b"MAGIC".to_vec(),
     });
-    let spec: crate::RuleSpec = yaml_serde::from_str(
+    let spec: crate::RuleSpec = crate::yaml::from_str(
         "id: needs-magic\nkind: file_content_matches\npaths: \"**/*.txt\"\n\
              pattern: MAGIC\nsensitive: true\nlevel: error\n",
     )
@@ -516,6 +526,51 @@ fn explicit_sensitive_scope_covers_an_unindexed_editor_file() {
         &FileIndex::default(),
         Path::new("new.txt"),
     ));
+    assert!(!engine.path_contains_sensitive_evidence(
+        tmp.path(),
+        &FileIndex::default(),
+        Path::new("new.md"),
+    ));
+}
+
+/// A rule's `when:` in the sensitive-evidence check reads the engine's
+/// process environment, as the run does, not the host's.
+#[test]
+fn sensitive_evidence_reads_the_engines_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = |environment: &[(&str, &str)]| {
+        let rule = Box::new(PerFileStub {
+            id: "needs-magic".into(),
+            scope: Scope::from_patterns(&["**/*.txt".to_string()]).unwrap(),
+            prefix: b"MAGIC".to_vec(),
+        });
+        let spec: crate::RuleSpec = crate::yaml::from_str(
+            "id: needs-magic\nkind: file_content_matches\npaths: \"**/*.txt\"\n\
+                 pattern: MAGIC\nsensitive: true\nlevel: error\n",
+        )
+        .unwrap();
+        // `CARGO_PKG_NAME` is set for every test process, so a condition that
+        // read the host's environment would hold in both cases below.
+        let when = crate::when::parse("env.FROM_ENGINE == \"1\" or env.CARGO_PKG_NAME").unwrap();
+        let entry = RuleEntry::new(rule)
+            .with_spec(std::sync::Arc::new(spec))
+            .with_when(when);
+        Engine::from_entries(vec![entry], RuleRegistry::new()).with_process_environment(
+            environment
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+        )
+    };
+    let sensitive = |engine: &Engine| {
+        engine.path_contains_sensitive_evidence(
+            tmp.path(),
+            &FileIndex::default(),
+            Path::new("new.txt"),
+        )
+    };
+    assert!(sensitive(&engine(&[("FROM_ENGINE", "1")])));
+    assert!(!sensitive(&engine(&[])));
 }
 #[test]
 fn run_for_file_uses_supplied_bytes_not_disk() {
@@ -531,7 +586,7 @@ fn run_for_file_uses_supplied_bytes_not_disk() {
         prefix: b"MAGIC".to_vec(),
     });
     let engine = Engine::new(vec![rule], RuleRegistry::new());
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
 
     let results = engine
         .run_for_file(tmp.path(), &index, Path::new("a.txt"), b"edited, no prefix")
@@ -550,7 +605,7 @@ fn run_for_file_passing_rule_omitted() {
         prefix: b"MAGIC".to_vec(),
     });
     let engine = Engine::new(vec![rule], RuleRegistry::new());
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let results = engine
         .run_for_file(tmp.path(), &index, Path::new("a.txt"), b"MAGIC passes")
         .unwrap();
@@ -584,7 +639,7 @@ fn run_for_file_caches_facts_on_index() {
         prefix: b"MAGIC".to_vec(),
     });
     let engine = Engine::new(vec![rule], RuleRegistry::new());
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
 
     assert!(index.cached_facts().is_none());
     engine
@@ -605,7 +660,7 @@ fn run_for_file_errors_when_file_not_in_index() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("a.txt"), b"x").unwrap();
     let engine = Engine::new(vec![], RuleRegistry::new());
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let err = engine
         .run_for_file(tmp.path(), &index, Path::new("ghost.txt"), b"x")
         .unwrap_err();
@@ -631,7 +686,7 @@ fn dispatch_flip_preserves_cross_file_rules_unchanged() {
     });
     let engine = Engine::new(vec![cross_rule, per_file_rule], RuleRegistry::new());
 
-    let opts = crate::WalkOptions::default();
+    let opts = crate::WalkOptions::test_default();
     let index = crate::walk(tmp.path(), &opts).unwrap();
     let report = engine.run(tmp.path(), &index).unwrap();
 
@@ -723,7 +778,7 @@ fn a_relation_free_run_does_not_enable_the_read_cache() {
         .tempdir()
         .unwrap();
     std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let engine = Engine::new(
         vec![Box::new(PerFileStub {
             id: "per-file".into(),
@@ -743,6 +798,97 @@ fn a_relation_free_run_does_not_enable_the_read_cache() {
     );
 }
 
+/// Metadata for [`RelationConsumer`] as a registered kind.
+static NESTED_RELATION_META: crate::KindMeta = crate::KindMeta {
+    dispatch: crate::DispatchClass::FullIndex { path_scope: false },
+    paths: crate::PathsSupport::Forbidden,
+    scope_filter: crate::ScopeFilterSupport::Full,
+    git_tracked_only: crate::GitTrackedSupport::None,
+    respect_gitignore: false,
+    root_only: false,
+    selectors: std::borrow::Cow::Borrowed(&[]),
+    since: crate::SinceSupport::None,
+    capabilities: std::borrow::Cow::Borrowed(&[]),
+    content: crate::ContentAccess::WholeFile,
+    formats: std::borrow::Cow::Borrowed(&[]),
+    dependencies: std::borrow::Cow::Borrowed(&[]),
+    fix_ops: std::borrow::Cow::Borrowed(&[]),
+    expect_matches: false,
+    nested_rules: false,
+    trace: crate::TraceMeta::EXTRACTION,
+};
+
+/// A relation consumer nested in a parent's `require:` does not turn the run's
+/// caches on: each iteration's relation rules read through caches of their own
+/// (`relation::IterationScope`), which nothing outlives (#502's audit).
+#[test]
+fn a_nested_relation_consumer_leaves_the_run_caches_off() {
+    let tmp = tempfile::Builder::new()
+        .prefix("alint-nested-relation-cache-")
+        .tempdir()
+        .unwrap();
+    std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+    let mut registry = nested_registry();
+    registry.register("nested_relation_fixture", &NESTED_RELATION_META, |_spec| {
+        Ok(Box::new(RelationConsumer))
+    });
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
+    Engine::new(
+        vec![nested_parent("kind: nested_relation_fixture\n")],
+        registry,
+    )
+    .run(tmp.path(), &index)
+    .unwrap();
+    assert!(
+        index.read_cache().is_none(),
+        "a nested consumer leaves the read cache off"
+    );
+    assert!(
+        index.decode_cache().is_none(),
+        "a nested consumer leaves the decode cache off"
+    );
+}
+
+/// The engine's preparation builds run inside a `template::Preparation`, so a
+/// builder finds the template a value was rendered from, and an error shows
+/// each token as the template wrote it (#504's audit).
+#[test]
+fn a_nested_preparation_error_shows_the_template() {
+    let mut registry = nested_registry();
+    registry.register("nested_failing_fixture", &NESTED_RELATION_META, |spec| {
+        let target = spec
+            .extra
+            .get("target")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        Err(crate::Error::rule_config(
+            &spec.id,
+            format!(
+                "invalid glob {target:?} (written: {:?})",
+                crate::template::templates_rendering(target)
+            ),
+        ))
+    });
+    let entry = RuleEntry::new(nested_parent(
+        "kind: nested_failing_fixture\ntarget: \"{dir}/[{stem}\"\n",
+    ));
+    let error = entry
+        .wants_analysis_time(&registry)
+        .expect_err("the nested rule does not build")
+        .to_string();
+    assert!(
+        error.contains(
+            "could not be prepared: rule \"owner.require[0]\": invalid glob \"{dir}/[{stem}\""
+        ),
+        "{error}"
+    );
+    assert!(error.contains(r#"(written: ["{dir}/[{stem}"])"#), "{error}");
+    assert!(
+        crate::template::templates_rendering("_dir_/[_stem_").is_empty(),
+        "closed again"
+    );
+}
+
 #[test]
 fn run_for_file_and_fix_enable_the_relation_cache() {
     let tmp = tempfile::Builder::new()
@@ -750,7 +896,7 @@ fn run_for_file_and_fix_enable_the_relation_cache() {
         .tempdir()
         .unwrap();
     std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let engine = Engine::new(vec![Box::new(RelationConsumer)], RuleRegistry::new());
     engine
         .run_for_file(tmp.path(), &index, std::path::Path::new("a.txt"), b"hello")
@@ -761,12 +907,12 @@ fn run_for_file_and_fix_enable_the_relation_cache() {
         "run_for_file enables decodes"
     );
 
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     engine
         .fix(
             tmp.path(),
             &index,
-            &crate::WalkOptions::default(),
+            &crate::WalkOptions::test_default(),
             true,
             crate::Applicability::Safe,
         )
@@ -782,7 +928,7 @@ fn relation_consumer_and_per_file_rule_share_one_read_and_decode() {
         .tempdir()
         .unwrap();
     std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-    let index = crate::walk(tmp.path(), &crate::WalkOptions::default()).unwrap();
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
     let engine = Engine::new(
         vec![
             Box::new(PerFileStub {
@@ -814,5 +960,487 @@ fn relation_consumer_and_per_file_rule_share_one_read_and_decode() {
         index.decode_cache().unwrap().decodes(),
         1,
         "the document must be decoded once"
+    );
+}
+
+#[test]
+fn an_unresolvable_changed_since_ref_that_may_be_secret_is_left_out_of_the_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let status = crate::git::test_git()
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "one",
+    ]);
+    let index = crate::walk(root, &crate::WalkOptions::test_default()).unwrap();
+    let error = |sensitive: &str, environment_fields: &[&str]| {
+        let mut spec: crate::RuleSpec = crate::yaml::from_str(&format!(
+            "id: scoped\nkind: nested_scope_fixture\npaths: '**/*.txt'\nscope_filter:\n  \
+             changed_since: canary-missing-ref\n{sensitive}level: error\n"
+        ))
+        .unwrap();
+        spec.set_sensitive_fields(environment_fields.iter().map(ToString::to_string).collect());
+        let rule = nested_leaf_builder(&spec).unwrap();
+        let entry = RuleEntry::new(rule).with_spec(std::sync::Arc::new(spec));
+        Engine::from_entries(vec![entry], nested_registry())
+            .run(root, &index)
+            .unwrap_err()
+            .to_string()
+    };
+
+    let plain = error("", &[]);
+    assert!(plain.contains("`canary-missing-ref...HEAD`"), "{plain}");
+    for secret in [
+        error("", &["scope_filter"]),
+        error("sensitive: true\n", &[]),
+    ] {
+        assert!(!secret.contains("canary-missing-ref"), "{secret}");
+        assert!(secret.contains("`<redacted>...HEAD`"), "{secret}");
+    }
+}
+
+/// A rule that reads one of the git-tracked views.
+#[derive(Debug)]
+struct TrackedViewRule(crate::GitTrackedMode);
+
+impl Rule for TrackedViewRule {
+    fn id(&self) -> &'static str {
+        "tracked-view"
+    }
+    fn level(&self) -> Level {
+        Level::Error
+    }
+    fn git_tracked_mode(&self) -> crate::GitTrackedMode {
+        self.0
+    }
+    fn evaluate(&self, _ctx: &Context<'_>) -> crate::error::Result<Vec<Violation>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The git-tracked views search for what an ignore file hid only when the
+/// walk left out a tracked path, and are what that search would make of
+/// them either way: the walked entries git tracks, then the hidden ones.
+#[test]
+fn tracked_views_search_for_hidden_paths_only_when_the_walk_left_one_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (rel, content) in [
+        (".gitignore", "out/\n"),
+        ("a.txt", "a"),
+        ("src/b.txt", "b"),
+        ("out/c.txt", "c"),
+    ] {
+        std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(rel), content).unwrap();
+    }
+    let opts = crate::WalkOptions {
+        respect_gitignore: true,
+        extra_ignores: Vec::new(),
+        global_git_excludes: false,
+    };
+    let full = crate::walk(root, &opts).unwrap();
+    let engine = Engine::new(
+        vec![
+            Box::new(TrackedViewRule(crate::GitTrackedMode::FileOnly)),
+            Box::new(TrackedViewRule(crate::GitTrackedMode::DirAware)),
+        ],
+        RuleRegistry::new(),
+    );
+    let views = |tracked: &[&str]| {
+        let tracked: HashSet<std::path::PathBuf> =
+            tracked.iter().map(std::path::PathBuf::from).collect();
+        let searches = super::super::gates::HIDDEN_SEARCHES.get();
+        let views = engine
+            .build_git_tracked_indexes(root, &full, Some(&tracked))
+            .unwrap();
+        let listed = |index: Option<&FileIndex>| -> Vec<String> {
+            index
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| e.path.to_string_lossy().replace('\\', "/"))
+                .collect()
+        };
+        (
+            super::super::gates::HIDDEN_SEARCHES.get() - searches,
+            listed(views.file_only.as_ref()),
+            listed(views.dir_aware.as_ref()),
+        )
+    };
+    // Every tracked path is a walked entry: nothing to search for.
+    assert_eq!(
+        views(&[".gitignore", "a.txt", "src/b.txt"]),
+        (
+            0,
+            vec![".gitignore".into(), "a.txt".into(), "src/b.txt".into()],
+            vec![
+                ".gitignore".into(),
+                "a.txt".into(),
+                "src".into(),
+                "src/b.txt".into()
+            ],
+        )
+    );
+    assert_eq!(
+        views(&["a.txt"]),
+        (0, vec!["a.txt".into()], vec!["a.txt".into()])
+    );
+    // A force-added file the walk left out, and a deleted one.
+    assert_eq!(
+        views(&["a.txt", "out/c.txt"]),
+        (
+            1,
+            vec!["a.txt".into(), "out/c.txt".into()],
+            vec!["a.txt".into(), "out".into(), "out/c.txt".into()],
+        )
+    );
+    assert_eq!(
+        views(&["a.txt", "gone.txt"]),
+        (1, vec!["a.txt".into()], vec!["a.txt".into()])
+    );
+}
+
+#[derive(Debug)]
+struct StructuredPerFileProbe {
+    id: String,
+    scope: Scope,
+    seen: Arc<parking_lot::Mutex<Vec<(PathBuf, usize, bool)>>>,
+}
+
+impl Rule for StructuredPerFileProbe {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn level(&self) -> Level {
+        Level::Error
+    }
+    fn evaluate(&self, _ctx: &Context<'_>) -> Result<Vec<Violation>> {
+        Ok(Vec::new())
+    }
+    fn as_per_file(&self) -> Option<&dyn crate::rule::PerFileRule> {
+        Some(self)
+    }
+}
+
+impl crate::rule::PerFileRule for StructuredPerFileProbe {
+    fn path_scope(&self) -> &Scope {
+        &self.scope
+    }
+    fn evaluate_file(
+        &self,
+        ctx: &Context<'_>,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<Vec<Violation>> {
+        let text = String::from_utf8_lossy(bytes);
+        let parsed = ctx
+            .parse_structured(path, crate::Format::Yaml, &text)
+            .expect("valid yaml");
+        let addr = std::ptr::from_ref(&*parsed) as usize;
+        self.seen
+            .lock()
+            .push((path.to_path_buf(), addr, ctx.structured_cache.is_some()));
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct StructuredCrossFileProbe {
+    id: String,
+    scope: Scope,
+    seen: Arc<parking_lot::Mutex<Vec<(PathBuf, usize)>>>,
+}
+
+impl Rule for StructuredCrossFileProbe {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn level(&self) -> Level {
+        Level::Error
+    }
+    fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
+        for entry in self.scope.candidate_files(ctx.index) {
+            if !self.scope.matches(&entry.path, ctx.index) {
+                continue;
+            }
+            let bytes = std::fs::read(ctx.root.join(&entry.path)).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let parsed = ctx
+                .parse_structured(&entry.path, crate::Format::Yaml, &text)
+                .expect("valid yaml");
+            let addr = std::ptr::from_ref(&*parsed) as usize;
+            self.seen.lock().push((entry.path.to_path_buf(), addr));
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct DoubleReadCrossProbe {
+    addrs: Arc<parking_lot::Mutex<Vec<usize>>>,
+    nested: Vec<crate::CompiledNestedSpec>,
+}
+
+impl Rule for DoubleReadCrossProbe {
+    fn id(&self) -> &'static str {
+        "double-read"
+    }
+    fn level(&self) -> Level {
+        Level::Error
+    }
+    fn nested_rule_specs(&self) -> &[crate::CompiledNestedSpec] {
+        &self.nested
+    }
+    fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
+        let text = "name: svc-0\nport: 8000\n";
+        let first = ctx
+            .parse_structured(Path::new("svc-0.yml"), crate::Format::Yaml, text)
+            .unwrap();
+        let second = ctx
+            .parse_structured(Path::new("svc-0.yml"), crate::Format::Yaml, text)
+            .unwrap();
+        let mut lock = self.addrs.lock();
+        lock.push(std::ptr::from_ref(&*first) as usize);
+        lock.push(std::ptr::from_ref(&*second) as usize);
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn structured_rules_share_parsed_trees_per_file_across_partitions_and_skip_single_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            tmp.path().join(format!("svc-{i}.yml")),
+            format!("name: svc-{i}\nport: {}\n", 8000 + i),
+        )
+        .unwrap();
+    }
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
+
+    // 1. Seven per-file rules share one parsed `Arc` per file (1 parse per
+    //    file, not 7).
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let rules: Vec<Box<dyn Rule>> = (0..7)
+        .map(|i| {
+            Box::new(StructuredPerFileProbe {
+                id: format!("r-{i}"),
+                scope: Scope::from_patterns(&["*.yml".to_string()]).unwrap(),
+                seen: Arc::clone(&seen),
+            }) as Box<dyn Rule>
+        })
+        .collect();
+    let engine = Engine::new(rules, RuleRegistry::new());
+    engine.run(tmp.path(), &index).unwrap();
+    let records = seen.lock();
+    assert_eq!(records.len(), 7 * 8);
+    let mut by_file: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+    for (path, addr, has_cache) in records.iter() {
+        assert!(
+            *has_cache,
+            "multi-rule per-file dispatch attaches file cache"
+        );
+        by_file.entry(path.clone()).or_default().insert(*addr);
+    }
+    assert_eq!(by_file.len(), 8);
+    for (path, addrs) in &by_file {
+        assert_eq!(
+            addrs.len(),
+            1,
+            "{path:?} must be parsed once across all 7 rules, got {} distinct allocations",
+            addrs.len()
+        );
+    }
+    drop(records);
+
+    // 2. Single per-file rule skips caching completely.
+    let single_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let single_engine = Engine::new(
+        vec![Box::new(StructuredPerFileProbe {
+            id: "only".into(),
+            scope: Scope::from_patterns(&["*.yml".to_string()]).unwrap(),
+            seen: Arc::clone(&single_seen),
+        })],
+        RuleRegistry::new(),
+    );
+    single_engine.run(tmp.path(), &index).unwrap();
+    assert!(
+        single_seen
+            .lock()
+            .iter()
+            .all(|(_, _, has_cache)| !has_cache),
+        "single-rule run must skip structured caching"
+    );
+
+    // 3. Cross-file rule + per-file rule share the exact same `Arc` pointer
+    //    via the run-scoped structured cache.
+    let cross_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let per_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mixed_engine = Engine::new(
+        vec![
+            Box::new(StructuredCrossFileProbe {
+                id: "cross".into(),
+                scope: Scope::from_patterns(&["*.yml".to_string()]).unwrap(),
+                seen: Arc::clone(&cross_seen),
+            }),
+            Box::new(StructuredPerFileProbe {
+                id: "per".into(),
+                scope: Scope::from_patterns(&["*.yml".to_string()]).unwrap(),
+                seen: Arc::clone(&per_seen),
+            }),
+        ],
+        RuleRegistry::new(),
+    );
+    mixed_engine.run(tmp.path(), &index).unwrap();
+    let cross_map: HashMap<PathBuf, usize> = cross_seen.lock().iter().cloned().collect();
+    assert_eq!(cross_map.len(), 8);
+    for (path, addr, _) in per_seen.lock().iter() {
+        assert_eq!(
+            cross_map.get(path),
+            Some(addr),
+            "per-file rule must reuse the cross-file cached tree for {path:?}"
+        );
+    }
+
+    // 4. `run_for_file` (LSP buffer evaluation) shares one parse across 3 rules.
+    let buf_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let buf_rules: Vec<Box<dyn Rule>> = (0..3)
+        .map(|i| {
+            Box::new(StructuredPerFileProbe {
+                id: format!("lsp-{i}"),
+                scope: Scope::from_patterns(&["*.yml".to_string()]).unwrap(),
+                seen: Arc::clone(&buf_seen),
+            }) as Box<dyn Rule>
+        })
+        .collect();
+    let buf_engine = Engine::new(buf_rules, RuleRegistry::new());
+    buf_engine
+        .run_for_file(
+            tmp.path(),
+            &index,
+            Path::new("svc-0.yml"),
+            b"name: edited\n",
+        )
+        .unwrap();
+    let buf_addrs: HashSet<usize> = buf_seen.lock().iter().map(|(_, addr, _)| *addr).collect();
+    assert_eq!(buf_seen.lock().len(), 3);
+    assert_eq!(
+        buf_addrs.len(),
+        1,
+        "run_for_file must parse edited buffer once across matching rules"
+    );
+
+    // 5. Single non-reusing cross-file rule skips the run-scoped structured
+    //    cache (two parses of the same file yield distinct allocations).
+    let single_cross_addrs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    Engine::new(
+        vec![Box::new(DoubleReadCrossProbe {
+            addrs: Arc::clone(&single_cross_addrs),
+            nested: Vec::new(),
+        })],
+        RuleRegistry::new(),
+    )
+    .run(tmp.path(), &index)
+    .unwrap();
+    let addrs = single_cross_addrs.lock();
+    assert_eq!(addrs.len(), 2);
+    assert_ne!(
+        addrs[0], addrs[1],
+        "single non-reusing cross-file rule must skip run structured cache"
+    );
+    drop(addrs);
+
+    // 6. Single programmatic composite rule (non-empty `nested_rule_specs()`,
+    //    no `entry.spec`) enables the run-scoped structured cache.
+    let nested_addrs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let dummy_spec: crate::NestedRuleSpec =
+        crate::yaml::from_str("kind: nested_scope_fixture\npaths: '**/*.yml'\n").unwrap();
+    let dummy_nested = crate::CompiledNestedSpec::compile(dummy_spec, "double-read", 0).unwrap();
+    Engine::new(
+        vec![Box::new(DoubleReadCrossProbe {
+            addrs: Arc::clone(&nested_addrs),
+            nested: vec![dummy_nested],
+        })],
+        nested_registry(),
+    )
+    .run(tmp.path(), &index)
+    .unwrap();
+    let naddrs = nested_addrs.lock();
+    assert_eq!(naddrs.len(), 2);
+    assert_eq!(
+        naddrs[0], naddrs[1],
+        "programmatic composite rule with nested_rule_specs must share run structured cache"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn build_filtered_index_preserves_matching_escaping_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+    std::fs::write(root.join("b.txt"), b"b").unwrap();
+    std::os::unix::fs::symlink("missing_1", root.join("bad_link")).unwrap();
+    std::os::unix::fs::symlink("missing_2", root.join("other_link")).unwrap();
+    let full = crate::walk(root, &crate::WalkOptions::test_default()).unwrap();
+    let changed: HashSet<PathBuf> = [PathBuf::from("bad_link"), PathBuf::from("a.txt")].into();
+    let engine = Engine::new(vec![], RuleRegistry::new()).with_changed_paths(changed);
+    let filtered = engine.build_filtered_index(&full, None).unwrap();
+    assert_eq!(
+        filtered.escaping_symlinks(),
+        &[Arc::<Path>::from(Path::new("bad_link"))]
+    );
+}
+
+#[test]
+fn run_for_file_rejects_unresolvable_manifest_scope_without_path_scope() {
+    #[derive(Debug)]
+    struct OpaqueRule;
+    impl Rule for OpaqueRule {
+        fn id(&self) -> &'static str {
+            "opaque-manifest"
+        }
+        fn level(&self) -> Level {
+            Level::Error
+        }
+        fn evaluate(&self, _ctx: &Context<'_>) -> Result<Vec<Violation>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), b"x").unwrap();
+    let spec: crate::RuleSpec = crate::yaml::from_str(
+        "id: opaque-manifest\nkind: x\nlevel: error\n\
+         scope_filter:\n  include_manifest_paths:\n    source: missing.json\n    extract: { json: \"$.*\" }\n",
+    )
+    .unwrap();
+    let entry = RuleEntry::new(Box::new(OpaqueRule)).with_spec(Arc::new(spec));
+    let engine = Engine::from_entries(vec![entry], RuleRegistry::new());
+    let index = crate::walk(tmp.path(), &crate::WalkOptions::test_default()).unwrap();
+    let err = engine
+        .run_for_file(tmp.path(), &index, Path::new("a.txt"), b"x")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("include_manifest_paths"),
+        "expected manifest scope resolvability error, got: {err}"
     );
 }

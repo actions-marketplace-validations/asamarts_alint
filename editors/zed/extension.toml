@@ -1,10 +1,10 @@
 id = "alint"
 name = "alint"
-version = "0.20.1"
+version = "0.24.0"
 schema_version = 1
 authors = ["alint contributors"]
 description = "Repository-structure linting (alint) in Zed via the alint language server."
-repository = "https://github.com/asamarts/alint"
+repository = "https://github.com/zeropier/alint"
 
 # Zed attaches a language server to specific languages — there is no
 # "all files" wildcard. alint is repo-structural (it lints every file),

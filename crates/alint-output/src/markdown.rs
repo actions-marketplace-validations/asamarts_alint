@@ -16,6 +16,7 @@
 //! workflows that diff alint output across runs to detect
 //! regressions.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -47,7 +48,7 @@ pub fn write_markdown(report: &Report, w: &mut dyn Write) -> std::io::Result<()>
         writeln!(
             w,
             "## `{}` ({})",
-            md_inline_code(&path.display().to_string()),
+            md_inline_code(&crate::slash_path_cow(path)),
             items.len()
         )?;
         writeln!(w)?;
@@ -73,16 +74,16 @@ pub fn write_markdown(report: &Report, w: &mut dyn Write) -> std::io::Result<()>
             for failure in &result.analysis_failures {
                 let location = failure.report_path().map_or_else(
                     || "repository".to_string(),
-                    |path| match (failure.line, failure.column) {
+                    |path| match (failure.report_line(), failure.report_column()) {
                         (Some(line), Some(column)) => format!(
                             "`{}` (line {line}, col {column})",
-                            md_inline_code(&path.display().to_string())
+                            md_inline_code(&crate::slash_path_cow(path))
                         ),
                         (Some(line), None) => format!(
                             "`{}` (line {line})",
-                            md_inline_code(&path.display().to_string())
+                            md_inline_code(&crate::slash_path_cow(path))
                         ),
-                        _ => format!("`{}`", md_inline_code(&path.display().to_string())),
+                        _ => format!("`{}`", md_inline_code(&crate::slash_path_cow(path))),
                     },
                 );
                 writeln!(
@@ -105,7 +106,8 @@ pub fn write_fix_markdown(report: &FixReport, w: &mut dyn Write) -> std::io::Res
     writeln!(w)?;
 
     let applied = report.applied();
-    let skipped = report.skipped();
+    let unresolved = report.unresolved();
+    let skipped = report.skipped() - unresolved;
     let unfixable = report.unfixable();
     let suggested = report.suggested();
     let analysis_failures = report.total_analysis_failures();
@@ -116,23 +118,36 @@ pub fn write_fix_markdown(report: &FixReport, w: &mut dyn Write) -> std::io::Res
     // not a clean tree. Always print the honest summary counts, matching the
     // human and JSON formatters (which have no emptiness special-case).
 
-    // `suggested` is appended only when non-zero so a run with no suggestions
-    // renders byte-identically to before the tier machinery existed.
+    // `unresolved` and `suggested` are appended only when non-zero so a run
+    // without them renders byte-identically to earlier releases.
+    let unresolved_part = if unresolved > 0 {
+        format!(", **{unresolved} unresolved**")
+    } else {
+        String::new()
+    };
     let suggested_part = if suggested > 0 {
         format!(", **{suggested} suggested**")
     } else {
         String::new()
     };
     let failure_part = if analysis_failures > 0 {
-        format!(", **{analysis_failures} analysis failures**")
+        let plural = if analysis_failures == 1 { "" } else { "s" };
+        format!(", **{analysis_failures} analysis failure{plural}**")
     } else {
         String::new()
     };
     writeln!(
         w,
-        "**{applied} applied**, **{skipped} skipped**, **{unfixable} unfixable**{suggested_part}{failure_part}.",
+        "**{applied} applied**, **{skipped} skipped**, **{unfixable} unfixable**{unresolved_part}{suggested_part}{failure_part}.",
     )?;
     writeln!(w)?;
+    if report.non_convergent {
+        writeln!(
+            w,
+            "> **Warning:** fix did not converge within the pass limit; re-run `alint fix` or run `alint check` to inspect remaining violations."
+        )?;
+        writeln!(w)?;
+    }
 
     for r in &report.results {
         if r.items.is_empty() && r.analysis_failures.is_empty() {
@@ -146,9 +161,14 @@ pub fn write_fix_markdown(report: &FixReport, w: &mut dyn Write) -> std::io::Res
             // prefix only on the message-based skipped / unfixable lines.
             let (status_label, show_path) = match &item.status {
                 FixStatus::Applied(msg) => (format!("**applied** - {}", md_escape(msg)), false),
-                FixStatus::Skipped { reason: msg, .. } => {
-                    (format!("**skipped** - {}", md_escape(msg)), true)
-                }
+                FixStatus::Skipped { reason: msg, kind } => (
+                    format!(
+                        "**{}** - {}",
+                        crate::human::skip_label(*kind),
+                        md_escape(msg)
+                    ),
+                    true,
+                ),
                 FixStatus::Suggested { summary, .. } => {
                     (format!("**suggested** - {}", md_escape(summary)), true)
                 }
@@ -157,7 +177,7 @@ pub fn write_fix_markdown(report: &FixReport, w: &mut dyn Write) -> std::io::Res
             let path_part = if show_path {
                 item.violation
                     .report_path()
-                    .map(|p| format!("`{}` - ", md_inline_code(&p.display().to_string())))
+                    .map(|p| format!("`{}` - ", md_inline_code(&crate::slash_path_cow(p))))
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -171,7 +191,7 @@ pub fn write_fix_markdown(report: &FixReport, w: &mut dyn Write) -> std::io::Res
         for failure in &r.analysis_failures {
             let path_part = failure
                 .report_path()
-                .map(|p| format!("`{}` - ", md_inline_code(&p.display().to_string())))
+                .map(|p| format!("`{}` - ", md_inline_code(&crate::slash_path_cow(p))))
                 .unwrap_or_default();
             writeln!(
                 w,
@@ -248,27 +268,18 @@ fn write_violation_bullet(
     result: &RuleResult,
     violation: &Violation,
 ) -> std::io::Result<()> {
-    let level = level_word(result.level);
-    let mut loc = String::new();
-    if let (Some(line), Some(col)) = (violation.line, violation.column) {
-        loc = format!(" (line {line}, col {col})");
-    } else if let Some(line) = violation.line {
-        loc = format!(" (line {line})");
+    write!(w, "- **{}** ", level_word(result.level))?;
+    let rule_id = md_inline_code(&result.rule_id);
+    match &result.policy_url {
+        Some(url) if is_http_url(url) => write!(w, "[`{rule_id}`]({})", md_url(url))?,
+        _ => write!(w, "`{rule_id}`")?,
     }
-
-    let rule_part = match &result.policy_url {
-        Some(url) if !url.is_empty() => {
-            format!("[`{}`]({})", md_inline_code(&result.rule_id), md_url(url))
-        }
-        _ => format!("`{}`", md_inline_code(&result.rule_id)),
-    };
-
-    writeln!(
-        w,
-        "- **{level}** {rule_part}{loc} - {}",
-        md_escape(&violation.message)
-    )?;
-    Ok(())
+    match (violation.report_line(), violation.report_column()) {
+        (Some(line), Some(col)) => write!(w, " (line {line}, col {col})")?,
+        (Some(line), None) => write!(w, " (line {line})")?,
+        _ => {}
+    }
+    writeln!(w, " - {}", md_escape(&violation.message))
 }
 
 fn level_word(level: Level) -> &'static str {
@@ -344,8 +355,8 @@ fn bucket_violations(report: &Report) -> BucketedViolations<'_> {
 fn sort_key<'a>(p: &'a (&'a RuleResult, &'a Violation)) -> (&'a str, usize, usize) {
     (
         p.0.rule_id.as_ref(),
-        p.1.line.unwrap_or(0),
-        p.1.column.unwrap_or(0),
+        p.1.report_line().unwrap_or(0),
+        p.1.report_column().unwrap_or(0),
     )
 }
 
@@ -353,29 +364,103 @@ fn plural_s(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+#[inline]
+const fn is_md_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b'\\'
+            | b'`'
+            | b'*'
+            | b'_'
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | b'<'
+            | b'>'
+            | b'('
+            | b')'
+            | b'#'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'!'
+            | b'|'
+            | b'~'
+    )
+}
+
+#[inline]
+const fn is_clean_md_byte(b: u8) -> bool {
+    b >= 0x20 && b < 0x7f && !is_md_punct(b)
+}
+
 /// Escape a string for safe inclusion in markdown body text.
 /// Escapes the standard GFM punctuation set so a violation
 /// message containing `*` / `_` / `` ` `` doesn't accidentally
-/// turn the rest of the comment into bold/italic/code.
-fn md_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '<' | '>' | '(' | ')' | '#' | '+'
-            | '-' | '.' | '!' | '|' | '~' => {
-                out.push('\\');
-                out.push(ch);
+/// turn the rest of the comment into bold/italic/code, and
+/// neutralizes any terminal control or display-deceptive character
+/// in a single pass.
+fn md_escape(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| !is_clean_md_byte(b)) else {
+        return Cow::Borrowed(s);
+    };
+    // Back up to the UTF-8 char boundary if `first` landed inside a multi-byte
+    // sequence (impossible here because all bytes < first are ASCII < 0x7f, so
+    // `first` is always a char boundary).
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    for (rel, ch) in s[first..].char_indices() {
+        let idx = first + rel;
+        let replacement = if ch.is_ascii() {
+            let b = ch as u8;
+            if is_md_punct(b) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push('\\');
+                buf.push(ch);
+                last = idx + 1;
+                continue;
             }
-            // Newlines inside bullet text break the list — collapse to a space.
-            '\n' | '\r' => out.push(' '),
-            _ => out.push(ch),
+            if b == b'\n' || b == b'\r' {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push(' ');
+                last = idx + 1;
+                continue;
+            }
+            if b < 0x20 || b == 0x7f {
+                Some(true)
+            } else {
+                None
+            }
+        } else if ch.is_control() {
+            Some(true)
+        } else if alint_core::invisible::is_deceptive_on_display(ch) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(is_ctrl) = replacement {
+            use std::fmt::Write as _;
+            let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+            buf.push_str(&s[last..idx]);
+            if is_ctrl {
+                let _ = write!(buf, "\\x{:02x}", ch as u32);
+            } else {
+                let _ = write!(buf, "\\u{{{:04x}}}", ch as u32);
+            }
+            last = idx + ch.len_utf8();
         }
     }
-    // Neutralize any remaining terminal control bytes (ESC/BEL/...) from an
-    // attacker-named path or message, so previewing `--format markdown` in a
-    // terminal on an untrusted repo can't fire an escape sequence (audit R2 MED-1).
-    // `\n`/`\r` are already collapsed above, so this only touches other controls.
-    crate::sanitize::sanitize_terminal(&out).into_owned()
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 /// Escape a string for inclusion inside a backtick code span.
@@ -386,52 +471,155 @@ fn md_escape(s: &str) -> String {
 /// vanishingly rare; embedded backticks in a rule id are
 /// disallowed by the schema. Net: this only matters for
 /// truly adversarial inputs.
-fn md_inline_code(s: &str) -> String {
+fn md_inline_code(s: &str) -> Cow<'_, str> {
     // Inline code is single-line by definition: a `\n`/`\r` (legal in a path on
     // Unix) would break out of the span and split the enclosing `## ` heading,
     // so collapse them to a space. A backtick would close the span early, so
     // swap in the modifier-letter look-alike. Then neutralize any remaining
     // terminal control bytes (ESC/BEL/...) so they can't fire in a terminal preview
     // (audit R2 MED-1); `\r`/`\n` are already collapsed above.
-    crate::sanitize::sanitize_terminal(&s.replace(['\r', '\n'], " ").replace('`', "ʼ")).into_owned()
+    let bytes = s.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| !(0x20..0x7f).contains(&b) || b == b'`')
+    else {
+        return Cow::Borrowed(s);
+    };
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    for (rel, ch) in s[first..].char_indices() {
+        let idx = first + rel;
+        match ch {
+            '\r' | '\n' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push(' ');
+                last = idx + 1;
+            }
+            '`' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push('ʼ');
+                last = idx + 1;
+            }
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                let _ = write!(buf, "\\x{:02x}", c as u32);
+                last = idx + c.len_utf8();
+            }
+            c if alint_core::invisible::is_deceptive_on_display(c) => {
+                use std::fmt::Write as _;
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                let _ = write!(buf, "\\u{{{:04x}}}", c as u32);
+                last = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+/// Whether `url` uses an `http://` or `https://` scheme (case-insensitive).
+/// Non-HTTP(S) schemes (`javascript:`, `data:`, `file:`, `vscode:`, ...) are
+/// never rendered as clickable Markdown links from a config-controlled
+/// `policy_url`.
+fn is_http_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 /// Escape a URL for use in a markdown link target.
 /// `CommonMark` allows most characters but parens need balancing
 /// inside `(...)`. We percent-encode parens conservatively;
 /// browsers handle the rest.
-fn md_url(s: &str) -> String {
+fn md_url(s: &str) -> Cow<'_, str> {
     // A CommonMark inline-link destination `[text](DEST)` (unbracketed) must not
     // contain ASCII whitespace or control chars, and its parentheses must
     // balance — any of those lets a config-controlled policy_url break out of
     // the link and inject live markdown into a PR-comment surface. Percent-encode
     // exactly those: parens, ASCII space, and every ASCII control byte
-    // (`0x00-0x1F` + `0x7F`, incl. tab/newline/CR). Other URL chars (including
+    // (`0x00-0x1F` + `0x7F`, incl. tab/newline/CR), plus C1 controls and
+    // display-deceptive Unicode characters. Other URL chars (including
     // `[ ] < >`) are left intact so valid URLs — e.g. an IPv6 literal
     // `http://[::1]/docs` — still render.
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| !(0x21..0x7f).contains(&b) || matches!(b, b'(' | b')' | b'\\'))
+    else {
+        return Cow::Borrowed(s);
+    };
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    let mut utf8 = [0u8; 4];
+    for (rel, c) in s[first..].char_indices() {
+        let idx = first + rel;
+        let cp = c as u32;
         match c {
-            '(' => out.push_str("%28"),
-            ')' => out.push_str("%29"),
-            ' ' => out.push_str("%20"),
-            c if c.is_ascii_control() => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{:02X}", c as u32);
+            '(' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%28");
+                last = idx + 1;
             }
-            c => out.push(c),
+            ')' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%29");
+                last = idx + 1;
+            }
+            ' ' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%20");
+                last = idx + 1;
+            }
+            '\\' => {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                buf.push_str("%5C");
+                last = idx + 1;
+            }
+            c if c.is_ascii_control()
+                || (0x80..=0x9f).contains(&cp)
+                || alint_core::invisible::is_deceptive_on_display(c) =>
+            {
+                use std::fmt::Write as _;
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+                buf.push_str(&s[last..idx]);
+                for &b in c.encode_utf8(&mut utf8).as_bytes() {
+                    let _ = write!(buf, "%{b:02X}");
+                }
+                last = idx + c.len_utf8();
+            }
+            _ => {}
         }
     }
-    out
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[last..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alint_core::{
-        FindingDisposition, FixItem, FixReport, FixRuleResult, FixStatus, Report, RuleResult,
-        Violation,
-    };
+    use alint_core::{FixItem, FixReport, FixRuleResult, FixStatus, Report, RuleResult, Violation};
     use std::path::{Path, PathBuf};
 
     fn render(report: &Report) -> String {
@@ -501,23 +689,11 @@ mod tests {
             results: vec![rule(
                 "no-todo",
                 Level::Error,
-                vec![Violation {
-                    path: Some(Path::new("src/lib.rs").into()),
-                    message: "TODO marker found".into(),
-                    line: Some(12),
-                    column: Some(4),
-                    range: None,
-                    related_locations: Vec::new(),
-                    related_locations_omitted: 0,
-                    disposition: FindingDisposition::default(),
-                    baseline_key: None,
-                    fix_key: None,
-                    sensitive: false,
-                    is_fixable: false,
-                    not_fixable: false,
-                    proposed_edits: Vec::new(),
-                    path_sensitive: false,
-                }],
+                vec![
+                    Violation::new("TODO marker found")
+                        .with_path(Path::new("src/lib.rs"))
+                        .with_location(12, 4),
+                ],
             )],
         };
         let out = render(&report);
@@ -533,44 +709,12 @@ mod tests {
                 rule(
                     "r-z",
                     Level::Warning,
-                    vec![Violation {
-                        path: Some(Path::new("zeta.rs").into()),
-                        message: "z".into(),
-                        line: None,
-                        column: None,
-                        range: None,
-                        related_locations: Vec::new(),
-                        related_locations_omitted: 0,
-                        disposition: FindingDisposition::default(),
-                        baseline_key: None,
-                        fix_key: None,
-                        sensitive: false,
-                        is_fixable: false,
-                        not_fixable: false,
-                        proposed_edits: Vec::new(),
-                        path_sensitive: false,
-                    }],
+                    vec![Violation::new("z").with_path(Path::new("zeta.rs"))],
                 ),
                 rule(
                     "r-a",
                     Level::Error,
-                    vec![Violation {
-                        path: Some(Path::new("alpha.rs").into()),
-                        message: "a".into(),
-                        line: None,
-                        column: None,
-                        range: None,
-                        related_locations: Vec::new(),
-                        related_locations_omitted: 0,
-                        disposition: FindingDisposition::default(),
-                        baseline_key: None,
-                        fix_key: None,
-                        sensitive: false,
-                        is_fixable: false,
-                        not_fixable: false,
-                        proposed_edits: Vec::new(),
-                        path_sensitive: false,
-                    }],
+                    vec![Violation::new("a").with_path(Path::new("alpha.rs"))],
                 ),
             ],
         };
@@ -658,6 +802,34 @@ mod tests {
     }
 
     #[test]
+    fn non_http_policy_url_does_not_render_as_markdown_link() {
+        for scheme in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>",
+            "vscode://command/evil",
+        ] {
+            let report = Report {
+                results: vec![RuleResult {
+                    rule_id: "r1".into(),
+                    level: Level::Error,
+                    policy_url: Some(scheme.into()),
+                    violations: vec![Violation::new("x").with_path(PathBuf::from("a.rs"))],
+                    notes: Vec::new(),
+                    is_fixable: false,
+                    analysis_failures: Vec::new(),
+                }],
+            };
+            let out = render(&report);
+            assert!(
+                !out.contains("[`r1`]("),
+                "{scheme} must not render as a link: {out}"
+            );
+            assert!(out.contains("- **error** `r1` - x"), "{out}");
+        }
+    }
+
+    #[test]
     fn message_special_chars_are_escaped() {
         let report = Report {
             results: vec![rule(
@@ -692,22 +864,10 @@ mod tests {
             results: vec![rule(
                 "r1",
                 Level::Warning,
-                vec![Violation {
-                    path: Some(Path::new("a.rs").into()),
-                    message: "x".into(),
-                    line: Some(7),
-                    column: None,
-                    range: None,
-                    related_locations: Vec::new(),
-                    related_locations_omitted: 0,
-                    disposition: FindingDisposition::default(),
-                    baseline_key: None,
-                    fix_key: None,
-                    sensitive: false,
-                    is_fixable: false,
-                    not_fixable: false,
-                    proposed_edits: Vec::new(),
-                    path_sensitive: false,
+                vec![{
+                    let mut value = Violation::new("x").with_path(Path::new("a.rs"));
+                    value.line = Some(7);
+                    value
                 }],
             )],
         };
@@ -718,40 +878,12 @@ mod tests {
 
     #[test]
     fn output_is_deterministic_across_input_order() {
-        let v1 = Violation {
-            range: None,
-            related_locations: Vec::new(),
-            related_locations_omitted: 0,
-            path: Some(Path::new("a.rs").into()),
-            message: "a".into(),
-            line: Some(1),
-            column: Some(1),
-            disposition: FindingDisposition::default(),
-            baseline_key: None,
-            fix_key: None,
-            sensitive: false,
-            is_fixable: false,
-            not_fixable: false,
-            proposed_edits: Vec::new(),
-            path_sensitive: false,
-        };
-        let v2 = Violation {
-            range: None,
-            related_locations: Vec::new(),
-            related_locations_omitted: 0,
-            path: Some(Path::new("a.rs").into()),
-            message: "b".into(),
-            line: Some(2),
-            column: Some(1),
-            disposition: FindingDisposition::default(),
-            baseline_key: None,
-            fix_key: None,
-            sensitive: false,
-            is_fixable: false,
-            not_fixable: false,
-            proposed_edits: Vec::new(),
-            path_sensitive: false,
-        };
+        let v1 = Violation::new("a")
+            .with_path(Path::new("a.rs"))
+            .with_location(1, 1);
+        let v2 = Violation::new("b")
+            .with_path(Path::new("a.rs"))
+            .with_location(2, 1);
         let r1 = Report {
             results: vec![rule("r1", Level::Error, vec![v1.clone(), v2.clone()])],
         };
@@ -789,23 +921,7 @@ mod tests {
                 rule_id: "cfg".into(),
                 level: Level::Error,
                 items: vec![FixItem {
-                    violation: Violation {
-                        path: Some(Path::new("app.json").into()),
-                        message: "value mismatch".into(),
-                        line: None,
-                        column: None,
-                        range: None,
-                        related_locations: Vec::new(),
-                        related_locations_omitted: 0,
-                        disposition: FindingDisposition::default(),
-                        baseline_key: None,
-                        fix_key: None,
-                        sensitive: false,
-                        is_fixable: false,
-                        not_fixable: false,
-                        proposed_edits: Vec::new(),
-                        path_sensitive: false,
-                    },
+                    violation: Violation::new("value mismatch").with_path(Path::new("app.json")),
                     status: FixStatus::Suggested {
                         summary: "would set $.debug to false".into(),
                         edit: Some(FixEdit::SetContent {
@@ -839,43 +955,17 @@ mod tests {
                 level: Level::Warning,
                 items: vec![
                     FixItem {
-                        violation: Violation {
-                            path: Some(Path::new("a.rs").into()),
-                            message: "trailing whitespace".into(),
-                            line: Some(1),
-                            column: None,
-                            range: None,
-                            related_locations: Vec::new(),
-                            related_locations_omitted: 0,
-                            disposition: FindingDisposition::default(),
-                            baseline_key: None,
-                            fix_key: None,
-                            sensitive: false,
-                            is_fixable: false,
-                            not_fixable: false,
-                            proposed_edits: Vec::new(),
-                            path_sensitive: false,
+                        violation: {
+                            let mut value =
+                                Violation::new("trailing whitespace").with_path(Path::new("a.rs"));
+                            value.line = Some(1);
+                            value
                         },
                         status: FixStatus::Applied("trimmed trailing whitespace in a.rs".into()),
                     },
                     FixItem {
-                        violation: Violation {
-                            path: Some(Path::new("b.rs").into()),
-                            message: "trailing whitespace".into(),
-                            line: None,
-                            column: None,
-                            range: None,
-                            related_locations: Vec::new(),
-                            related_locations_omitted: 0,
-                            disposition: FindingDisposition::default(),
-                            baseline_key: None,
-                            fix_key: None,
-                            sensitive: false,
-                            is_fixable: false,
-                            not_fixable: false,
-                            proposed_edits: Vec::new(),
-                            path_sensitive: false,
-                        },
+                        violation: Violation::new("trailing whitespace")
+                            .with_path(Path::new("b.rs")),
                         status: FixStatus::Unfixable,
                     },
                 ],
@@ -905,5 +995,158 @@ mod tests {
             !out.contains('\u{2014}'),
             "markdown fix report must not contain an em-dash: {out}"
         );
+    }
+
+    /// A fix that ran without resolving its violation is `unresolved`, never
+    /// `skipped`: it may have written a file.
+    #[test]
+    fn fix_report_never_calls_a_fix_that_ran_skipped() {
+        let item = |status| FixItem {
+            violation: Violation::new("missing").with_path(Path::new("x.txt")),
+            status,
+        };
+        let report = FixReport {
+            non_convergent: false,
+            results: vec![FixRuleResult {
+                rule_id: "own".into(),
+                level: Level::Warning,
+                items: vec![
+                    item(FixStatus::unresolved("fix ran (created ../x.txt)")),
+                    item(FixStatus::declined("over the size limit")),
+                ],
+                analysis_failures: Vec::new(),
+            }],
+        };
+        let out = render_fix(&report);
+        assert!(out.contains("**unresolved** - fix ran \\(created"), "{out}");
+        assert!(out.contains("**skipped** - over the size limit"), "{out}");
+        assert!(
+            out.contains("**0 applied**, **1 skipped**, **0 unfixable**, **1 unresolved**."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn markdown_policy_url_sanitizes_c1_and_invisible_characters() {
+        let mut v = Violation::new("issue").with_path(Path::new("src/a.rs"));
+        v.line = Some(1);
+        let report = Report {
+            results: vec![RuleResult {
+                rule_id: "r".into(),
+                level: Level::Error,
+                policy_url: Some("https://example.com/a\u{009b}31m\u{202e}\u{200b}b".into()),
+                violations: vec![v],
+                notes: Vec::new(),
+                analysis_failures: Vec::new(),
+                is_fixable: false,
+            }],
+        };
+        let out = render(&report);
+        assert!(
+            !out.contains('\u{009b}'),
+            "C1 CSI leaked into md_url: {out:?}"
+        );
+        assert!(
+            !out.contains('\u{202e}'),
+            "bidi RLO leaked into md_url: {out:?}"
+        );
+        assert!(
+            !out.contains('\u{200b}'),
+            "ZWSP leaked into md_url: {out:?}"
+        );
+        assert!(out.contains("https://example.com/a"), "{out}");
+    }
+
+    #[test]
+    fn md_url_percent_encodes_trailing_backslash() {
+        let out = md_url(r"https://example.com/a\");
+        assert_eq!(out, "https://example.com/a%5C");
+    }
+
+    #[test]
+    fn fix_markdown_renders_non_convergent_and_singular_analysis_failure() {
+        let report = FixReport {
+            results: vec![FixRuleResult {
+                rule_id: "r1".into(),
+                level: Level::Error,
+                items: Vec::new(),
+                analysis_failures: vec![alint_core::AnalysisFailure::new(
+                    alint_core::AnalysisFailureKind::ResourceRead,
+                    "boom",
+                )],
+            }],
+            non_convergent: true,
+        };
+        let out = render_fix(&report);
+        assert!(
+            out.contains("1 analysis failure"),
+            "expected singular analysis failure: {out}"
+        );
+        assert!(
+            !out.contains("1 analysis failures"),
+            "unexpected plural for 1 failure: {out}"
+        );
+        assert!(
+            out.contains("fix did not converge"),
+            "expected non-convergence blockquote: {out}"
+        );
+    }
+
+    #[test]
+    fn single_pass_escapers_match_reference_and_borrow_clean_inputs() {
+        let ref_md_escape = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '<' | '>' | '(' | ')'
+                    | '#' | '+' | '-' | '.' | '!' | '|' | '~' => {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                    '\n' | '\r' => out.push(' '),
+                    _ => out.push(ch),
+                }
+            }
+            crate::sanitize::sanitize_terminal(&out).into_owned()
+        };
+        let ref_md_inline = |s: &str| -> String {
+            crate::sanitize::sanitize_terminal(&s.replace(['\r', '\n'], " ").replace('`', "ʼ"))
+                .into_owned()
+        };
+
+        assert!(matches!(md_escape("clean text 123"), Cow::Borrowed(_)));
+        assert!(matches!(md_escape("caf\u{e9} \u{1F600}"), Cow::Borrowed(_)));
+        assert!(matches!(md_inline_code("src/main.rs"), Cow::Borrowed(_)));
+        assert!(matches!(md_inline_code("caf\u{e9}"), Cow::Borrowed(_)));
+        assert!(matches!(
+            md_url("https://alint.org/docs/rules/"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            md_url("https://example.com/caf\u{e9}"),
+            Cow::Borrowed(_)
+        ));
+
+        let mut samples: Vec<String> = (0u8..0x80).map(|b| char::from(b).to_string()).collect();
+        samples.extend(
+            [
+                "",
+                "clean text 123",
+                "file.rs: line 12 - bad `foo` *bar* _baz_ [a](b) \\ ~ ! # + | < > { }",
+                "a\nb\rc\td\x1b[31mred\x7f",
+                "prefix \u{0085}\u{009b}31m \u{202e}evil\u{200b}\u{feff}\u{e0061} suffix",
+                "caf\u{e9} \u{1F600} \u{061c} \u{2028} \u{2029}",
+                "https://example.com/a(b) c\\d\t\n\x01\u{009b}\u{202e}\u{200b}",
+            ]
+            .map(String::from),
+        );
+        for s in &samples {
+            assert_eq!(md_escape(s).as_ref(), ref_md_escape(s), "md_escape({s:?})");
+            assert_eq!(
+                md_inline_code(s).as_ref(),
+                ref_md_inline(s),
+                "md_inline_code({s:?})"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 # alint for Sublime Text
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in Sublime Text, via the `alint lsp` language server and the
 [`LSP`](https://packagecontrol.io/packages/LSP) package. This is a
 **config** integration (Tier 2).
@@ -17,6 +17,22 @@ Requires the `alint` binary on `PATH` (Homebrew, `cargo install alint`,
 3. Reload Sublime / restart the LSP server.
 
 The client runs `alint lsp` and attaches to the scopes in `selector`.
+
+## Workspace trust
+
+Until the server is told a workspace is trusted, it runs nothing the
+repository's `.alint.yml` could start: command rules, rules that run Git
+and `custom:` facts are skipped, a remote `extends:` is not fetched,
+`allow_out_of_root:` is refused, and `{{env.*}}` values are left unset.
+Every other rule lints. See
+[Workspace trust](https://alint.org/docs/cli/lsp/#workspace-trust).
+
+To turn them on, set `"trusted": true` in the client's
+`initializationOptions` (the snippet ships it as `false`).
+Set it in your user-level config, never in a file a repository can
+supply, and only if you open repositories you trust: it trusts every
+workspace alint lints.
+A `.sublime-project` from a repository must not be the place.
 
 ## Known limitation
 

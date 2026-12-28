@@ -9,7 +9,7 @@
 
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -96,7 +96,8 @@ impl Server {
     /// sending `exit` keeps teardown spec-conformant and lets instrumented
     /// binaries flush their coverage profile before this harness is dropped.
     pub fn shutdown(&mut self) {
-        const SHUTDOWN_ID: i64 = i64::MAX;
+        // LSP 3.17 `integer` is signed 32-bit (`-2^31..=2^31-1`).
+        const SHUTDOWN_ID: i64 = i32::MAX as i64;
         self.send(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": SHUTDOWN_ID,
@@ -133,9 +134,22 @@ impl Drop for Server {
 /// Spawn `target/release|debug` `alint lsp` with `root` as the working
 /// directory, stdin/stdout piped and stderr discarded.
 pub fn spawn_server(root: &Path) -> Server {
-    let child = Command::new(env!("CARGO_BIN_EXE_alint"))
+    spawn_server_with_env(root, &[])
+}
+
+/// [`spawn_server`] with `env` added to the server's environment.
+pub fn spawn_server_with_env(root: &Path, env: &[(&str, &str)]) -> Server {
+    spawn_server_with(root, &[], env)
+}
+
+/// [`spawn_server`] with `args` after `alint lsp` and `env` added to the
+/// server's environment.
+pub fn spawn_server_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Server {
+    let child = crate::hermetic::command(env!("CARGO_BIN_EXE_alint"))
         .arg("lsp")
+        .args(args)
         .current_dir(root)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

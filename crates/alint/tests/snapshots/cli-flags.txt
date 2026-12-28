@@ -11,11 +11,13 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -V, --version
   -c, --config <CONFIG>
@@ -35,11 +37,13 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -57,11 +61,13 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -80,6 +86,7 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --preview
   --preview-limit <N>
@@ -88,6 +95,7 @@
   --show-notes
   --strict-baseline
   --trace
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -109,12 +117,14 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
   --unsafe-fixes
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -131,11 +141,13 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -153,11 +165,13 @@
   --monorepo
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -177,11 +191,13 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -200,6 +216,7 @@
   --inline
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --output <PATH>
   --progress <WHEN>
@@ -207,6 +224,7 @@
   --show-baselined
   --show-notes
   --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>
@@ -226,13 +244,109 @@
   --include-fixes
   --no-docs
   --no-gitignore
+  --no-spawn
   --only <RULE_ID>
   --progress <WHEN>
   --show-baselined
   --show-notes
   --strict-baseline
   --tag <TAG>
+  --untrusted
   --update-snapshots
+  --width <COLS>
+  -c, --config <CONFIG>
+  -f, --format <FORMAT>
+  -h, --help
+  -q, --quiet
+
+=== baseline ===
+  --accept-new
+  --as-of <YYYY-MM-DD>
+  --ascii
+  --baseline <FILE>
+  --color <WHEN>
+  --compact
+  --fail-on-warning
+  --include-fixes
+  --no-docs
+  --no-gitignore
+  --no-spawn
+  --only <RULE_ID>
+  --output <FILE>
+  --progress <WHEN>
+  --show-baselined
+  --show-notes
+  --strict-baseline
+  --untrusted
+  --width <COLS>
+  -c, --config <CONFIG>
+  -f, --format <FORMAT>
+  -h, --help
+  -q, --quiet
+
+=== validate-config ===
+  --as-of <YYYY-MM-DD>
+  --ascii
+  --baseline <FILE>
+  --color <WHEN>
+  --compact
+  --fail-on-warning
+  --include-fixes
+  --no-docs
+  --no-gitignore
+  --no-spawn
+  --only <RULE_ID>
+  --progress <WHEN>
+  --show-baselined
+  --show-notes
+  --strict-baseline
+  --untrusted
+  --width <COLS>
+  -c, --config <CONFIG>
+  -f, --format <FORMAT>
+  -h, --help
+  -q, --quiet
+
+=== lsp ===
+  --as-of <YYYY-MM-DD>
+  --ascii
+  --baseline <FILE>
+  --color <WHEN>
+  --compact
+  --fail-on-warning
+  --include-fixes
+  --no-docs
+  --no-gitignore
+  --no-spawn
+  --only <RULE_ID>
+  --progress <WHEN>
+  --show-baselined
+  --show-notes
+  --strict-baseline
+  --untrusted
+  --width <COLS>
+  -c, --config <CONFIG>
+  -f, --format <FORMAT>
+  -h, --help
+  -q, --quiet
+
+=== rules ===
+  --as-of <YYYY-MM-DD>
+  --ascii
+  --baseline <FILE>
+  --color <WHEN>
+  --compact
+  --fail-on-warning
+  --include-fixes
+  --no-docs
+  --no-gitignore
+  --no-spawn
+  --only <RULE_ID>
+  --progress <WHEN>
+  --show-baselined
+  --show-notes
+  --strict-baseline
+  --untrusted
   --width <COLS>
   -c, --config <CONFIG>
   -f, --format <FORMAT>

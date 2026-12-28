@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 #
 # ============================================================================
 # alint config for golang/go  —  RE-ANALYSIS (v0.10/v0.11-era capabilities)
@@ -407,7 +407,7 @@ rules:
     level: warning
     message: "golang/go's issue triage relies on this template set."
 
-  - id: go-no-AUTHORS-file
+  - id: go-no-authors-file
     kind: file_absent
     paths: ["AUTHORS", "CONTRIBUTORS"]
     level: warning

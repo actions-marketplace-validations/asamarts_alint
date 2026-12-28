@@ -39,7 +39,7 @@ A config rarely stands alone. `extends:` pulls in other configs and merges their
 <rect class="card" x="30" y="122" width="400" height="214" rx="10"/>
 <text class="ui mut" x="44" y="144">extends (fetched or bundled)</text>
 <text class="tag mut" x="44" y="162">alint://bundled/oss-baseline@v1, https pinned by #sha256</text>
-<rect class="chip" x="44" y="172" width="210" height="26" rx="6"/><rect x="44" y="172" width="5" height="26" rx="2" fill="#22c55e"/><text class="tag tx" x="62" y="189">readme-exists: error</text><text class="tag" x="272" y="189" fill="#22c55e">merges by id</text>
+<rect class="chip" x="44" y="172" width="210" height="26" rx="6"/><rect x="44" y="172" width="5" height="26" rx="2" fill="#22c55e"/><text class="tag tx" x="62" y="189">oss-readme-exists: error</text><text class="tag" x="272" y="189" fill="#22c55e">merges by id</text>
 <rect class="chip" x="44" y="208" width="210" height="26" rx="6"/><rect x="44" y="208" width="5" height="26" rx="2" fill="#ef4444"/><text class="tag tx" x="62" y="225">kind: command</text><text class="tag pulse" x="272" y="225" fill="#ef4444">rejected at load</text>
 <rect class="chip" x="44" y="244" width="210" height="26" rx="6"/><rect x="44" y="244" width="5" height="26" rx="2" fill="#ef4444"/><text class="tag tx" x="62" y="261">allow_out_of_root</text><text class="tag pulse" x="272" y="261" fill="#ef4444">rejected at load</text>
 <text class="tag mut" x="44" y="302">bundled resolves offline; fetched bodies match their hash</text>
@@ -48,21 +48,43 @@ A config rarely stands alone. `extends:` pulls in other configs and merges their
 
 ## How extends merges
 
-Each `extends:` entry names another config, and they resolve **left to right**: a later entry overrides an earlier one, and your own file overrides everything it extends. Merging is **by rule `id`, field by field**, so an entry that re-declares `readme-exists` with only `level: error` changes just that field and inherits `kind`, `paths`, and `message` from below. An entry can be a local file, an `https://` URL, or a bundled ruleset resolved offline from the binary (`alint://bundled/...`); `only:` / `except:` filters (mutually exclusive on one entry) narrow which rules an entry contributes.
+Each `extends:` entry names another config, and they resolve **left to right**: a later entry overrides an earlier one, and your own file overrides everything it extends. Merging is **by rule `id`, field by field**, so an entry that re-declares `oss-readme-exists` with only `level: error` changes just that field and inherits `kind`, `paths`, and `message` from below. An entry can be a local file, an `https://` URL, or a bundled ruleset resolved offline from the binary (`alint://bundled/...`); `only:` / `except:` filters (mutually exclusive on one entry) narrow which rules an entry contributes.
 
 Fetched and bundled configs are **leaf nodes**: they cannot declare `extends:` of their own. A fetched body has no principled base for resolving relative paths, and bundled rulesets are deliberately flat catalogs; you nest `extends:` locally instead.
 
 ## The trust boundary
 
-Sources are not equally trusted, and the boundary is drawn at `extends:`. Your own `.alint.yml` and its `.alint.d/` drop-ins are **trusted source**: they may declare process-spawning rules (`kind: command` and its siblings), `custom:` facts (which also spawn), `allow_out_of_root:`, and `baseline:`. A config reached **through `extends:`** may declare none of these. Each is rejected at load, by name, so adopting a published ruleset can never:
+<!-- alint:since=0.24.0 -->
+Sources are not equally trusted, and the boundary is drawn at `extends:`. Your own `.alint.yml` and its `.alint.d/` drop-ins are **trusted source**: they may declare process-spawning rules (`kind: command` and its siblings), `custom:` facts (which also spawn), `allow_out_of_root:`, `baseline:`, and `limits:`. A config reached **through `extends:`** may declare none of these. Each is rejected at load, by name, so adopting a published ruleset can never:
 
 - **run code** on your machine (a spawning rule, including one smuggled through a `require:` block or a `templates:` entry, is refused),
-- **read outside the repo** (`allow_out_of_root:` is a top-level-only grant), or
-- **choose which findings are suppressed** (`baseline:` is a top-level-only input).
+- **read outside the repo** (`allow_out_of_root:` is a top-level-only grant),
+- **choose which findings are suppressed** (`baseline:` is a top-level-only input), or
+- **raise runtime safety budgets** (`limits:` is a top-level-only setting, accepted only in your root `.alint.yml` and `.alint.d/` drop-ins).
+<!-- /alint:since -->
+
+The `allow_out_of_root:` grant never covers a rule an extended config shaped, even one your
+config overrides by id or names under `rules:`.
 
 Merging by `id` cannot be used to get around this. A rule whose kind or fix spawns a process must be declared entirely in your own config: if an extended config shares its `id` (contributing a `workdir:`, `paths:`, or any other field) or defines the template it instantiates, loading fails and names that config. Rename your rule to keep it separate.
 
+Nor can a fix get around it. A fix of a rule an extended config or a nested config shaped (it
+declared the rule, contributed a field to it, or defined its template) never writes alint's own
+configuration: `.alint.yml`, `.alint.yaml`, `alint.yml` or `alint.yaml` at any depth, anything
+under `.alint.d/`, or a file your configuration was loaded from. Such a fix is skipped with
+`<path> is an alint configuration file; a fix from an extended ruleset never writes one`, so it
+cannot add a `command` rule for the next run to execute. It also never writes outside the repo,
+or reads a `content_from:` or `sync_from` source there, whatever your `allow_out_of_root:` says.
+Your own rules' fixes still write both, and `trusted_extends:` lifts neither limit.
+
 An `https://` entry you have not listed under `trusted_extends:` is held to further limits, because each would let it read or reshape your repository without running code: its `when:` / `when_iter:` expressions may not read `env.*` (including through a `{{vars.*}}` placeholder it fills in one of your templates, or through a `vars.*` whose value you interpolated from the environment, such as `token: "{{env.NPM_TOKEN}}"`; literal vars stay readable), its templates may not substitute such an environment-derived value from your rules' own `vars:` into any field, and it may not declare `ignore:`, which hides files from every rule. Listing the URL under `trusted_extends:` lifts them all.
+
+A local `extends:` entry (a file path) is part of your repository, so it gets none of those
+further limits: like your own `.alint.yml`, it may read `env.*` in a `when:` and declare
+`ignore:`. The limits every extended config has still hold for it: it never spawns a process,
+never has a fix write alint's configuration or outside the root, and never reads a Git directory.
+Vendor a ruleset into your repository only as you would vendor code, after reading it, since what
+it may do is decided by where it sits, not by who wrote it.
 
 Rules and templates may not use YAML tags (`!tag`), non-string keys, or `<<` merge keys, in any config. alint does not interpret them, and a tag would otherwise let a field slip past the checks above while still being read as that field.
 

@@ -3,7 +3,7 @@
 use alint_core::{Context, Error, Level, PathsSpec, Result, Rule, RuleSpec, Scope, Violation};
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Options {
     /// If true, only a directory directly at the repository root is forbidden; a
@@ -11,7 +11,8 @@ struct Options {
     #[serde(default)]
     root_only: bool,
     /// Restrict matches to directories that contain at least one git-tracked
-    /// file. Repository unavailability is an analysis failure when enabled.
+    /// file, including one that only an ignore file hides from the walk.
+    /// Repository unavailability is an analysis failure when enabled.
     /// Default `false`.
     #[serde(default)]
     git_tracked_only: bool,
@@ -63,13 +64,36 @@ impl Rule for DirAbsentRule {
         true
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&std::path::Path),
+    ) {
+        let manifest_sensitive = self.scope.sensitive_manifest_sources().next().is_some();
+        for path in self.scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        for entry in self.scope.candidate_dirs(ctx.index) {
+            if self.root_only && crate::is_nested(&entry.path) {
+                continue;
+            }
+            if self.scope.matches(&entry.path, ctx.index) {
+                visit(&entry.path);
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
         // v0.9.11: when `git_tracked_only` is set the engine
         // hands us a pre-filtered `ctx.index` (dir_aware mode);
         // the per-entry `dir_has_tracked_files` check that lived
         // here is now subsumed by the engine narrowing.
-        for entry in ctx.index.dirs() {
+        for entry in self.scope.candidate_dirs(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -87,7 +111,7 @@ impl Rule for DirAbsentRule {
                 format!(
                     "directory is forbidden (matches [{}]{tracked}): {}",
                     self.patterns.join(", "),
-                    entry.path.display()
+                    crate::slash(&entry.path)
                 )
             });
             violations.push(Violation::new(msg).with_path(entry.path.clone()));
@@ -135,7 +159,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
     // (only fire on `dist/`/`build/` whose ancestor chain contains
     // a `package.json`, so polyglot monorepos with non-JS dirs of
     // the same name don't see false positives).
-    let opts: Options = spec.deserialize_options()?;
+    let opts: Options = spec.deserialize_options_or_default()?;
     Ok(Box::new(DirAbsentRule {
         id: spec.id.clone(),
         level: spec.level,

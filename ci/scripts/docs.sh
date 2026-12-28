@@ -7,6 +7,12 @@ cd "$REPO_ROOT"
 echo "==> Running cargo doc"
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
+# No public item of alint-core, alint-dsl or alint-testkit names a YAML parser
+# crate, hidden items included (ADR-0038): the gate documents the three crates
+# with their dependencies and fails on a page that links to a parser crate.
+echo "==> Running ci/scripts/public-api-parser-gate.sh"
+bash ci/scripts/public-api-parser-gate.sh
+
 # `xtask docs-export --check` writes the bundle to a tempdir and
 # discards it. It re-parses every bundled ruleset YAML, captures
 # `alint --help` per subcommand, and exits non-zero on any failure
@@ -19,7 +25,9 @@ cargo run -q -p xtask -- docs-export --check
 # copy) and schemas/v1/policy-test.json from their canonical Rust models, then
 # applies KindMeta common-field restrictions to config and fails on type, registry,
 # metadata drift. This is the regenerate-and-diff gate for ADR-0001, v0.19 W1,
-# and ADR-0022. Run it after changing option metadata or a public schema model.
+# and ADR-0022. It also regenerates the draft schemas/v2/config.json (experimental
+# `version: 2`) from the version 1 schema. Run it after changing option metadata
+# or a public schema model.
 echo "==> Running xtask gen-schema --check"
 cargo run -q -p xtask -- gen-schema --check
 
@@ -55,6 +63,9 @@ cargo run -q -p xtask -- gen-roadmap --check
 # release preflight run the full-history --verify-action-tag mode separately.
 echo "==> Running ci/scripts/check-version-pins.sh"
 bash ci/scripts/check-version-pins.sh
+
+echo "==> Running ci/scripts/check-v2-schema-id.sh"
+bash ci/scripts/check-v2-schema-id.sh
 
 # `xtask gen-arch --check` regenerates the crate dependency graph
 # (docs/design/architecture/crate-graph.md) from `cargo metadata` and fails if

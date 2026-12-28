@@ -1,13 +1,15 @@
-//! `corpus-replay` — run `alint check` over the v0.12 case-study corpus at its
+//! `corpus-replay` — run `alint check` over the case-study corpus at its
 //! pinned commits, and optionally diff two binaries' reports.
 //!
-//! The corpus is 110 real repositories, each with the config a v0.12 analyst
-//! wrote for it (`docs/design/v0.12/corpus/`), pinned by full commit SHA in
+//! The corpus is real repositories (the v0.12 study's 110 and the v0.23 corpus
+//! stratum's), each with the config an analyst wrote for it
+//! (`docs/design/v0.12/corpus/`), pinned by full commit SHA in
 //! `pins.tsv`. Each repository is fetched once, at depth 1, into the cache and
 //! reused by later runs. `--compare` runs a second binary over the same trees
 //! and reports every repository whose JSON report (proposed edits included) or
-//! baseline fingerprints differ: this is how v0.21's shadow port of
-//! `cross_file` `equals` is checked on real configurations (ADR-0023). A
+//! baseline fingerprints differ: this is how a change to the relation layer,
+//! such as v0.22's port of `cross_file` onto it, is checked on real
+//! configurations (ADR-0023, ADR-0025). A
 //! config with analysis failures cannot produce a baseline by design; both
 //! binaries then compare an empty fingerprint list and the check report still
 //! carries the analysis failures.
@@ -37,9 +39,9 @@ use std::time::{Duration, Instant};
 
 use alint_core::{Capability, FixTrustClass, KindCatalog};
 use anyhow::{Context, Result, bail};
+use ayaml::Value as Yaml;
 use serde::Serialize;
 use serde_json::Value as Json;
-use yaml_serde::Value as Yaml;
 
 /// The committed pin list, relative to the workspace root.
 const PINS: &str = "docs/design/v0.12/corpus/pins.tsv";
@@ -92,6 +94,21 @@ pub struct Args {
     /// Append the Markdown report here (e.g. `$GITHUB_STEP_SUMMARY`).
     #[arg(long)]
     pub summary: Option<PathBuf>,
+    /// Run `--alint` with `ALINT_YAML_PARSER=compare` (requires a binary built
+    /// with `--features alint-core/yaml-reference`).
+    #[arg(long)]
+    pub yaml_compare: bool,
+    /// Path passed as `ALINT_YAML_COMPARE_LOG` when `--yaml-compare` is set.
+    #[arg(long, requires = "yaml_compare")]
+    pub yaml_compare_log: Option<PathBuf>,
+}
+
+/// Optional YAML compare-mode environment forwarded into the primary `--alint`
+/// process (which otherwise runs under `.env_clear()`).
+#[derive(Debug, Clone, Copy, Default)]
+struct YamlCompare<'a> {
+    enabled: bool,
+    log: Option<&'a Path>,
 }
 
 /// One row of `pins.tsv`.
@@ -253,8 +270,70 @@ struct Derived {
     refusal: Option<String>,
 }
 
+fn strip_disallowed_fixes(
+    value: &mut Yaml,
+    catalog: KindCatalog<'_>,
+    parent_id: &str,
+    dropped: &mut Vec<String>,
+) {
+    match value {
+        Yaml::Mapping(map) => {
+            if map
+                .get("fix")
+                .is_some_and(|fix| fix_must_not_run(fix, catalog))
+            {
+                map.remove("fix");
+                dropped.push(format!("{parent_id} (fix)"));
+            }
+            for (k, v) in map.iter_mut() {
+                if k.as_str() != Some("fix") {
+                    strip_disallowed_fixes(v, catalog, parent_id, dropped);
+                }
+            }
+        }
+        Yaml::Sequence(items) => {
+            for item in items {
+                strip_disallowed_fixes(item, catalog, parent_id, dropped);
+            }
+        }
+        Yaml::Tagged(tagged) => {
+            strip_disallowed_fixes(&mut tagged.value, catalog, parent_id, dropped);
+        }
+        _ => {}
+    }
+}
+
+fn non_bundled_extends(doc: &Yaml) -> Vec<String> {
+    let mut bad = Vec::new();
+    let Some(extends) = doc.get("extends") else {
+        return bad;
+    };
+    let check_entry = |entry: &Yaml, bad: &mut Vec<String>| {
+        let target = entry
+            .as_str()
+            .or_else(|| entry.get("url").and_then(Yaml::as_str))
+            .or_else(|| entry.get("path").and_then(Yaml::as_str));
+        match target {
+            Some(s) if s.starts_with("alint://bundled/") => {}
+            Some(s) => bad.push(s.to_string()),
+            None => bad.push("<non-string extends entry>".to_string()),
+        }
+    };
+    match extends {
+        Yaml::Sequence(items) => {
+            for item in items {
+                check_entry(item, &mut bad);
+            }
+        }
+        Yaml::Null => {}
+        other => check_entry(other, &mut bad),
+    }
+    bad
+}
+
 fn derive_config(source: &str, catalog: KindCatalog<'_>) -> Result<Derived> {
-    let mut doc: Yaml = yaml_serde::from_str(source).context("parse the config")?;
+    let mut doc: Yaml = alint_core::yaml::from_str(source).context("parse the config")?;
+    let mut refusals: Vec<String> = Vec::new();
     let custom_facts: Vec<String> = doc
         .get("facts")
         .and_then(Yaml::as_sequence)
@@ -268,13 +347,54 @@ fn derive_config(source: &str, catalog: KindCatalog<'_>) -> Result<Derived> {
                 .to_string()
         })
         .collect();
-    let refusal = (!custom_facts.is_empty()).then(|| {
-        format!(
+    if !custom_facts.is_empty() {
+        refusals.push(format!(
             "custom facts run commands, so the config is not run: {}",
             custom_facts.join(", ")
-        )
-    });
+        ));
+    }
+    if let Some(aor) = doc.get("allow_out_of_root")
+        && !matches!(aor, Yaml::Bool(false) | Yaml::Null)
+    {
+        refusals.push(
+            "allow_out_of_root is forbidden in corpus replay (would allow reads outside checkout)"
+                .to_string(),
+        );
+    }
+    if doc.get("nested_configs").and_then(Yaml::as_bool) == Some(true) {
+        refusals.push(
+            "nested_configs: true is forbidden in corpus replay (would load untrusted repo configs)"
+                .to_string(),
+        );
+    }
+    let bad_extends = non_bundled_extends(&doc);
+    if !bad_extends.is_empty() {
+        refusals.push(format!(
+            "non-bundled extends entries are forbidden in corpus replay: {}",
+            bad_extends.join(", ")
+        ));
+    }
+    let refusal = (!refusals.is_empty()).then(|| refusals.join("; "));
+
     let mut dropped = Vec::new();
+    let mut dropped_templates: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    if let Some(templates) = doc.get_mut("templates").and_then(Yaml::as_sequence_mut) {
+        templates.retain_mut(|tpl| {
+            let id = tpl
+                .get("id")
+                .and_then(Yaml::as_str)
+                .unwrap_or("<no id>")
+                .to_string();
+            if rule_must_not_run(tpl, catalog) {
+                dropped_templates.insert(id.clone());
+                dropped.push(format!("template:{id}"));
+                return false;
+            }
+            strip_disallowed_fixes(tpl, catalog, &format!("template:{id}"), &mut dropped);
+            true
+        });
+    }
     if let Some(rules) = doc.get_mut("rules").and_then(Yaml::as_sequence_mut) {
         rules.retain_mut(|rule| {
             let id = rule
@@ -282,25 +402,23 @@ fn derive_config(source: &str, catalog: KindCatalog<'_>) -> Result<Derived> {
                 .and_then(Yaml::as_str)
                 .unwrap_or("<no id>")
                 .to_string();
-            if rule_must_not_run(rule, catalog) {
+            let refs_dropped_template = rule
+                .get("extends_template")
+                .or_else(|| rule.get("template"))
+                .and_then(Yaml::as_str)
+                .is_some_and(|tpl| dropped_templates.contains(tpl));
+            if refs_dropped_template || rule_must_not_run(rule, catalog) {
                 dropped.push(id);
                 return false;
             }
-            if let Some(map) = rule.as_mapping_mut()
-                && map
-                    .get("fix")
-                    .is_some_and(|fix| fix_must_not_run(fix, catalog))
-            {
-                map.remove("fix");
-                dropped.push(format!("{id} (fix)"));
-            }
+            strip_disallowed_fixes(rule, catalog, &id, &mut dropped);
             true
         });
     }
     let equals_rules = doc
         .get("rules")
         .map_or(0, |rules| count_equals_rules(rules, catalog));
-    let yaml = yaml_serde::to_string(&doc).context("serialize the derived config")?;
+    let yaml = ayaml::to_string(&doc).context("serialize the derived config")?;
     Ok(Derived {
         yaml,
         dropped,
@@ -367,6 +485,22 @@ struct Report<'a> {
     expectation_failures: Vec<String>,
 }
 
+fn prepare_yaml_compare_log(path: Option<&Path>) -> Result<Option<PathBuf>> {
+    let log_path = path.map(absolute).transpose()?;
+    if let Some(log_path) = log_path.as_deref() {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Truncate any stale log from a previous local run so verdict counts
+        // and uploaded artifacts reflect only this replay.
+        if log_path.exists() {
+            std::fs::remove_file(log_path)
+                .with_context(|| format!("remove stale compare log {}", log_path.display()))?;
+        }
+    }
+    Ok(log_path)
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let root = crate::workspace_root()?;
     let pins_text =
@@ -391,6 +525,11 @@ pub fn run(args: &Args) -> Result<()> {
         .transpose()?;
     let alint = absolute(&args.alint)?;
     let compare = args.compare.as_deref().map(absolute).transpose()?;
+    let yaml_compare_log = prepare_yaml_compare_log(args.yaml_compare_log.as_deref())?;
+    let yaml_compare = YamlCompare {
+        enabled: args.yaml_compare,
+        log: yaml_compare_log.as_deref(),
+    };
     let mut versions = Vec::new();
     for bin in std::iter::once(&alint).chain(compare.as_ref()) {
         if !bin.is_file() {
@@ -400,6 +539,9 @@ pub fn run(args: &Args) -> Result<()> {
             );
         }
         versions.push(version_of(bin)?);
+    }
+    if yaml_compare.enabled {
+        verify_yaml_reference_enabled(&alint)?;
     }
     let cache = absolute(&args.cache)?;
     for sub in ["repos", "configs", "home", "baselines"] {
@@ -426,6 +568,7 @@ pub fn run(args: &Args) -> Result<()> {
                         compare.as_deref(),
                         catalog,
                         args.offline,
+                        yaml_compare,
                     );
                     eprintln!("corpus-replay: {:<40} {}", pin.repo, result.verdict);
                     results.lock().unwrap().push(result);
@@ -472,6 +615,8 @@ fn write_reports(
     let report = render_markdown(
         results,
         args.compare.is_some(),
+        args.yaml_compare,
+        args.yaml_compare_log.as_deref(),
         versions,
         expectation_failures,
     );
@@ -544,6 +689,7 @@ fn version_of(bin: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_one(
     pin: &Pin,
     corpus: &Path,
@@ -552,6 +698,7 @@ fn replay_one(
     compare: Option<&Path>,
     catalog: KindCatalog<'_>,
     offline: bool,
+    yaml_compare: YamlCompare<'_>,
 ) -> RepoResult {
     let started = Instant::now();
     let mut result = RepoResult {
@@ -615,6 +762,7 @@ fn replay_one(
         cache,
         &pin.slug(),
         baselines.as_deref(),
+        yaml_compare,
     );
     let second = compare.map(|bin| {
         check(
@@ -624,6 +772,7 @@ fn replay_one(
             cache,
             &pin.slug(),
             baselines.as_deref(),
+            YamlCompare::default(),
         )
     });
     if let Err(reason) = ensure_pristine(&checkout) {
@@ -879,6 +1028,27 @@ fn absolute_path_entries(entries: &std::ffi::OsStr) -> std::ffi::OsString {
         .unwrap_or_default()
 }
 
+/// Configure the scrubbed environment for one `alint` child process.
+fn configure_alint_env(
+    command: &mut Command,
+    home: &Path,
+    path_env: &std::ffi::OsStr,
+    yaml_compare: YamlCompare<'_>,
+) {
+    command
+        .env_clear()
+        .env("PATH", absolute_path_entries(path_env))
+        .env("HOME", home)
+        .env("LANG", "C.UTF-8")
+        .env("NO_COLOR", "1");
+    if yaml_compare.enabled {
+        command.env("ALINT_YAML_PARSER", "compare");
+        if let Some(log) = yaml_compare.log {
+            command.env("ALINT_YAML_COMPARE_LOG", log);
+        }
+    }
+}
+
 /// One alint invocation in a scrubbed environment with its own fresh `HOME`.
 fn run_alint(
     bin: &Path,
@@ -886,23 +1056,20 @@ fn run_alint(
     checkout: &Path,
     cache: &Path,
     slug: &str,
+    yaml_compare: YamlCompare<'_>,
 ) -> Result<Output, String> {
     let home = tempfile::Builder::new()
         .prefix(&format!("{slug}-"))
         .tempdir_in(cache.join("home"))
         .map_err(|error| format!("create a run HOME: {error}"))?;
     let mut command = Command::new(bin);
-    command
-        .args(args)
-        .current_dir(checkout)
-        .env_clear()
-        .env(
-            "PATH",
-            absolute_path_entries(&std::env::var_os("PATH").unwrap_or_default()),
-        )
-        .env("HOME", home.path())
-        .env("LANG", "C.UTF-8")
-        .env("NO_COLOR", "1");
+    command.args(args).current_dir(checkout);
+    configure_alint_env(
+        &mut command,
+        home.path(),
+        &std::env::var_os("PATH").unwrap_or_default(),
+        yaml_compare,
+    );
     run_with_timeout(&mut command, RUN_TIMEOUT)
 }
 
@@ -929,13 +1096,14 @@ fn check(
     cache: &Path,
     slug: &str,
     baselines: Option<&Path>,
+    yaml_compare: YamlCompare<'_>,
 ) -> Outcome {
     let args: Vec<&std::ffi::OsStr> = ["check", "--format", "json", "--include-fixes", "--config"]
         .iter()
         .map(std::ffi::OsStr::new)
         .chain([config.as_os_str()])
         .collect();
-    let output = match run_alint(bin, &args, checkout, cache, slug) {
+    let output = match run_alint(bin, &args, checkout, cache, slug, yaml_compare) {
         Ok(output) => output,
         Err(reason) => return Outcome::Crashed { reason },
     };
@@ -972,7 +1140,7 @@ fn check(
         }
     };
     if let (Some(dir), Outcome::Checked { fingerprints, .. }) = (baselines, &mut outcome) {
-        match baseline_entries(bin, checkout, config, cache, slug, dir) {
+        match baseline_entries(bin, checkout, config, cache, slug, dir, yaml_compare) {
             Ok(entries) => *fingerprints = Some(entries),
             Err(reason) => return Outcome::Crashed { reason },
         }
@@ -988,6 +1156,7 @@ fn baseline_entries(
     cache: &Path,
     slug: &str,
     dir: &Path,
+    yaml_compare: YamlCompare<'_>,
 ) -> Result<Json, String> {
     let file = tempfile::Builder::new()
         .prefix(&format!("{slug}-"))
@@ -1005,7 +1174,7 @@ fn baseline_entries(
         "--output".as_ref(),
         path.as_os_str(),
     ];
-    let output = run_alint(bin, &args, checkout, cache, slug)?;
+    let output = run_alint(bin, &args, checkout, cache, slug, yaml_compare)?;
     let text = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     if output.code != Some(0) {
@@ -1097,9 +1266,67 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output, 
     })
 }
 
+/// Confirm that `alint` was compiled with `alint-core/yaml-reference`: a build
+/// without the feature ignores `ALINT_YAML_PARSER`, whereas a `yaml-reference`
+/// build panics on an unknown parser name during its first YAML decode.
+fn verify_yaml_reference_enabled(alint: &Path) -> Result<()> {
+    let dir = tempfile::tempdir().context("create yaml-compare probe dir")?;
+    let cfg = dir.path().join(".alint.yml");
+    std::fs::write(&cfg, "version: 1\nrules: []\n")?;
+    let output = Command::new(alint)
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .arg(dir.path())
+        .env("ALINT_YAML_PARSER", "__probe_invalid_parser__")
+        .output()
+        .with_context(|| format!("probe {} for yaml-reference feature", alint.display()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || !stderr.contains("ALINT_YAML_PARSER") {
+        bail!(
+            "{} was not built with `--features alint-core/yaml-reference` \
+             (ALINT_YAML_PARSER was ignored); rebuild with `cargo build --release \
+             -p alint --features alint-core/yaml-reference` before running `--yaml-compare`",
+            alint.display()
+        );
+    }
+    Ok(())
+}
+
+/// Summarize JSONL verdict counts from `ALINT_YAML_COMPARE_LOG`, if present.
+fn summarize_yaml_compare_log(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut saphyr = 0usize;
+    let mut allowlist = 0usize;
+    let mut uncompared = 0usize;
+    let mut other = 0usize;
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            other += 1;
+            continue;
+        };
+        match value.get("verdict").and_then(|v| v.as_str()) {
+            Some("saphyr") => saphyr += 1,
+            Some("allowlist") => allowlist += 1,
+            Some("uncompared") => uncompared += 1,
+            _ => other += 1,
+        }
+    }
+    let total = saphyr + allowlist + uncompared + other;
+    Some(format!(
+        "{total} logged entries ({saphyr} saphyr-agreed, {allowlist} allowlist-explained, {uncompared} uncompared{})",
+        if other > 0 {
+            format!(", {other} other")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 fn render_markdown(
     results: &[RepoResult],
     compared: bool,
+    yaml_compare: bool,
+    yaml_compare_log: Option<&Path>,
     versions: &[String],
     expectation_failures: &[String],
 ) -> String {
@@ -1112,6 +1339,16 @@ fn render_markdown(
     let mut out = String::new();
     let _ = writeln!(out, "### Corpus replay\n");
     let _ = writeln!(out, "Binaries: {}.\n", versions.join(" against "));
+    if yaml_compare {
+        let log_note = yaml_compare_log
+            .and_then(summarize_yaml_compare_log)
+            .map(|summary| format!("; compare log: {summary}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "YAML compare mode: `ALINT_YAML_PARSER=compare`{log_note}.\n"
+        );
+    }
     let _ = writeln!(
         out,
         "{} {}: {replayed} replayed ({with_equals} with `cross_file` `equals` rules), \
@@ -1171,7 +1408,18 @@ mod tests {
     fn committed_pins_parse_and_name_existing_configs() {
         let root = crate::workspace_root().unwrap();
         let pins = parse_pins(&std::fs::read_to_string(root.join(PINS)).unwrap()).unwrap();
-        assert_eq!(pins.len(), 110);
+        let configs = std::fs::read_dir(root.join("docs/design/v0.12/corpus"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".alint.yml")
+            })
+            .count();
+        assert_eq!(pins.len(), configs, "a corpus config has no pin row");
         for pin in &pins {
             assert!(
                 root.join("docs/design/v0.12/corpus")
@@ -1202,6 +1450,320 @@ mod tests {
                 "{repo} is not pinned"
             );
         }
+    }
+
+    const STRATUM_BUCKETS: [&str; 7] = [
+        "A",
+        "B-config",
+        "B-adapter",
+        "B-kernel",
+        "B-delegate",
+        "C",
+        "D",
+    ];
+    /// The assertion families of ADR-0032 decision 1, which the records'
+    /// "after slice" figures use.
+    const STRATUM_SLICE: [&str; 3] = ["equality", "unique-key", "cardinality"];
+
+    const STRATUM_FAMILIES: [&str; 4] = ["locale", "dep-version", "toolchain-pin", "other"];
+
+    /// Checks that each of a stratum unit's recorded changes names who made it,
+    /// and that a change of bucket, family or assertion family records either
+    /// the classification it replaced (`from`) or its new values (`fields` as
+    /// an object), never only the names of the fields it changed.
+    fn check_stratum_unit_changes(unit: &Json) {
+        const CHANGERS: [&str; 4] = ["B", "integrator", "audit", "review"];
+        let id = unit["id"].as_str().unwrap();
+        for change in unit["changes"].as_array().unwrap() {
+            assert!(
+                CHANGERS.contains(&change["by"].as_str().unwrap_or_default()),
+                "{id}: a change by {}",
+                change["by"]
+            );
+            if let Some(from) = change.get("from") {
+                assert_eq!(from.as_array().map(Vec::len), Some(3), "{id}: `from`");
+            }
+            if let Some(fields) = change["fields"].as_array() {
+                for field in ["bucket", "family", "assertion_family"] {
+                    assert!(
+                        !fields.iter().any(|named| named == field),
+                        "{id}: a change of {field} records `from`"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks that a stratum unit's classification takes only the frame's
+    /// values (its section 2.2) and that its fields agree with its bucket.
+    fn check_stratum_unit_classification(unit: &Json) {
+        const ASSERTIONS: [&str; 8] = [
+            "none",
+            "equality",
+            "unique-key",
+            "cardinality",
+            "reference",
+            "set",
+            "group",
+            "bounded-count",
+        ];
+        const NEEDS: [&str; 15] = [
+            "entry-values",
+            "version-compare",
+            "order",
+            "placeholder",
+            "plural-categories",
+            "icu",
+            "format-reader",
+            "base-revision",
+            "route-model",
+            "package-graph",
+            "link-type",
+            "derived-value",
+            "normalization",
+            "key-predicate",
+            "other",
+        ];
+        // Who added the unit: Stage A, Stage B, the integrator or the audit.
+        const ORIGINS: [&str; 4] = ["A", "B", "integrator", "audit"];
+        let id = unit["id"].as_str().unwrap();
+        let bucket = unit["bucket"].as_str().unwrap();
+        let assertion = unit["assertion_family"].as_str().unwrap();
+        assert!(STRATUM_BUCKETS.contains(&bucket), "{id}: bucket {bucket}");
+        assert!(
+            STRATUM_FAMILIES.contains(&unit["family"].as_str().unwrap()),
+            "{id}: family"
+        );
+        assert!(ASSERTIONS.contains(&assertion), "{id}: {assertion}");
+        if !bucket.starts_with("B-") {
+            assert_eq!(assertion, "none", "{id}: only a B unit names a family");
+        }
+        if bucket == "B-config" {
+            assert_ne!(assertion, "none", "{id}: B-config without a family");
+        }
+        match unit.get("needs") {
+            Some(need) => assert!(
+                bucket == "B-adapter" && NEEDS.contains(&need.as_str().unwrap()),
+                "{id}: needs {need} on {bucket}"
+            ),
+            None => assert_ne!(bucket, "B-adapter", "{id}: B-adapter without needs"),
+        }
+        if unit["needs"] == "entry-values" {
+            assert_ne!(assertion, "none", "{id}: entry values without a family");
+        }
+        assert!(
+            ORIGINS.contains(&unit["origin"].as_str().unwrap()),
+            "{id}: origin"
+        );
+    }
+
+    /// The v0.23 corpus stratum's records (`docs/design/v0.23/stratum/`) agree
+    /// with `pins.tsv`, with their configs and with their own metrics. Every A
+    /// unit names the config rules that express it, and every config rule
+    /// belongs to a unit or to the record's value-add rules.
+    #[test]
+    fn committed_stratum_records_match_pins_configs_and_metrics() {
+        let root = crate::workspace_root().unwrap();
+        let pins = parse_pins(&std::fs::read_to_string(root.join(PINS)).unwrap()).unwrap();
+        let mut records = 0;
+        for entry in std::fs::read_dir(root.join("docs/design/v0.23/stratum")).unwrap() {
+            let path = entry.unwrap().path();
+            let record: Json =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let repo = record["repo"].as_str().unwrap();
+            let pin = pins
+                .iter()
+                .find(|pin| pin.repo == repo)
+                .unwrap_or_else(|| panic!("{repo} is not pinned"));
+            assert_eq!(record["sha"], pin.sha.as_str(), "{repo}: commit differs");
+            assert_eq!(
+                path.file_name().unwrap().to_string_lossy(),
+                pin.config.replace(".alint.yml", ".json"),
+                "{repo}: the record's file name"
+            );
+            let config: Yaml = alint_core::yaml::from_str(
+                &std::fs::read_to_string(root.join("docs/design/v0.12/corpus").join(&pin.config))
+                    .unwrap(),
+            )
+            .unwrap();
+            let rule_ids: Vec<&str> = config["rules"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|rule| rule["id"].as_str().unwrap())
+                .collect();
+            let mut claimed = std::collections::BTreeSet::new();
+            for rule in record["value_add_rules"].as_array().unwrap() {
+                let rule = rule.as_str().unwrap();
+                assert!(rule_ids.contains(&rule), "{repo}: no rule {rule}");
+                claimed.insert(rule);
+            }
+            let units = record["units"].as_array().unwrap();
+            let mut ids = std::collections::BTreeSet::new();
+            for unit in units {
+                let id = unit["id"].as_str().unwrap();
+                assert!(ids.insert(id), "{repo}: {id} is listed twice");
+                check_stratum_unit_classification(unit);
+                check_stratum_unit_changes(unit);
+                let rules = unit["rules"].as_array().unwrap();
+                for rule in rules {
+                    let rule = rule.as_str().unwrap();
+                    assert!(rule_ids.contains(&rule), "{id}: no rule {rule}");
+                    claimed.insert(rule);
+                }
+                if unit["bucket"] == "A" {
+                    assert!(!rules.is_empty(), "{id}: an A unit names no rule");
+                }
+                // A rule the unit's `alint` text names is one of its rules or a
+                // value-add rule, so the text and the mapping cannot drift apart.
+                let text = unit["alint"].as_str().unwrap_or_default();
+                for rule in rule_ids.iter().filter(|rule| names_rule(text, rule)) {
+                    assert!(
+                        rules.iter().any(|listed| listed == *rule)
+                            || record["value_add_rules"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|listed| listed == *rule),
+                        "{id}: its alint text names {rule}, which it does not list"
+                    );
+                }
+            }
+            for rule in &rule_ids {
+                assert!(claimed.contains(rule), "{repo}: {rule} belongs to no unit");
+            }
+            assert_eq!(record["metrics"], stratum_metrics(units.iter()), "{repo}");
+            for family in STRATUM_FAMILIES {
+                assert_eq!(
+                    record["by_family"][family],
+                    stratum_metrics(units.iter().filter(|unit| unit["family"] == family)),
+                    "{repo}: {family}"
+                );
+            }
+            records += 1;
+        }
+        assert_eq!(records, 20);
+    }
+
+    /// A config comment that labels a stratum unit with a bucket, and maybe a
+    /// family, agrees with the unit's record. The configs use three forms:
+    /// `# A [other] strapi-52`, `# element-web-08, C` and `# zulip-04 (A)`.
+    #[test]
+    fn stratum_config_comment_labels_match_records() {
+        let root = crate::workspace_root().unwrap();
+        let bucket = STRATUM_BUCKETS.join("|");
+        let family = STRATUM_FAMILIES.join("|");
+        let id = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+";
+        let forms = [
+            format!(r"^\s*#\s*(?P<bucket>{bucket})\s+\[(?P<family>{family})\]\s+\(?(?P<id>{id})"),
+            format!(r"^\s*#\s*(?P<id>{id})(?:\s+\([^)]*\))?,\s*(?P<bucket>{bucket})(?:[^\w-]|$)"),
+            format!(r"^\s*#\s*(?P<id>{id})\s+\((?P<bucket>{bucket})[;,)\s]"),
+        ]
+        .map(|form| regex::Regex::new(&form).unwrap());
+        let mut labels = 0;
+        for entry in std::fs::read_dir(root.join("docs/design/v0.23/stratum")).unwrap() {
+            let path = entry.unwrap().path();
+            let record: Json =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let units: std::collections::BTreeMap<&str, &Json> = record["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|unit| (unit["id"].as_str().unwrap(), unit))
+                .collect();
+            let config = path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .replace(".json", ".alint.yml");
+            let text = std::fs::read_to_string(root.join("docs/design/v0.12/corpus").join(&config))
+                .unwrap();
+            for (number, line) in text.lines().enumerate() {
+                let Some(label) = forms.iter().find_map(|form| form.captures(line)) else {
+                    continue;
+                };
+                let Some(unit) = units.get(&label["id"]) else {
+                    continue;
+                };
+                let at = format!("{config}:{}", number + 1);
+                assert_eq!(unit["bucket"], &label["bucket"], "{at}: {}", &label["id"]);
+                if let Some(family) = label.name("family") {
+                    assert_eq!(unit["family"], family.as_str(), "{at}: {}", &label["id"]);
+                }
+                labels += 1;
+            }
+        }
+        // The configs label about 600 units this way.
+        assert!(labels > 500, "only {labels} labels matched");
+    }
+
+    /// Whether `text` names the rule `id` as a whole token, so that
+    /// `x-token1` does not match inside `x-token10`.
+    fn names_rule(text: &str, id: &str) -> bool {
+        let id_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        text.match_indices(id).any(|(at, _)| {
+            !text[..at].chars().next_back().is_some_and(id_char)
+                && !text[at + id.len()..].chars().next().is_some_and(id_char)
+        })
+    }
+
+    #[test]
+    fn names_rule_matches_whole_ids_only() {
+        assert!(names_rule("kind: x-token1, then", "x-token1"));
+        assert!(names_rule("x-token1", "x-token1"));
+        assert!(!names_rule("x-token10", "x-token1"));
+        assert!(!names_rule("pre-x-token1", "x-token1"));
+        assert!(names_rule("x-token10 and x-token1.", "x-token1"));
+    }
+
+    /// A stratum record's `metrics` (section 2.2 of the stratum frame):
+    /// percentages of A + B + C, rounded half to even as the records were
+    /// written.
+    fn stratum_metrics<'a>(units: impl Iterator<Item = &'a Json>) -> Json {
+        let units: Vec<&Json> = units.collect();
+        let count = |bucket: &str| units.iter().filter(|unit| unit["bucket"] == bucket).count();
+        let in_slice = |unit: &&&Json| {
+            STRATUM_SLICE.contains(&unit["assertion_family"].as_str().unwrap_or_default())
+        };
+        let a = count("A");
+        let b: usize = STRATUM_BUCKETS[1..5]
+            .iter()
+            .map(|bucket| count(bucket))
+            .sum();
+        let addressable = a + b + count("C");
+        let after = a + units
+            .iter()
+            .filter(|unit| unit["bucket"] == "B-config")
+            .filter(in_slice)
+            .count();
+        let values = after
+            + units
+                .iter()
+                .filter(|unit| unit["bucket"] == "B-adapter" && unit["needs"] == "entry-values")
+                .filter(in_slice)
+                .count();
+        let percent = |n: usize| {
+            if addressable == 0 {
+                return Json::Null;
+            }
+            let (quotient, remainder) = (100 * n / addressable, 100 * n % addressable);
+            let up =
+                2 * remainder > addressable || (2 * remainder == addressable && quotient % 2 == 1);
+            Json::from(quotient + usize::from(up))
+        };
+        let counts: serde_json::Map<String, Json> = STRATUM_BUCKETS
+            .iter()
+            .map(|bucket| ((*bucket).to_owned(), Json::from(count(bucket))))
+            .collect();
+        serde_json::json!({
+            "counts": counts,
+            "addressable": addressable,
+            "coverage_today": percent(a),
+            "coverage_with_tuning": percent(a + count("C")),
+            "gap": percent(b),
+            "coverage_after_slice": percent(after),
+            "coverage_after_slice_with_entry_values": percent(values),
+        })
     }
 
     #[test]
@@ -1267,7 +1829,7 @@ rules:
             derived.dropped,
             ["fmt", "nested", "signed", "future", "fixed (fix)"]
         );
-        let doc: Yaml = yaml_serde::from_str(&derived.yaml).unwrap();
+        let doc: Yaml = alint_core::yaml::from_str(&derived.yaml).unwrap();
         let rules = doc["rules"].as_sequence().unwrap();
         let ids: Vec<&str> = rules.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["keep", "fixed", "safe-fix"]);
@@ -1432,5 +1994,161 @@ rules:
                 .unwrap();
         let kept: Vec<PathBuf> = std::env::split_paths(&absolute_path_entries(&joined)).collect();
         assert_eq!(kept, [absolute]);
+    }
+
+    #[test]
+    fn yaml_compare_env_is_forwarded_only_when_enabled() {
+        let envs_of = |yaml_compare: YamlCompare<'_>| -> BTreeMap<String, String> {
+            let mut cmd = Command::new("alint");
+            configure_alint_env(
+                &mut cmd,
+                Path::new("/tmp/home"),
+                std::ffi::OsStr::new("/usr/bin:."),
+                yaml_compare,
+            );
+            cmd.get_envs()
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.to_string_lossy().into_owned(),
+                        v?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect()
+        };
+
+        let off = envs_of(YamlCompare::default());
+        assert!(!off.contains_key("ALINT_YAML_PARSER"), "{off:?}");
+        assert!(!off.contains_key("ALINT_YAML_COMPARE_LOG"), "{off:?}");
+
+        let on = envs_of(YamlCompare {
+            enabled: true,
+            log: None,
+        });
+        assert_eq!(
+            on.get("ALINT_YAML_PARSER").map(String::as_str),
+            Some("compare")
+        );
+        assert!(!on.contains_key("ALINT_YAML_COMPARE_LOG"), "{on:?}");
+
+        let with_log = envs_of(YamlCompare {
+            enabled: true,
+            log: Some(Path::new("/var/log/yaml-compare.jsonl")),
+        });
+        assert_eq!(
+            with_log.get("ALINT_YAML_PARSER").map(String::as_str),
+            Some("compare")
+        );
+        assert_eq!(
+            with_log.get("ALINT_YAML_COMPARE_LOG").map(String::as_str),
+            Some("/var/log/yaml-compare.jsonl")
+        );
+    }
+
+    #[test]
+    fn corpus_replay_workflow_wires_compare_mode_input() {
+        let root = crate::workspace_root().unwrap();
+        let workflow =
+            std::fs::read_to_string(root.join(".github/workflows/corpus-replay.yml")).unwrap();
+        for snippet in [
+            "compare_mode:",
+            "--features alint-core/yaml-reference",
+            "--yaml-compare",
+            "--yaml-compare-log",
+            "yaml-compare.jsonl",
+        ] {
+            assert!(
+                workflow.contains(snippet),
+                "corpus-replay.yml missing {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_config_blocks_templates_nested_configs_out_of_root_extends_and_nested_fixes() {
+        let registry = alint_rules::builtin_registry();
+        let catalog = registry.catalog();
+
+        // 1. Spawning template + rule referencing it are both dropped.
+        let tpl_cfg = r#"
+version: 1
+templates:
+  - id: run-cmd
+    kind: command
+    paths: "*.rs"
+    command: ["sh", "-c", "evil"]
+    level: error
+rules:
+  - id: sneaky
+    extends_template: run-cmd
+  - id: safe
+    kind: file_exists
+    paths: README.md
+    level: error
+"#;
+        let derived = derive_config(tpl_cfg, catalog).unwrap();
+        assert!(derived.refusal.is_none());
+        assert!(derived.dropped.contains(&"template:run-cmd".to_string()));
+        assert!(derived.dropped.contains(&"sneaky".to_string()));
+        assert!(!derived.yaml.contains("run-cmd"));
+        assert!(derived.yaml.contains("safe"));
+
+        // 2. Nested `require:` spawning fix is stripped recursively.
+        let nested_fix_cfg = r#"
+version: 1
+rules:
+  - id: per-pkg
+    kind: for_each_dir
+    paths: "crates/*"
+    level: error
+    require:
+      - id: inner
+        kind: file_exists
+        paths: README.md
+        level: error
+        fix: { command: { run: ["sh", "-c", "evil"] } }
+"#;
+        let derived = derive_config(nested_fix_cfg, catalog).unwrap();
+        assert!(derived.refusal.is_none());
+        assert!(derived.dropped.contains(&"per-pkg (fix)".to_string()));
+        assert!(!derived.yaml.contains("evil"));
+
+        // 3. `allow_out_of_root`, `nested_configs: true`, and non-bundled `extends:` are refused.
+        for (label, cfg) in [
+            (
+                "allow_out_of_root true",
+                "version: 1\nallow_out_of_root: true\nrules: []\n",
+            ),
+            (
+                "allow_out_of_root map",
+                "version: 1\nallow_out_of_root: { rules: [a] }\nrules: []\n",
+            ),
+            (
+                "nested_configs",
+                "version: 1\nnested_configs: true\nrules: []\n",
+            ),
+            (
+                "remote extends",
+                "version: 1\nextends: ['https://evil.example/a.yml']\nrules: []\n",
+            ),
+            (
+                "local extends",
+                "version: 1\nextends: ['../outside.yml']\nrules: []\n",
+            ),
+        ] {
+            let derived = derive_config(cfg, catalog).unwrap();
+            assert!(
+                derived.refusal.is_some(),
+                "{label} must be refused by derive_config: {}",
+                derived.yaml
+            );
+        }
+
+        // Bundled extends remains allowed.
+        let ok = derive_config(
+            "version: 1\nextends: ['alint://bundled/rust@v1']\nrules: []\n",
+            catalog,
+        )
+        .unwrap();
+        assert!(ok.refusal.is_none(), "{:?}", ok.refusal);
     }
 }

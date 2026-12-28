@@ -8,7 +8,7 @@ use alint_core::{Engine, WalkOptions, walk};
 use alint_output::{Format, sanitize_terminal as term};
 use anyhow::{Context, Result, bail};
 
-use super::config_cmd::{load_rules, render_env, report_pattern_hints};
+use super::config_cmd::{load_rules, render_env, report_pattern_hints, with_run_settings};
 use super::{Cli, reject_non_human_baseline_format, safe_write, tolerate_broken_pipe};
 
 /// Resolved `--changed` / `--base` state. `--base` implies
@@ -33,15 +33,12 @@ impl ChangedMode {
     /// didn't ask for `--changed`. Hard-errors when the user DID
     /// ask but git can't deliver — silently falling back to a
     /// full check would violate the user's intent.
-    pub(super) fn resolve(
-        &self,
-        root: &Path,
-    ) -> Result<Option<std::collections::HashSet<PathBuf>>> {
+    pub(super) fn resolve(&self, root: &Path) -> Result<Option<alint_core::git::ChangedSet>> {
         if !self.enabled {
             return Ok(None);
         }
         let set = if let Some(base) = self.base.as_deref() {
-            match alint_core::git::collect_changed_paths_checked(root, base) {
+            match alint_core::git::collect_changed_set_checked(root, base) {
                 Ok(Some(set)) => set,
                 Ok(None) => {
                     bail!(
@@ -60,7 +57,7 @@ impl ChangedMode {
                 }
             }
         } else {
-            alint_core::git::collect_changed_paths(root, None).ok_or_else(|| {
+            alint_core::git::collect_changed_set(root, None).ok_or_else(|| {
                 anyhow::anyhow!(
                     "--changed requires a git repository (and `git` on PATH); collecting \
                      staged, unstaged, and untracked paths failed at `{}`. Run without \
@@ -123,26 +120,9 @@ pub(super) fn require_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The baseline file's path relative to the lint `root`, as a walk-exclude
-/// pattern — so a broad-glob content rule can't lint alint's own committed
-/// JSON-Lines baseline artifact as a spurious "new" violation. Returns `None`
-/// when the baseline lives outside the lint root (then it isn't walked anyway)
-/// or doesn't exist yet (the missing-baseline error surfaces at load time).
-fn baseline_walk_exclude(root: &Path, baseline: &Path) -> Option<String> {
-    let root_abs = root.canonicalize().ok()?;
-    let base_abs = baseline.canonicalize().ok()?;
-    let rel = base_abs.strip_prefix(&root_abs).ok()?;
-    // Root-anchored (leading `/`): the walker turns this into an override
-    // `!/…` that matches ONLY the baseline at the repo root, never a same-named
-    // file in a subdirectory. Without the anchor a separator-less pattern
-    // matches at any depth, silently dropping a real violation in e.g.
-    // `sub/.alint-baseline.json`.
-    Some(format!("/{}", rel.to_string_lossy().replace('\\', "/")))
-}
-
-/// Append the [`baseline_walk_exclude`] pattern for `baseline` (when set) to
-/// `extra_ignores`, so `check` / `baseline` / `fix` all keep alint's own
-/// committed JSON-Lines artifact out of the walk. A broad-glob content rule
+/// Append the [`alint_core::baseline::walk_exclude`] pattern for `baseline`
+/// (when set) to `extra_ignores`, so `check` / `baseline` / `fix` all keep
+/// alint's own committed JSON-Lines artifact out of the walk. A broad-glob content rule
 /// (`**/*.json`, `line_max_width`, `no_trailing_whitespace`, …) would otherwise
 /// flag it — breaking the adopt-flow for `check`, making `baseline`
 /// regeneration see the artifact as fresh debt, and letting `fix` rewrite it.
@@ -152,12 +132,13 @@ pub(super) fn exclude_baseline_from_walk(
     baseline: Option<&Path>,
 ) {
     if let Some(bp) = baseline
-        && let Some(rel) = baseline_walk_exclude(root, bp)
+        && let Some(rel) = alint_core::baseline::walk_exclude(root, bp)
     {
         extra_ignores.push(rel);
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn cmd_check(
     path: &Path,
     changed: &ChangedMode,
@@ -165,6 +146,8 @@ pub(super) fn cmd_check(
     cli: &Cli,
 ) -> Result<ExitCode> {
     require_directory(path)?;
+    // Validate `--format` before loading config, walking the tree, or running rules.
+    let format: Format = cli.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
     let loaded = load_rules(path, cli)?;
     let root = loaded.root.clone();
     // Path-less findings are anchored on the config file in SARIF.
@@ -176,32 +159,41 @@ pub(super) fn cmd_check(
     // Resolved early (was below the walk) so the baseline file can be excluded
     // from the walk. The `--baseline` flag (used as given) overrides the key.
     let effective_baseline = cli.baseline.clone().or(config_baseline);
+    // A `baseline:` key is repository content: its file is read only inside
+    // the root. When the key came from the environment, mask its path
+    // structurally in errors even for short (<4-char) values.
+    let baseline_root = cli.baseline.is_none().then_some(root.as_path());
+    let redact_baseline = cli.baseline.is_none() && loaded.baseline_from_environment;
     let entries = apply_only_filter(loaded.entries, only)?;
     report_pattern_hints(&entries, &loaded.registry, &loaded.facts, cli);
     let rule_count = entries.len();
     let mut engine = Engine::from_entries(entries, loaded.registry)
         .with_facts(loaded.facts)
         .with_vars(loaded.vars)
+        .with_limits(&loaded.limits)?
         // `check --format sarif/agent/json --include-fixes` runs
         // `attach_proposed_edits`, which gates advertised fixes on the SAME
         // `fix_size_limit` as `fix`; without this it silently used the 1 MiB
         // default and advertised (or omitted) fixes `fix` would not (audit HIGH,
         // 2026-09-20). Inert for a plain `check` (no fix derivation runs).
-        .with_fix_size_limit(loaded.fix_size_limit);
-    if let Some(analysis_time) = cli.as_of {
-        engine = engine.with_analysis_time(analysis_time);
-    }
-    // When a baseline is active, make the engine baseline-aware so the
-    // `stage_fixes`-based proposed-edit derivation (for a fix-carrying format)
-    // advertises fixes ONLY for the live (new) findings, never grandfathered ones.
-    // Inert for `engine.run` (check uses no fix baseline), so a plain `check
-    // --baseline` is unaffected.
-    if let Some(bp) = &effective_baseline {
-        engine = engine.with_fix_baseline(load_baseline(bp)?);
-    }
+        .with_fix_size_limit(loaded.fix_size_limit)
+        // ...and the same configuration files a fix from `extends:` never writes.
+        .with_config_files(loaded.config_files.clone())
+        .with_environment_config_files(loaded.environment_config_files.clone());
+    engine = with_run_settings(engine, cli);
+    // Load the baseline once up front and reuse it for both fix staging (when
+    // proposing edits) and post-run suppression, avoiding double parsing and
+    // TOCTOU between the two phases.
+    let loaded_baseline = if let Some(bp) = &effective_baseline {
+        let bl = load_baseline(bp, baseline_root, redact_baseline)?;
+        engine = engine.with_fix_baseline(bl.clone());
+        Some(bl)
+    } else {
+        None
+    };
     let changed_active = match changed.resolve(&root)? {
         Some(set) => {
-            engine = engine.with_changed_paths(set);
+            engine = engine.with_changed_set(set);
             true
         }
         None => false,
@@ -215,26 +207,25 @@ pub(super) fn cmd_check(
     // Keep alint's own baseline artifact out of the walk (see the helper).
     let mut extra_ignores = loaded.extra_ignores;
     exclude_baseline_from_walk(&mut extra_ignores, &root, effective_baseline.as_deref());
-    let walk_opts = WalkOptions {
-        respect_gitignore: effective_gitignore,
-        extra_ignores,
-    };
+    let walk_opts = WalkOptions::default()
+        .with_respect_gitignore(effective_gitignore)
+        .with_extra_ignores(extra_ignores);
 
     let index = walk(&root, &walk_opts).context("walking repository")?;
+    crate::config_cmd::report_walk_warnings(&index);
     tracing::debug!(files = index.entries.len(), "walk complete");
 
     let report = engine.run(&root, &index).context("running rules")?;
 
-    let format: Format = cli.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-
     // Baseline suppression (when --baseline is in effect): grandfather
     // recorded violations, leaving only new ones to format + gate on.
     let mut strict_stale_fail = false;
-    let (mut report, baseline_marks) = if let Some(baseline_path) = &effective_baseline {
-        let baseline = load_baseline(baseline_path)?;
-        let mut reader = FileReader::new(&root);
+    // One read cache for every fingerprint below: the baseline's and the
+    // GitLab or SARIF output's.
+    let mut reader = FileReader::new(&root);
+    let (mut report, baseline_marks) = if let Some(baseline) = &loaded_baseline {
         let applied =
-            alint_core::baseline::apply(&report, &baseline, |rid, v| reader.fingerprint(rid, v));
+            alint_core::baseline::apply(&report, baseline, |rid, v| reader.fingerprint(rid, v));
         // Stale-entry detection is only valid on a FULL run. When `--changed`
         // or `--only` restricts what was evaluated, a baseline entry for an
         // out-of-scope file/rule legitimately "doesn't fire this run" but is
@@ -242,7 +233,7 @@ pub(super) fn cmd_check(
         // Reporting/failing on those red-lights the documented
         // `--changed --baseline --strict-baseline` PR-gate recipe.
         let scoped = changed_active || !only.is_empty();
-        report_baseline_summary(&applied, cli, !scoped);
+        report_baseline_summary(baseline, &applied, cli, !scoped);
         if cli.strict_baseline && !scoped && !applied.stale.is_empty() {
             strict_stale_fail = true;
         }
@@ -279,7 +270,7 @@ pub(super) fn cmd_check(
             // No baseline, but still emit the canonical `partialFingerprints` so
             // GitHub Code Scanning can correlate alerts across runs (these were
             // baseline-only before). Same fingerprints the GitLab path uses.
-            let fps = report_fingerprints(&report, &root);
+            let fps = report_fingerprints(&report, &mut reader);
             alint_output::write_sarif_for_config(&report, None, Some(&fps), &config_rel, &mut out)
         }
         (Format::Json, Some(marks)) => alint_output::write_json_with_baseline(
@@ -294,7 +285,7 @@ pub(super) fn cmd_check(
             // per-violation `violation_fingerprint` (file-content-aware, cached
             // reads), so a finding has ONE fingerprint across GitLab, SARIF, and
             // baseline mode.
-            let fps = report_fingerprints(&report, &root);
+            let fps = report_fingerprints(&report, &mut reader);
             alint_output::write_gitlab(&report, Some(&fps), &mut out)
         }
         _ => format.write_with_options(&report, &mut out, opts),
@@ -305,7 +296,7 @@ pub(super) fn cmd_check(
     // Human output keeps non-violation notes on stderr so stdout stays
     // byte-clean. Machine formats carry their own lossless or summary
     // projection.
-    if format == Format::Human {
+    if format == Format::Human && (!cli.quiet || cli.show_notes) {
         report_notes_to_stderr(&report, cli.show_notes);
     }
 
@@ -340,34 +331,25 @@ impl<'a> FileReader<'a> {
     }
 
     fn fingerprint(&mut self, rule_id: &str, v: &alint_core::Violation) -> String {
-        let bytes = match v.path.as_ref() {
-            Some(p) => self
-                .cache
-                .entry(p.to_path_buf())
-                .or_insert_with(|| {
-                    // Cap the fingerprint read (M3): a pathological >256 MiB
-                    // file must not OOM the fingerprint path. Over-cap → None →
-                    // the fingerprint degrades to its non-content identity
-                    // rather than reading unbounded bytes.
-                    let full = self.root.join(p);
-                    let size = std::fs::metadata(&full).map_or(0, |m| m.len());
-                    alint_core::read_capped_or_skip(&full, size)
-                })
-                .as_deref(),
-            None => None,
-        };
+        // Capped (M3): a pathological >256 MiB file must not OOM the
+        // fingerprint path; over the cap, the fingerprint degrades to its
+        // non-content identity rather than reading unbounded bytes.
+        let bytes = alint_core::baseline::fingerprint_content(self.root, v, &mut self.cache);
         alint_core::baseline::fingerprint(rule_id, v, bytes)
     }
 }
 
 /// The canonical per-violation `violation_fingerprint` for every violation in
 /// `report`, indexed `[result][violation]` to align with
-/// `report.results[i].violations[j]`. Reads each offending file once (cached,
-/// size-capped) for the content discriminator. Shared by the GitLab and the
+/// `report.results[i].violations[j]`. Reads each offending file at most once
+/// (size-capped) for the content discriminator, through `reader`'s cache, which
+/// the baseline's fingerprints share. Shared by the GitLab and the
 /// no-baseline SARIF output paths so a finding carries ONE identity across
 /// GitLab, SARIF, and baseline mode.
-fn report_fingerprints(report: &alint_core::Report, root: &Path) -> Vec<Vec<String>> {
-    let mut reader = FileReader::new(root);
+fn report_fingerprints(
+    report: &alint_core::Report,
+    reader: &mut FileReader<'_>,
+) -> Vec<Vec<String>> {
     report
         .results
         .iter()
@@ -420,15 +402,17 @@ fn build_baseline_marks(
 
 /// Load + parse a baseline file. A missing file or a parse / schema
 /// error is a hard error (exit 2), never a silent "suppress nothing".
-pub(super) fn load_baseline(path: &Path) -> Result<alint_core::baseline::Baseline> {
-    let text = std::fs::read_to_string(path).with_context(|| {
-        format!(
-            "reading baseline file {} (run `alint baseline` to create it)",
-            path.display()
-        )
-    })?;
-    alint_core::baseline::Baseline::load(&text)
-        .map_err(|e| anyhow::anyhow!("invalid baseline file {}: {e}", path.display()))
+/// Read the baseline file at `path` ([`alint_core::baseline::Baseline::load_file`]).
+/// `repository_root` is `Some` when the path comes from the repository (the
+/// `baseline:` key or the default name) rather than the user's own flag, and
+/// confines the read to it.
+pub(super) fn load_baseline(
+    path: &Path,
+    repository_root: Option<&Path>,
+    redact_path: bool,
+) -> Result<alint_core::baseline::Baseline> {
+    alint_core::baseline::Baseline::load_file_redacted(path, repository_root, redact_path)
+        .map_err(anyhow::Error::msg)
 }
 
 /// Stderr summary for a baseline-applied run: the suppressed count (or
@@ -436,6 +420,7 @@ pub(super) fn load_baseline(path: &Path) -> Result<alint_core::baseline::Baselin
 /// `report_stale` is false on a scoped (`--changed`/`--only`) run, where
 /// out-of-scope entries can't be judged stale (see `cmd_check`).
 fn report_baseline_summary(
+    baseline: &alint_core::baseline::Baseline,
     applied: &alint_core::baseline::AppliedBaseline,
     cli: &Cli,
     report_stale: bool,
@@ -475,6 +460,15 @@ fn report_baseline_summary(
                 ""
             }
         );
+        if baseline.has_unmatched_pre_022_hidden_path_entries(applied)
+            && let Some(version) = baseline.alint_version.as_deref()
+        {
+            eprintln!(
+                "alint: hint: baseline was written by alint {} (before 0.22); hidden-path \
+                 fingerprints changed in 0.22/0.23, run `alint baseline --accept-new` to regenerate it",
+                term(version)
+            );
+        }
     }
 }
 
@@ -517,26 +511,32 @@ pub(super) fn cmd_baseline(
     // A repo-derived baseline path (the `baseline:` key or the default) is
     // confined to the repository; an explicit `--output` is not. Neither may
     // be a symlink. Checked up front so a bad target fails before the run.
-    safe_write::check_output(&root, &out_path, output.is_some(), "baseline")?;
+    let redact_baseline = output.is_none() && loaded.baseline_from_environment;
+    safe_write::check_output_redacted(
+        &root,
+        &out_path,
+        output.is_some(),
+        "baseline",
+        redact_baseline,
+    )?;
 
     report_pattern_hints(&loaded.entries, &loaded.registry, &loaded.facts, cli);
     let mut engine = Engine::from_entries(loaded.entries, loaded.registry)
         .with_facts(loaded.facts)
-        .with_vars(loaded.vars);
-    if let Some(analysis_time) = cli.as_of {
-        engine = engine.with_analysis_time(analysis_time);
-    }
+        .with_vars(loaded.vars)
+        .with_limits(&loaded.limits)?;
+    engine = with_run_settings(engine, cli);
     let mut extra_ignores = loaded.extra_ignores;
     exclude_baseline_from_walk(&mut extra_ignores, &root, Some(&out_path));
-    let walk_opts = WalkOptions {
-        respect_gitignore: if cli.no_gitignore {
+    let walk_opts = WalkOptions::default()
+        .with_respect_gitignore(if cli.no_gitignore {
             false
         } else {
             loaded.respect_gitignore
-        },
-        extra_ignores,
-    };
+        })
+        .with_extra_ignores(extra_ignores);
     let index = walk(&root, &walk_opts).context("walking repository")?;
+    crate::config_cmd::report_walk_warnings(&index);
     let report = engine.run(&root, &index).context("running rules")?;
     if report.total_analysis_failures() > 0 {
         let count = report.total_analysis_failures();
@@ -548,7 +548,7 @@ pub(super) fn cmd_baseline(
             for failure in &result.analysis_failures {
                 let location = failure.report_path().map_or_else(
                     || "<repo>".to_string(),
-                    |path| match failure.line {
+                    |path| match failure.report_line() {
                         Some(line) => format!("{}:{line}", path.display()),
                         None => path.display().to_string(),
                     },
@@ -570,14 +570,12 @@ pub(super) fn cmd_baseline(
     let mut items: Vec<FingerprintedViolation> = Vec::new();
     for result in &report.results {
         for v in &result.violations {
-            items.push(FingerprintedViolation {
-                rule_id: result.rule_id.to_string(),
-                path: v
-                    .report_path()
-                    .map(|p| p.to_string_lossy().replace('\\', "/")),
-                fingerprint: reader.fingerprint(&result.rule_id, v),
-                message: Some(v.message.to_string()),
-            });
+            let fp = reader.fingerprint(&result.rule_id, v);
+            items.push(FingerprintedViolation::from_violation(
+                result.rule_id.as_ref(),
+                v,
+                fp,
+            ));
         }
     }
     let new_baseline =
@@ -586,52 +584,69 @@ pub(super) fn cmd_baseline(
     // Regeneration guard: refuse to grandfather NEW debt without
     // --accept-new. Pruning stale entries is always allowed.
     if out_path.exists() && !accept_new {
-        use std::collections::HashMap;
-        let existing = load_baseline(&out_path)?;
+        let existing = load_baseline(
+            &out_path,
+            output.is_none().then_some(root.as_path()),
+            redact_baseline,
+        )?;
         // Compare by OCCURRENCE, not just fingerprint identity: a higher count
         // on an already-baselined finding is fresh debt too, and must not slip
-        // in silently. Both baselines are dup-free (load + from_fingerprints
-        // dedup), so each fingerprint maps to exactly one count.
-        let old_counts: HashMap<&str, u32> = existing
-            .entries
+        // in silently. Applying the existing file counts exactly that.
+        let applied =
+            alint_core::baseline::apply(&report, &existing, |rid, v| reader.fingerprint(rid, v));
+        let added: u64 = applied
+            .live
+            .results
             .iter()
-            .map(|e| (e.fingerprint.as_str(), e.count))
-            .collect();
-        let new_counts: HashMap<&str, u32> = new_baseline
-            .entries
-            .iter()
-            .map(|e| (e.fingerprint.as_str(), e.count))
-            .collect();
-        let added: u64 = new_counts
-            .iter()
-            .map(|(fp, &c)| u64::from(c.saturating_sub(old_counts.get(fp).copied().unwrap_or(0))))
+            .map(|r| r.violations.len() as u64)
             .sum();
-        let removed: u64 = old_counts
-            .iter()
-            .map(|(fp, &c)| u64::from(c.saturating_sub(new_counts.get(fp).copied().unwrap_or(0))))
-            .sum();
+        let removed: u64 = applied.stale.iter().map(|e| u64::from(e.count)).sum();
         if added > 0 {
+            let shown_out = if redact_baseline {
+                std::borrow::Cow::Borrowed(alint_core::CONFIGURATION_MASK)
+            } else {
+                std::borrow::Cow::Owned(
+                    crate::redact_environment_values(&out_path.display().to_string()).into_owned(),
+                )
+            };
+            let pre_022_note = if existing.has_unmatched_pre_022_hidden_path_entries(&applied)
+                && let Some(version) = existing.alint_version.as_deref()
+            {
+                format!(
+                    " (this baseline was written by alint {version}, before 0.22; hidden-path \
+                     fingerprints changed in 0.22/0.23)"
+                )
+            } else {
+                String::new()
+            };
             bail!(
-                "regenerating {} would grandfather {added} new violation(s) (+{added} / -{removed}); \
-                 fix them, or pass --accept-new to accept them into the baseline",
-                out_path.display()
+                "regenerating {shown_out} would grandfather {added} new violation(s) (+{added} / -{removed}){pre_022_note}; \
+                 fix them, or pass --accept-new to accept them into the baseline"
             );
         }
     }
 
-    safe_write::write_output(
+    safe_write::write_output_redacted(
         &root,
         &out_path,
         new_baseline.to_jsonl().as_bytes(),
         output.is_some(),
         "baseline",
+        redact_baseline,
     )?;
     if !cli.quiet {
         let n = new_baseline.entries.len();
         let total = new_baseline.total();
+        let shown_out = if redact_baseline {
+            alint_core::CONFIGURATION_MASK.to_owned()
+        } else {
+            term(&crate::redact_environment_values(
+                &out_path.display().to_string(),
+            ))
+            .into_owned()
+        };
         eprintln!(
-            "alint: wrote {} ({n} entr{}, {total} occurrence{})",
-            term(&out_path.display().to_string()),
+            "alint: wrote {shown_out} ({n} entr{}, {total} occurrence{})",
             if n == 1 { "y" } else { "ies" },
             if total == 1 { "" } else { "s" },
         );
@@ -676,7 +691,7 @@ pub(super) fn write_report_notes(
                     w,
                     "  {label}: {}: {}",
                     term(&p.display().to_string()),
-                    term(&note.message)
+                    term(note.message_after_path(p))
                 )?,
                 None => writeln!(w, "  {label}: {}", term(&note.message))?,
             }

@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/asamarts/alint"
 readme = "../../README.md"
 authors.workspace = true
 autotests = false
@@ -22,11 +21,12 @@ autotests = false
 name = "it"
 path = "tests/main.rs"
 
-[features]
-# R4 differential shadow: runs the IR-backed cross_file equals evaluator next
-# to the authoritative one. Test-only; enabled from alint-e2e and corpus replay.
-# Release and bench feature trees must never contain it.
-shadow-ir = []
+# The one exception: this test installs a counting global allocator, which in
+# `it` would count every other test's allocations. It measures the heap
+# `key_parity` takes on deep, wide files against what their decodes hold.
+[[test]]
+name = "key_parity_memory"
+path = "tests/alloc/key_parity_memory.rs"
 
 [dependencies]
 alint-core.workspace = true
@@ -35,22 +35,19 @@ serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
 globset.workspace = true
-content_inspector.workspace = true
 pulldown-cmark.workspace = true
 unicode-general-category.workspace = true
 spdx.workspace = true
 sha2.workspace = true
 serde_json_path.workspace = true
 toml.workspace = true
-roxmltree.workspace = true
 jsonschema.workspace = true
 memchr.workspace = true
-saphyr-parser.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
-yaml_serde.workspace = true
+cap.workspace = true
 
 [lints]
 workspace = true

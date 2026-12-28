@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "format": "agents-md",
+  "section_title": "Lint rules enforced by alint",
+  "generated_at": "[..]",
+  "directives": [
+    {
+      "rule_id": "has-readme",
+      "severity": "error",
+      "directive": "Every repository has a README.md.",
+      "policy_url": null
+    }
+  ],
+  "sources": [
+    {
+      "aliases": [
+        {
+          "alias": "deps",
+          "in": 1
+        }
+      ],
+      "path": "deps.yml"
+    },
+    {
+      "aliases": [],
+      "path": ".alint.yml"
+    }
+  ],
+  "selectors": [
+    {
+      "name": "manifests",
+      "source": 0
+    },
+    {
+      "name": "docs",
+      "source": 1
+    }
+  ],
+  "relations": [
+    {
+      "name": "ranges",
+      "source": 0
+    },
+    {
+      "name": "titles",
+      "source": 1
+    },
+    {
+      "name": "pinned",
+      "source": 1
+    }
+  ]
+}

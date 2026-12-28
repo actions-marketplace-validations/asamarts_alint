@@ -295,7 +295,7 @@ fn render_crate_graph(crates: &[Crate]) -> String {
         &mut out,
         "(The diagram renders interactively on alint.org. GitHub strips the web component; \
          the same view is a static Mermaid flowchart in \
-         [DIAGRAMS.md](https://github.com/asamarts/alint/blob/main/docs/design/architecture/DIAGRAMS.md).)"
+         [DIAGRAMS.md](https://github.com/zeropier/alint/blob/main/docs/design/architecture/DIAGRAMS.md).)"
     );
     let _ = writeln!(&mut out);
 

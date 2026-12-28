@@ -42,7 +42,21 @@ struct SelectedTest {
 }
 
 pub(crate) fn run(options: &RunOptions<'_>, cli: &Cli) -> Result<ExitCode> {
-    reject_incompatible_globals(cli)?;
+    reject_incompatible_globals(cli, options.allow_spawn, options.allow_host_keyring)?;
+    // Validate `--format` BEFORE discovering/running tests or committing
+    // `--update-snapshots` writes (global `--format` before `test` bypasses
+    // clap's subcommand `PossibleValuesParser`).
+    let format = match alint_output::Format::parse_for(
+        options.format,
+        &[alint_output::Format::Human, alint_output::Format::Json],
+    ) {
+        Ok(Ok(fmt)) => fmt,
+        Ok(Err(_)) => bail!(
+            "`alint test` supports only `--format human` or `--format json` (got {:?})",
+            options.format
+        ),
+        Err(msg) => bail!("{msg}"),
+    };
     let current = std::env::current_dir()?;
     let current = current.canonicalize()?;
     let discovered = match discover(options.paths, &current) {
@@ -50,14 +64,14 @@ pub(crate) fn run(options: &RunOptions<'_>, cli: &Cli) -> Result<ExitCode> {
         Err(issues) => {
             render_report(
                 &PolicyTestReport::with_issues(0, Vec::new(), issues),
-                options.format,
+                format,
             )?;
             return Ok(ExitCode::from(2));
         }
     };
     if discovered.is_empty() {
         let source = if options.paths.is_empty() {
-            "alint-tests"
+            alint_core::POLICY_TEST_DIRECTORY
         } else {
             "the requested paths"
         };
@@ -70,7 +84,7 @@ pub(crate) fn run(options: &RunOptions<'_>, cli: &Cli) -> Result<ExitCode> {
                     format!("no policy-test YAML documents found below {source}"),
                 )],
             ),
-            options.format,
+            format,
         )?;
         return Ok(ExitCode::from(2));
     }
@@ -85,7 +99,11 @@ pub(crate) fn run(options: &RunOptions<'_>, cli: &Cli) -> Result<ExitCode> {
                 test,
                 snapshot_target: None,
             }),
-            Err(record) => invalid.push(*record),
+            Err((record, tags)) => {
+                if invalid_selected(&record, tags.as_deref(), options.tags, options.filter) {
+                    invalid.push(*record);
+                }
+            }
         }
     }
 
@@ -100,7 +118,7 @@ pub(crate) fn run(options: &RunOptions<'_>, cli: &Cli) -> Result<ExitCode> {
                     "policy-test filters selected no documents",
                 )],
             ),
-            options.format,
+            format,
         )?;
         return Ok(ExitCode::from(2));
     }
@@ -116,22 +134,23 @@ pub(crate) fn run(options: &RunOptions<'_>, cli: &Cli) -> Result<ExitCode> {
         allow_spawn: options.allow_spawn,
         allow_host_keyring: options.allow_host_keyring,
         update_snapshots: options.update_snapshots,
-    });
+    })
+    .with_registry(cli.registry());
     let mut operational_issues = Vec::new();
     collect_preflight_issues(&mut parsed, &runner, &mut invalid, &mut operational_issues);
     if let Some(exit) =
-        render_preflight_failures(invalid, operational_issues, selected_count, options.format)?
+        render_preflight_failures(invalid, operational_issues, selected_count, format)?
     {
         return Ok(exit);
     }
-    execute_selected(&parsed, &runner, options, selected_count)
+    execute_selected(&parsed, &runner, options, format, selected_count)
 }
 
 fn render_preflight_failures(
     mut invalid: Vec<PolicyTestRecord>,
     operational_issues: Vec<PolicyTestIssue>,
     selected_count: usize,
-    format: &str,
+    format: alint_output::Format,
 ) -> Result<Option<ExitCode>> {
     if invalid.is_empty() && operational_issues.is_empty() {
         return Ok(None);
@@ -173,7 +192,12 @@ fn collect_preflight_issues(
     let mut issues: Vec<Vec<PolicyTestIssue>> = (0..candidates.len()).map(|_| Vec::new()).collect();
     preflight_snapshot_targets(candidates, &mut issues);
     for (index, candidate) in candidates.iter().enumerate() {
-        if let Err(error) = runner.preflight(&candidate.test, &candidate.path) {
+        let preflight = runner.preflight(&candidate.test, &candidate.path);
+        // Once a run, naming the first test whose config is experimental.
+        if let Some(version) = runner.experimental_config_version() {
+            crate::config_cmd::warn_if_experimental_version(version, Path::new(&candidate.source));
+        }
+        if let Err(error) = preflight {
             if runner_error_is_operational(&error) {
                 operational_issues.extend(runner_issues(&error, &candidate.path).into_iter().map(
                     |mut issue| {
@@ -201,6 +225,7 @@ fn execute_selected(
     candidates: &[SelectedTest],
     runner: &Runner,
     options: &RunOptions<'_>,
+    format: alint_output::Format,
     selected_count: usize,
 ) -> Result<ExitCode> {
     let mut runs = Vec::with_capacity(selected_count);
@@ -238,7 +263,7 @@ fn execute_selected(
                     ));
                 }
                 let report = PolicyTestReport::with_issues(selected_count, records, report_issues);
-                render_report(&report, options.format)?;
+                render_report(&report, format)?;
                 return Ok(ExitCode::from(if operational { 3 } else { 2 }));
             }
         }
@@ -267,7 +292,7 @@ fn execute_selected(
                         ),
                     )],
                 );
-                render_report(&report, options.format)?;
+                render_report(&report, format)?;
                 return Ok(ExitCode::from(3));
             }
         }
@@ -278,7 +303,7 @@ fn execute_selected(
         executed_records(candidates, &runs),
         Vec::new(),
     );
-    render_report(&report, options.format)?;
+    render_report(&report, format)?;
     Ok(if failed {
         ExitCode::from(1)
     } else {
@@ -286,7 +311,23 @@ fn execute_selected(
     })
 }
 
-fn reject_incompatible_globals(cli: &Cli) -> Result<()> {
+fn reject_incompatible_globals(
+    cli: &Cli,
+    allow_spawn: bool,
+    allow_host_keyring: bool,
+) -> Result<()> {
+    // Policy tests refuse spawning unless a test declares it and
+    // `--allow-spawn` grants it; `--no-spawn` / `--untrusted` keeps that
+    // refusal, and likewise refuses `--allow-host-keyring` (which exposes
+    // host `HOME`/`GNUPGHOME` to `git verify-commit` / `gpg`).
+    if let Some(flag) = cli.process_refusal() {
+        if allow_spawn {
+            bail!("`{flag}` and `--allow-spawn` contradict each other; drop one");
+        }
+        if allow_host_keyring {
+            bail!("`{flag}` and `--allow-host-keyring` contradict each other; drop one");
+        }
+    }
     let incompatible = if !cli.config.is_empty() {
         Some("--config")
     } else if cli.no_gitignore {
@@ -324,7 +365,7 @@ fn discover(
 ) -> Result<Vec<DiscoveredTest>, Vec<PolicyTestIssue>> {
     let defaults;
     let roots = if paths.is_empty() {
-        defaults = vec![current.join("alint-tests")];
+        defaults = vec![current.join(alint_core::POLICY_TEST_DIRECTORY)];
         defaults.as_slice()
     } else {
         paths
@@ -391,10 +432,18 @@ fn collect_path(
                     let yaml = if explicit {
                         None
                     } else {
-                        match std::fs::read_to_string(&canonical) {
+                        match read_policy_test_yaml(&canonical) {
                             Ok(yaml) if has_policy_test_discriminator(&yaml) => Some(yaml),
                             Ok(_) => return,
-                            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return,
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::InvalidData
+                                        | std::io::ErrorKind::FileTooLarge
+                                ) =>
+                            {
+                                return;
+                            }
                             Err(error) => {
                                 issues.push(path_issue(
                                     "discovery_io",
@@ -466,38 +515,80 @@ fn path_issue(code: &str, path: &Path, detail: &str) -> PolicyTestIssue {
     PolicyTestIssue::new(code, format!("{}: {detail}", path.display()))
 }
 
-fn parse_test(source: &DiscoveredTest) -> Result<PolicyTest, Box<PolicyTestRecord>> {
+fn read_policy_test_yaml(path: &Path) -> std::io::Result<String> {
+    let bytes = alint_core::bounded_file::read_regular_capped(
+        path,
+        alint_core::MAX_STRUCTURED_BYTES as u64,
+    )?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+fn parse_test(
+    source: &DiscoveredTest,
+) -> Result<PolicyTest, (Box<PolicyTestRecord>, Option<Vec<String>>)> {
     let owned;
     let yaml = if let Some(yaml) = source.yaml.as_deref() {
         yaml
     } else {
-        owned = std::fs::read_to_string(&source.path).map_err(|error| {
-            Box::new(PolicyTestRecord::invalid(
-                source.source.clone(),
+        owned = read_policy_test_yaml(&source.path).map_err(|error| {
+            (
+                Box::new(PolicyTestRecord::invalid(
+                    source.source.clone(),
+                    None,
+                    vec![PolicyTestIssue::new("read_error", error.to_string())],
+                )),
                 None,
-                vec![PolicyTestIssue::new("read_error", error.to_string())],
-            ))
+            )
         })?;
         &owned
     };
     let test = PolicyTest::from_yaml(yaml).map_err(|error| {
-        Box::new(PolicyTestRecord::invalid(
-            source.source.clone(),
+        (
+            Box::new(PolicyTestRecord::invalid(
+                source.source.clone(),
+                None,
+                vec![PolicyTestIssue::new("parse_error", error.to_string())],
+            )),
             None,
-            vec![PolicyTestIssue::new("parse_error", error.to_string())],
-        ))
+        )
     })?;
     if let Err(diagnostics) = test.validate() {
-        return Err(Box::new(PolicyTestRecord::invalid(
-            source.source.clone(),
-            Some(&test),
-            diagnostics
-                .iter()
-                .map(PolicyTestIssue::from_diagnostic)
-                .collect(),
-        )));
+        let tags = test.tags.clone();
+        return Err((
+            Box::new(PolicyTestRecord::invalid(
+                source.source.clone(),
+                Some(&test),
+                diagnostics
+                    .iter()
+                    .map(PolicyTestIssue::from_diagnostic)
+                    .collect(),
+            )),
+            Some(tags),
+        ));
     }
     Ok(test)
+}
+
+fn invalid_selected(
+    record: &PolicyTestRecord,
+    parsed_tags: Option<&[String]>,
+    tags: &[String],
+    filter: Option<&str>,
+) -> bool {
+    let tag_ok = if tags.is_empty() {
+        true
+    } else if let Some(parsed_tags) = parsed_tags {
+        tags.iter()
+            .all(|tag| parsed_tags.iter().any(|candidate| candidate == tag))
+    } else {
+        // An unparseable test could not declare any tags; skip it when `--tag`
+        // narrows selection to tagged tests.
+        false
+    };
+    let filter_ok =
+        filter.is_none_or(|filter| record.source.contains(filter) || record.name.contains(filter));
+    tag_ok && filter_ok
 }
 
 fn selected(candidate: &SelectedTest, tags: &[String], filter: Option<&str>) -> bool {
@@ -574,14 +665,26 @@ fn runner_error_is_operational(error: &RunnerError) -> bool {
 }
 
 fn safe_runner_error(error: &RunnerError, source: &Path) -> String {
-    let text = error.to_string();
-    let temp = std::env::temp_dir();
-    let without_temp = text.replace(temp.to_string_lossy().as_ref(), "<temporary-directory>");
     let package = source.parent().unwrap_or_else(|| Path::new("."));
-    if package.parent().is_none() {
-        return without_temp;
+    redact_runner_paths(&error.to_string(), &std::env::temp_dir(), package)
+}
+
+// Longest path first: when one root contains the other, as a checkout
+// under `TMPDIR` does, the shorter root would otherwise break up the
+// longer one before its own marker could replace it.
+fn redact_runner_paths(text: &str, temp: &Path, package: &Path) -> String {
+    let mut replacements = Vec::new();
+    if package.parent().is_some() {
+        replacements.push((package.to_string_lossy(), "<policy-test-package>"));
     }
-    without_temp.replace(package.to_string_lossy().as_ref(), "<policy-test-package>")
+    replacements.push((temp.to_string_lossy(), "<temporary-directory>"));
+    replacements.retain(|(path, _)| !path.is_empty());
+    replacements.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+    let mut redacted = text.to_string();
+    for (path, marker) in replacements {
+        redacted = redacted.replace(path.as_ref(), marker);
+    }
+    redacted
 }
 
 fn executed_records(
@@ -597,15 +700,18 @@ fn executed_records(
         .collect()
 }
 
-fn render_report(report: &PolicyTestReport, format: &str) -> Result<()> {
+fn render_report(report: &PolicyTestReport, format: alint_output::Format) -> Result<()> {
     match format {
-        "json" => {
+        alint_output::Format::Json => {
             let rendered = serde_json::to_string_pretty(report)?;
             crate::print_stdout_line(&rendered)
         }
-        "human" => crate::print_stdout_line(&render_human(report)),
+        alint_output::Format::Human => crate::print_stdout_line(&render_human(report)),
         other => {
-            bail!("`alint test` supports only `--format human` or `--format json` (got {other:?})")
+            bail!(
+                "`alint test` supports only `--format human` or `--format json` (got {:?})",
+                other.as_str()
+            )
         }
     }
 }
@@ -749,5 +855,62 @@ mod tests {
         assert!(!rendered.contains(std::env::temp_dir().to_string_lossy().as_ref()));
         assert!(rendered.contains("<policy-test-package>"));
         assert!(rendered.contains("<temporary-directory>"));
+    }
+
+    #[test]
+    fn runner_error_redaction_keeps_both_markers_when_roots_overlap() {
+        let scratch = Path::new("/scratch");
+        let checkout = scratch.join("checkout").join("policies");
+        let home_tmp = Path::new("/home").join("me").join("tmp").join("policies");
+        // A package under the temporary directory (#494), the reverse, and a
+        // temporary directory that occurs inside an unrelated package path.
+        for (temp, package) in [
+            (scratch, checkout.as_path()),
+            (checkout.as_path(), scratch),
+            (Path::new("/tmp"), home_tmp.as_path()),
+        ] {
+            let text = format!(
+                "package={} temp={}",
+                package.join("config.yml").display(),
+                temp.join("runner").display()
+            );
+            let rendered = redact_runner_paths(&text, temp, package);
+            assert!(
+                rendered.contains("package=<policy-test-package>"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("temp=<temporary-directory>"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("scratch"), "{rendered}");
+            assert!(!rendered.contains("home"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn runner_error_redaction_ignores_an_empty_temporary_directory() {
+        let package = Path::new("/work").join("policies");
+        let text = format!("package={}", package.join("config.yml").display());
+        let rendered = redact_runner_paths(&text, Path::new(""), &package);
+        assert!(!rendered.contains("<temporary-directory>"), "{rendered}");
+        assert!(
+            rendered.starts_with("package=<policy-test-package>"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn untrusted_and_no_spawn_refuse_allow_host_keyring() {
+        use clap::Parser as _;
+        for flag in ["--untrusted", "--no-spawn"] {
+            let cli = Cli::try_parse_from(["alint", flag, "test"]).unwrap();
+            let err = reject_incompatible_globals(&cli, false, true).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(flag) && msg.contains("--allow-host-keyring"),
+                "{flag}: unexpected error {msg}"
+            );
+        }
     }
 }

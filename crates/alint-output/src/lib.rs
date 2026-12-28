@@ -9,6 +9,7 @@ mod human;
 mod json;
 mod junit;
 mod markdown;
+mod occurrence;
 mod sanitize;
 mod sarif;
 pub mod style;
@@ -24,14 +25,23 @@ use alint_core::{FixReport, ProposedEdit, Report, Violation};
 /// the platform separator is rewritten -- on Unix `\` is a legal file-name
 /// character and is kept.
 pub(crate) fn slash_path(path: &std::path::Path) -> String {
-    normalize_separators(&path.to_string_lossy(), std::path::MAIN_SEPARATOR)
+    slash_path_cow(path).into_owned()
 }
 
-fn normalize_separators(s: &str, separator: char) -> String {
-    if separator == '/' {
-        s.to_string()
+/// Borrowed variant of [`slash_path`] avoiding allocation on `/` platforms for
+/// valid UTF-8 paths.
+pub(crate) fn slash_path_cow(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    normalize_separators_cow(path.to_string_lossy(), std::path::MAIN_SEPARATOR)
+}
+
+fn normalize_separators_cow(
+    raw: std::borrow::Cow<'_, str>,
+    separator: char,
+) -> std::borrow::Cow<'_, str> {
+    if separator == '/' || !raw.contains(separator) {
+        raw
     } else {
-        s.replace(separator, "/")
+        std::borrow::Cow::Owned(raw.replace(separator, "/"))
     }
 }
 /// Return edits only when every target path has an exact JSON string
@@ -57,12 +67,23 @@ pub(crate) fn note_summary(count: usize) -> String {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+    use std::borrow::Cow;
 
     #[test]
     fn windows_separators_become_slashes() {
-        assert_eq!(normalize_separators("src\\a\\b.rs", '\\'), "src/a/b.rs");
-        // On a `/` platform a backslash is part of the file name.
-        assert_eq!(normalize_separators("odd\\name.rs", '/'), "odd\\name.rs");
+        let converted = normalize_separators_cow(Cow::Borrowed("src\\a\\b.rs"), '\\');
+        assert_eq!(converted.as_ref(), "src/a/b.rs");
+        assert!(matches!(converted, Cow::Owned(_)));
+
+        // Already normalized on Windows stays borrowed with zero allocation.
+        let already = normalize_separators_cow(Cow::Borrowed("src/a/b.rs"), '\\');
+        assert_eq!(already.as_ref(), "src/a/b.rs");
+        assert!(matches!(already, Cow::Borrowed(_)));
+
+        // On a `/` platform a backslash is part of the file name and stays borrowed.
+        let unix = normalize_separators_cow(Cow::Borrowed("odd\\name.rs"), '/');
+        assert_eq!(unix.as_ref(), "odd\\name.rs");
+        assert!(matches!(unix, Cow::Borrowed(_)));
     }
 
     #[cfg(windows)]
@@ -135,10 +156,53 @@ pub enum Format {
     Agent,
 }
 
-impl FromStr for Format {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
+impl Format {
+    /// Every supported output format in canonical CLI display order.
+    /// Single source of truth for error messages and format allowlists (#597).
+    pub const ALL: &'static [Self] = &[
+        Self::Human,
+        Self::Json,
+        Self::Sarif,
+        Self::Github,
+        Self::Markdown,
+        Self::Junit,
+        Self::Gitlab,
+        Self::Agent,
+    ];
+
+    /// Canonical CLI flag name for this format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Json => "json",
+            Self::Sarif => "sarif",
+            Self::Github => "github",
+            Self::Markdown => "markdown",
+            Self::Junit => "junit",
+            Self::Gitlab => "gitlab",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// Format a comma-separated list of valid format names for diagnostics.
+    #[must_use]
+    pub fn list_names(formats: &[Self]) -> String {
+        formats
+            .iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Parse `raw` as a format, reporting only `allowed` in the unknown-format
+    /// error so format-limited subcommands never advertise unsupported formats.
+    /// Returns `Ok(Ok(fmt))` if `raw` parses and is in `allowed`,
+    /// `Ok(Err(fmt))` if `raw` is a known format outside `allowed`, and
+    /// `Err(msg)` if `raw` is unknown.
+    #[doc(hidden)]
+    pub fn parse_for(raw: &str, allowed: &[Self]) -> Result<Result<Self, Self>, String> {
+        let parsed = match raw.to_ascii_lowercase().as_str() {
             "human" | "pretty" | "text" => Ok(Self::Human),
             "json" => Ok(Self::Json),
             "sarif" => Ok(Self::Sarif),
@@ -147,8 +211,74 @@ impl FromStr for Format {
             "junit" | "junit-xml" => Ok(Self::Junit),
             "gitlab" | "gitlab-codequality" | "code-quality" => Ok(Self::Gitlab),
             "agent" | "agentic" | "ai" => Ok(Self::Agent),
-            other => Err(format!("unknown output format: {other}")),
+            _ => {
+                let shown = if raw.is_empty() || raw.trim() != raw {
+                    format!("{raw:?}")
+                } else {
+                    raw.to_string()
+                };
+                Err(format!(
+                    "unknown output format: {shown} (valid formats: {})",
+                    Self::list_names(allowed)
+                ))
+            }
+        }?;
+        if allowed.contains(&parsed) {
+            Ok(Ok(parsed))
+        } else {
+            Ok(Err(parsed))
         }
+    }
+}
+
+impl FromStr for Format {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_for(s, Self::ALL).map(|res| res.expect("all formats are in Format::ALL"))
+    }
+}
+
+#[cfg(test)]
+mod format_parse_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_format_lists_valid_formats() {
+        let err = "bogus".parse::<Format>().unwrap_err();
+        assert!(err.contains("unknown output format: bogus"), "{err}");
+        for valid in Format::ALL {
+            assert!(
+                err.contains(valid.as_str()),
+                "missing `{}` in: {err}",
+                valid.as_str()
+            );
+        }
+
+        // Original case is preserved; empty/whitespace values are quoted cleanly.
+        let upper = "BOGUS".parse::<Format>().unwrap_err();
+        assert!(upper.contains("unknown output format: BOGUS"), "{upper}");
+        let empty = "".parse::<Format>().unwrap_err();
+        assert!(empty.contains("unknown output format: \"\""), "{empty}");
+        let padded = " json ".parse::<Format>().unwrap_err();
+        assert!(
+            padded.contains("unknown output format: \" json \""),
+            "{padded}"
+        );
+
+        // Format-limited subcommands only advertise their supported formats.
+        let limited = Format::parse_for("bogus", &[Format::Human, Format::Json]).unwrap_err();
+        assert_eq!(
+            limited,
+            "unknown output format: bogus (valid formats: human, json)"
+        );
+        assert_eq!(
+            Format::parse_for("SARIF", &[Format::Human, Format::Json]),
+            Ok(Err(Format::Sarif))
+        );
+        assert_eq!(
+            Format::parse_for("JSON", &[Format::Human, Format::Json]),
+            Ok(Ok(Format::Json))
+        );
     }
 }
 

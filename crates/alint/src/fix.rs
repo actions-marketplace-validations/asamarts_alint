@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use super::check::{
     ChangedMode, apply_only_filter, exclude_baseline_from_walk, load_baseline, require_directory,
 };
-use super::config_cmd::{load_rules, render_env, report_pattern_hints};
+use super::config_cmd::{load_rules, render_env, report_pattern_hints, with_run_settings};
 use super::{Cli, tolerate_broken_pipe};
 
 /// The boolean flags of `alint fix`, grouped so the command signature stays
@@ -62,16 +62,22 @@ pub(super) fn cmd_fix(
     // `--format sarif` alongside `--diff` still yields the diff, matching the
     // flag's documented "regardless of --format"). The string is still parsed so
     // a genuine typo (`--format bogus`) fails loudly either way.
-    let format: Format = cli.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-    if !diff && !matches!(format, Format::Human | Format::Json | Format::Markdown) {
-        bail!(
+    let allowed = if diff {
+        Format::ALL
+    } else {
+        &[Format::Human, Format::Json, Format::Markdown]
+    };
+    let format = match Format::parse_for(&cli.format, allowed) {
+        Ok(Ok(fmt)) => fmt,
+        Ok(Err(_)) => bail!(
             "`alint fix` supports only `--format human`, `--format json`, or \
              `--format markdown` (got {fmt:?}); the SARIF/GitHub/JUnit/GitLab/agent \
              formats describe findings, not fixes - run `alint check --format {fmt}` \
              for those",
             fmt = cli.format,
-        );
-    }
+        ),
+        Err(msg) => bail!("{msg}"),
+    };
     let loaded = load_rules(path, cli)?;
     let root = loaded.root.clone();
     let entries = apply_only_filter(loaded.entries, only)?;
@@ -79,12 +85,13 @@ pub(super) fn cmd_fix(
     let mut engine = Engine::from_entries(entries, loaded.registry)
         .with_facts(loaded.facts)
         .with_vars(loaded.vars)
-        .with_fix_size_limit(loaded.fix_size_limit);
-    if let Some(analysis_time) = cli.as_of {
-        engine = engine.with_analysis_time(analysis_time);
-    }
+        .with_limits(&loaded.limits)?
+        .with_fix_size_limit(loaded.fix_size_limit)
+        .with_config_files(loaded.config_files)
+        .with_environment_config_files(loaded.environment_config_files);
+    engine = with_run_settings(engine, cli);
     if let Some(set) = changed.resolve(&root)? {
-        engine = engine.with_changed_paths(set);
+        engine = engine.with_changed_set(set);
     }
 
     let effective_gitignore = if cli.no_gitignore {
@@ -102,17 +109,20 @@ pub(super) fn cmd_fix(
     // grandfathered findings and resolve only NEW ones (mirrors `check --baseline`;
     // the artifact is excluded from the walk below). Classified in engine `fix_run`.
     if let Some(baseline_path) = &effective_baseline {
-        let baseline = load_baseline(baseline_path)?;
+        // A `baseline:` key is repository content: read only inside the root.
+        let baseline_root = cli.baseline.is_none().then_some(root.as_path());
+        let redact_baseline = cli.baseline.is_none() && loaded.baseline_from_environment;
+        let baseline = load_baseline(baseline_path, baseline_root, redact_baseline)?;
         engine = engine.with_fix_baseline(baseline);
     }
     let mut extra_ignores = loaded.extra_ignores;
     exclude_baseline_from_walk(&mut extra_ignores, &root, effective_baseline.as_deref());
-    let walk_opts = WalkOptions {
-        respect_gitignore: effective_gitignore,
-        extra_ignores,
-    };
+    let walk_opts = WalkOptions::default()
+        .with_respect_gitignore(effective_gitignore)
+        .with_extra_ignores(extra_ignores);
 
     let index = walk(&root, &walk_opts).context("walking repository")?;
+    crate::config_cmd::report_walk_warnings(&index);
     // `--unsafe-fixes` raises the applied tier to Unsafe; the default is Safe.
     // At Safe, an Unsafe op (`file_remove`) is surfaced as a suggestion; this
     // flag is what applies it.
@@ -126,7 +136,7 @@ pub(super) fn cmd_fix(
     // diff instead of writing. This is a preview, so it never touches the tree
     // (regardless of `--dry-run`), and the diff is emitted verbatim regardless
     // of `--format` (a unified diff is not a fix report). The exit code matches
-    // the equivalent real `fix` for the CONVERGED case, with three caveats inherent
+    // the equivalent real `fix` for the CONVERGED case, with four caveats inherent
     // to a single-pass no-write preview: (1) it cannot predict an I/O write
     // failure (a read-only target), which a real `fix` would surface as an
     // unfixable error (exit 1); (2) it cannot detect NON-CONVERGENCE -- the
@@ -136,9 +146,10 @@ pub(super) fn cmd_fix(
     // file a fix CREATES or rewrites this pass, which a LATER pass's rule then flags
     // (e.g. an unfixable finding on the created content), is invisible to the single
     // walk, so the preview can under-report the unfixable count and exit 0 where a
-    // real multi-pass `fix` exits 1 (audit: preview-fidelity MED). The preview exit
-    // code is thus a LOWER BOUND on a real run's. All three surface the edits as
-    // would-apply. See docs/design/v0.17/fixpoint.md.
+    // real multi-pass `fix` exits 1 (audit: preview-fidelity MED); and (4) it does
+    // not make `--dry-run`'s prediction of a create the walk leaves out, which a
+    // real `fix` reports unresolved. The preview exit code is thus a LOWER BOUND on
+    // a real run's. All four surface the edits as would-apply. See docs/design/v0.17/fixpoint.md.
     if diff {
         let (report, staged) = engine
             .stage_fixes(&root, &index, threshold)

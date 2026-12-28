@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     # Three-part version tags only. A bare major tag (v0, v1) is a moving
-    # pointer the `release` job maintains for `asamarts/alint@v0` consumers;
+    # pointer the `release` job maintains for `zeropier/alint@v0` consumers;
     # it must NOT re-run this release pipeline.
     tags: ["v*.*.*"]
 
@@ -23,7 +23,7 @@ env:
   # beats rust-toolchain.toml) and fails unless rustc really is this version.
   # test-release-toolchain-pin.sh enforces the wiring. Bump procedure:
   # RELEASING.md "Release toolchain".
-  RELEASE_RUST: "1.98.1"
+  RELEASE_RUST: "1.99.1"
 
 jobs:
   # ── Preflight gate ──────────────────────────────────────────────
@@ -80,14 +80,14 @@ jobs:
         # bump-version.sh ships a split-brain release (crates.io no-ops on the
         # already-published version while npm/Docker/GH-Release ship the tag).
         run: bash ci/scripts/check-release-version.sh "$GITHUB_REF_NAME"
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RELEASE_RUST }}
           components: rustfmt,clippy
       - name: pin the release toolchain (overrides rust-toolchain.toml)
         shell: bash
         run: ci/scripts/pin-release-toolchain.sh
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-preflight
       - name: fmt
@@ -96,14 +96,25 @@ jobs:
         run: ci/scripts/clippy.sh
       - name: test
         run: ci/scripts/test.sh
+      - name: test (YAML compare mode, ADR-0041)
+        run: ci/scripts/yaml-compare.sh
+      # The release condition of ADR-0042: ayaml's peak heap within 1.2x of
+      # libyaml's. It fails until an ayaml release meets it.
+      - name: YAML memory (ayaml's peak heap within 1.2x of libyaml's, ADR-0042)
+        run: ci/scripts/yaml-memory-release.sh
       - name: build (cargo build --workspace --locked)
         run: ci/scripts/build.sh
-      - name: shadow feature tree (release/bench builds exclude shadow-ir)
-        run: ci/scripts/check-shadow-feature-tree.sh
+      # Node 22 is needed both by docs.sh (strip-since tests / likec4) and by
+      # the npm packaging + VS Code extension gates below.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "22"
       - name: docs (cargo doc with -D warnings)
         run: ci/scripts/docs.sh
       - name: verify published Action documentation pin
         run: bash ci/scripts/check-version-pins.sh --verify-action-tag
+      - name: verify v2 draft schema $id matches release tag on schema changes
+        run: bash ci/scripts/check-v2-schema-id.sh --release "$GITHUB_REF_NAME"
       - name: dogfood (alint check on its own repo)
         run: ci/scripts/dogfood.sh
       - name: demo-drift (README demo GIF still tells the truth)
@@ -112,10 +123,32 @@ jobs:
         run: ci/scripts/demo-drift.sh
       - name: examples-validate (every examples/*/.alint.yml)
         run: ci/scripts/examples-validate.sh
+      # WITFORGE_BIN is set on these steps only, so shell-tests below skips
+      # the controls they have just run.
+      - name: install the pinned witforge (plugin contract, W2-7)
+        run: ci/scripts/install-witforge.sh "$RUNNER_TEMP/witforge"
+      - name: plugin contract (witforge check + regeneration --check)
+        env:
+          WITFORGE_BIN: ${{ runner.temp }}/witforge/bin/witforge
+        run: ci/scripts/witforge-consumer.sh
+      - name: plugin contract controls
+        env:
+          WITFORGE_BIN: ${{ runner.temp }}/witforge/bin/witforge
+          WITFORGE_REQUIRED: "1"
+        run: ci/scripts/test-witforge-consumer.sh
       - name: shell-tests (test-*.sh harnesses incl. homebrew golden)
         run: ci/scripts/shell-tests.sh
       - name: packaging (install.sh / npm shim / Dockerfile / pre-commit hooks)
         run: ci/scripts/packaging-check.sh
+      # npm publishes are permanent: install the staged packages from a local
+      # registry with npm, pnpm, bun and yarn before anything is published.
+      - name: npm packages install end to end (local registry)
+        run: ci/scripts/test-npm-install.sh
+      - name: vscode extension (install, audit, typecheck, unit tests, build)
+        run: |
+          (cd editors/vscode && npm ci)
+          bash ci/scripts/npm-audit.sh
+          (cd editors/vscode && npm run check-types && npm run test:unit && npm run build)
       - name: deny (licenses + bans + sources + advisories, blocking)
         run: ci/scripts/deny.sh
       - name: audit (RustSec via cargo audit, blocking on vulnerabilities)
@@ -157,18 +190,29 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             use_cross: false
+          # Native Windows on ARM (ADR-0031); cross-platform.yml tests the
+          # workspace on the same runner image.
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            use_cross: false
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      # dtolnay/rust-toolchain installs rustup only off Windows, and the
+      # windows-11-arm image may not ship it.
+      - name: install rustup where the image lacks it (windows-11-arm)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: ci/scripts/ensure-rustup.sh
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RELEASE_RUST }}
       - name: pin the release toolchain (overrides rust-toolchain.toml)
         shell: bash
         run: ci/scripts/pin-release-toolchain.sh
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
@@ -222,13 +266,13 @@ jobs:
       contents: read   # only checks out + uploads an artifact (runtime token)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RELEASE_RUST }}
       - name: pin the release toolchain (overrides rust-toolchain.toml)
         shell: bash
         run: ci/scripts/pin-release-toolchain.sh
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-supply-chain
       - name: generate SBOM + third-party license bundle
@@ -291,7 +335,7 @@ jobs:
           cat SHA256SUMS
 
       - name: install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           # Pin cosign too (the action's default floats). v3.0.6 writes the
           # new-format Sigstore bundle, so consumers verify with cosign v3+
@@ -307,7 +351,7 @@ jobs:
           # lists (tarballs, installer, SBOM, license bundle). The bundle carries
           # the signature + Fulcio cert + Rekor entry, so consumers verify offline:
           #   cosign verify-blob --bundle SHA256SUMS.cosign.bundle \
-          #     --certificate-identity-regexp '^https://github\.com/asamarts/alint/\.github/workflows/release\.yml@refs/tags/v' \
+          #     --certificate-identity-regexp '^https://github\.com/zeropier/alint/\.github/workflows/release\.yml@refs/tags/v' \
           #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
           #     SHA256SUMS
           cosign sign-blob --yes --bundle SHA256SUMS.cosign.bundle SHA256SUMS
@@ -386,7 +430,7 @@ jobs:
         id: attest_provenance
         continue-on-error: true   # best-effort: never block a published Release
         # subject-checksums reads SHA256SUMS and attests each listed file's digest,
-        # so `gh attestation verify <tarball> --repo asamarts/alint` works for the
+        # so `gh attestation verify <tarball> --repo zeropier/alint` works for the
         # tarballs, installer, SBOM, and license bundle in one attestation. (Not
         # SHA256SUMS itself, the .cosign.bundle, or the .sha256 sidecars.)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -396,13 +440,11 @@ jobs:
       - name: attest the CycloneDX SBOM against the tarballs
         id: attest_sbom
         continue-on-error: true   # best-effort: never block a published Release
-        # attest-sbom is deprecated in favour of actions/attest with an SBOM
-        # predicate, but is SHA-pinned here so it keeps working; it still wraps
-        # actions/attest and handles the CycloneDX predicate for us. Migrate when
-        # convenient. NOTE: actions/attest's checkIsCycloneDX REQUIRES a
+        # Uses actions/attest with sbom-path (migrated from deprecated
+        # actions/attest-sbom). NOTE: actions/attest's checkIsCycloneDX REQUIRES a
         # serialNumber (optional in the spec); supply-chain-artifacts.sh injects a
         # deterministic one, without which this step fails "Unsupported SBOM format".
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: "release-artifacts/alint-*.tar.gz"
           sbom-path: release-artifacts/alint.cdx.json
@@ -441,7 +483,7 @@ jobs:
           HIGHEST_OVERALL: ${{ steps.pointers.outputs.highest_overall }}
         run: |
           set -euo pipefail
-          # Consumers pin `asamarts/alint@v<major>` (e.g. @v0) to always track the
+          # Consumers pin `zeropier/alint@v<major>` (e.g. @v0) to always track the
           # latest release: the action resolves a non-vX.Y.Z ref to `latest`
           # (see action.yml), and alint.org's CI pins @v0. Keep the major tag on
           # the newest release so its action.yml + install.sh stay current. Pushed
@@ -518,7 +560,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: log in to ghcr.io
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -586,7 +628,7 @@ jobs:
       - name: attest build provenance for the image
         # subject-digest is the multi-arch manifest-list digest; push-to-registry
         # stores the attestation alongside the image in ghcr, so a consumer can
-        # `gh attestation verify oci://ghcr.io/asamarts/alint:<tag> --repo asamarts/alint`.
+        # `gh attestation verify oci://ghcr.io/zeropier/alint:<tag> --repo zeropier/alint`.
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.tags.outputs.image }}
@@ -594,7 +636,7 @@ jobs:
           push-to-registry: true
 
       - name: install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           # Pin cosign too (the action's default floats). v3.0.6 writes the
           # new-format Sigstore bundle, so consumers verify with cosign v3+
@@ -608,8 +650,8 @@ jobs:
         run: |
           set -euo pipefail
           # Sign by immutable digest (not tag). Verify with:
-          #   cosign verify ghcr.io/asamarts/alint@<digest> \
-          #     --certificate-identity-regexp '^https://github\.com/asamarts/alint/\.github/workflows/release\.yml@refs/tags/v' \
+          #   cosign verify ghcr.io/zeropier/alint@<digest> \
+          #     --certificate-identity-regexp '^https://github\.com/zeropier/alint/\.github/workflows/release\.yml@refs/tags/v' \
           #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
           cosign sign --yes "${IMAGE}@${DIGEST}"
 
@@ -628,41 +670,44 @@ jobs:
     permissions:
       # OIDC Trusted Publishing — no CARGO_REGISTRY_TOKEN. Configure the
       # trusted publisher once at crates.io (each crate → Settings →
-      # Trusted Publishing: repo asamarts/alint, workflow release.yml).
+      # Trusted Publishing: repo zeropier/alint, workflow release.yml).
       id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RELEASE_RUST }}
       - name: pin the release toolchain (overrides rust-toolchain.toml)
         shell: bash
         run: ci/scripts/pin-release-toolchain.sh
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: publish-crates
       - name: mint a short-lived crates.io token via OIDC
-        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-auth
-      - name: publish all 6 crates in dependency order
+      - name: publish all 7 crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: ci/scripts/publish-crates.sh
 
   publish-npm:
     name: publish @asamarts/alint to npm
-    # `needs: release` so the npm package's postinstall download
-    # always finds the matching binary tarballs on GitHub
-    # Releases. The npm tarball itself contains only the
-    # install script + bin shim — no native bytes — so the build
-    # matrix is irrelevant here; we just gate on the GH Release
-    # being live.
+    # One package per platform carrying that platform's binary, plus the
+    # @asamarts/alint shim that names them as exact-version optionalDependencies
+    # (ADR-0015, ADR-0031). `needs: release` so the platform packages repackage
+    # the exact tarballs that are live on the GitHub Release: the same
+    # byte-identical, attested bytes as the PyPI wheels, and npm provenance now
+    # covers them. Tokenless via npm Trusted Publishing (OIDC), configured per
+    # package on npmjs.com (repo=zeropier/alint, workflow=release.yml). A package
+    # without a Trusted Publisher fails THIS job; configure it, then
+    # `gh run rerun --failed`. Never re-tag.
     needs: release
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # OIDC token for npm Trusted Publishing (tokenless publish)
-      contents: read    # checkout only; no writes needed here
+      contents: read    # checkout + `gh release download`; no writes needed here
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -671,6 +716,32 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - name: use an OIDC-capable npm (Trusted Publishing needs npm >= 11.5.1; pin the latest 11.x)
         run: npm install -g npm@11.19.0   # not 12.x: it may drop Node 22 support
+      - name: download the release tarballs (the attested binaries)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-tarballs
+          # The .sha256 sidecars ride along; the stager refuses a tarball without
+          # one or that does not match it.
+          gh release download "$TAG" --repo "$REPO" \
+            --pattern 'alint-*.tar.gz' --pattern 'alint-*.tar.gz.sha256' \
+            --dir release-tarballs
+          ls -la release-tarballs
+      - name: stage the platform packages and the shim
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Fail-closed: every npm/platforms.json row needs its tarball, the
+          # tarball must match its sidecar, and the binary's header must match
+          # the package's os and cpu. Stamps every version from the tag.
+          python3 ci/scripts/stage_npm_packages.py --tag "$TAG" \
+            --tarball-dir release-tarballs --out npm-dist
       # The version itself is immutable, but npm's `latest` dist-tag is a moving
       # pointer (and npm refuses to implicitly move it below the current one), so
       # a backport publishes under a per-minor dist-tag instead (rollback guard).
@@ -679,72 +750,88 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: ci/scripts/release-pointer-guard.sh "$TAG"
-      - name: stamp package version from tag + publish
+      - name: publish the platform packages, then the shim
         env:
-          # Tokenless publish via npm Trusted Publishing (OIDC): no NPM_TOKEN, so
-          # nothing here can expire mid-release (the v0.15.1 failure mode). Requires a
-          # Trusted Publisher on npmjs.com for @asamarts/alint (repo=asamarts/alint,
-          # workflow=release.yml); npm validates it only at publish time, so a missing
-          # entry fails THIS job on the next release (fix it, then rerun --failed). The
-          # auto-provenance attests only this shim (install script + bin shim), NOT the
-          # binaries it downloads from GitHub Releases -- those carry their own
-          # build-provenance. The optionalDependencies migration (ADR-0015 / P2) will
-          # ship native bytes so the same provenance covers real payload.
           TAG: ${{ github.ref_name }}
           HIGHEST_OVERALL: ${{ steps.pointers.outputs.highest_overall }}
         shell: bash
         run: |
           set -euo pipefail
-          cd npm
-          # Strip leading v: v0.5.11 → 0.5.11. The committed
-          # source can stay at any past version (so local
-          # `npm install` against the previous release still
-          # works during development); CI rewrites to match
-          # the release tag immediately before publishing.
           ver="${TAG#v}"
-          node -e "
-            const fs = require('fs');
-            const pkg = require('./package.json');
-            pkg.version = '$ver';
-            fs.writeFileSync('./package.json', JSON.stringify(pkg, null, 2) + '\n');
-          "
-          echo "==> package.json version set to $ver"
-          # Re-run safe: `npm publish` of an already-published version fails
-          # (E403), so a `gh run rerun --failed` after a later failure would red
-          # here. Skip when the registry already serves this exact version.
-          if [[ "$(npm view "@asamarts/alint@${ver}" version 2>/dev/null || true)" == "$ver" ]]; then
-            echo "::notice::@asamarts/alint@${ver} is already on npm; skipping publish (re-run)."
-            exit 0
-          fi
           # Only the highest release moves the `latest` dist-tag; a backport
-          # lands on `release-<major>.<minor>` (rollback guard).
+          # lands on `release-<major>.<minor>` (rollback guard). Every package
+          # gets the same dist-tag, so `@asamarts/alint@latest` and its
+          # platform packages always move together.
           dist_tag=latest
           if [[ "$HIGHEST_OVERALL" != "true" ]]; then
             dist_tag="release-${ver%.*}"
             echo "::notice::${TAG} is not the highest release; publishing under dist-tag ${dist_tag}, leaving 'latest' alone."
           fi
-          # --provenance rides the OIDC id-token; with Trusted Publishing npm also
-          # generates provenance automatically, so this is explicit-and-belt.
-          npm publish --access public --provenance --tag "$dist_tag"
+          # Platform packages first, the shim last: nothing depends on a platform
+          # package until the shim that names it is published, so a failure part
+          # way through breaks no install.
+          shopt -s nullglob
+          platforms=(npm-dist/alint-*/)
+          if [[ ${#platforms[@]} -eq 0 || ! -f npm-dist/alint/package.json ]]; then
+            echo "::error::npm-dist has no staged packages" >&2
+            exit 1
+          fi
+          served() { [[ "$(npm view "$1@${ver}" version --prefer-online 2>/dev/null || true)" == "$ver" ]]; }
+          # npm answers a publish with 202 and serves the version minutes later.
+          # An install that resolves the new shim before npm serves its platform
+          # package skips that optional dependency and leaves `alint` without a
+          # binary (v0.22.1's linux-x64 was served 4 minutes after the shim), so
+          # wait for every platform package before publishing the shim, and for
+          # the shim before the post-publish smoke starts.
+          wait_served() {
+            local name n
+            for name in "$@"; do
+              for ((n = 1; ; n++)); do
+                served "$name" && break
+                if ((n >= ${NPM_SERVED_TRIES:-80})); then
+                  echo "::error::npm still does not serve ${name}@${ver} after ${n} checks" >&2
+                  return 1
+                fi
+                sleep "${NPM_SERVED_SLEEP:-15}"
+              done
+            done
+          }
+          publish() {
+            local dir=$1 name
+            name="@asamarts/$(basename "$dir")"
+            grep -q "\"name\": \"${name}\"" "${dir}package.json" ||
+              { echo "::error::${dir}package.json is not ${name}" >&2; exit 1; }
+            # Re-run safe: `npm publish` of an already-published version fails
+            # (E403), so a `gh run rerun --failed` after a later failure would
+            # red here. Skip each package the registry already serves.
+            if served "$name"; then
+              echo "::notice::${name}@${ver} is already on npm; skipping publish (re-run)."
+              return 0
+            fi
+            # --provenance rides the OIDC id-token; with Trusted Publishing npm
+            # also generates provenance automatically, so this is explicit-and-belt.
+            (cd "$dir" && npm publish --access public --provenance --tag "$dist_tag")
+          }
+          names=()
+          for dir in "${platforms[@]}"; do
+            publish "$dir"
+            names+=("@asamarts/$(basename "$dir")")
+          done
+          wait_served "${names[@]}"
+          publish npm-dist/alint/
+          wait_served @asamarts/alint
 
-  publish-pypi:
-    name: publish alint to PyPI
-    # `needs: release` so the wheels repackage the exact tarballs that are live on
-    # the GitHub Release -- Path B: byte-identical, attested bytes, so the release's
-    # own build-provenance transitively covers the wheel payload (ADR-0015 /
-    # docs/design/distribution-pypi.md, section 7). Tokenless via PyPI Trusted
-    # Publishing (OIDC), mirroring publish-crates / publish-npm; no PYPI_API_TOKEN,
-    # so nothing here can expire mid-release. A missing Trusted Publisher fails THIS
-    # job on the next release (register it on PyPI, then `gh run rerun --failed`);
-    # like npm/crates, it must never be fixed by re-tagging.
+  build-wheels:
+    name: build PyPI wheels (Path B)
+    # Assemble and check wheels in an unprivileged job (contents: read only) so
+    # third-party tooling (`twine`) never executes inside the OIDC publishing job.
     needs: release
     runs-on: ubuntu-latest
     permissions:
-      id-token: write   # OIDC for PyPI Trusted Publishing + PEP 740 attestation signing
       contents: read    # `gh release download` only; no writes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: download the release tarballs (the attested Path B payload)
@@ -775,15 +862,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --disable-pip-version-check twine
+          python3 -m pip install --quiet --disable-pip-version-check twine==6.1.0
           python3 -m twine check dist/*
+      - name: upload checked wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pypi-wheels
+          path: dist/*.whl
+          retention-days: 1
+
+  publish-pypi:
+    name: publish alint to PyPI
+    # Minimal OIDC publishing job: receives the checked wheels artifact from
+    # `build-wheels` and invokes only `pypa/gh-action-pypi-publish`. No third-party
+    # package installation runs with `id-token: write`.
+    needs: build-wheels
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # OIDC for PyPI Trusted Publishing + PEP 740 attestation signing
+    steps:
+      - name: download checked wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pypi-wheels
+          path: dist
       - name: publish to PyPI (Trusted Publishing + PEP 740 attestations)
         # id-token: write above covers BOTH the OIDC publish exchange and the PEP 740
         # attestation signing (Sigstore, PyPI OIDC identity); this action does NOT
         # need GitHub's attestations: write (that belongs to attest-build-provenance,
         # unused here). Attestations are generated by default (action >= 1.11.0); set
         # explicitly as belt-and-suspenders. Reads wheels from dist/ (the default).
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
           # Re-run safe: wheels already on PyPI for this version are skipped
@@ -791,7 +900,7 @@ jobs:
           skip-existing: true
 
   homebrew:
-    name: bump Homebrew tap (asamarts/homebrew-alint)
+    name: bump Homebrew tap (zeropier/homebrew-alint)
     needs: release
     runs-on: ubuntu-latest
     permissions:
@@ -820,7 +929,7 @@ jobs:
 
       - name: load tap deploy key into ssh-agent
         # Dedicated ed25519 deploy key registered on
-        # asamarts/homebrew-alint with write access; private half
+        # zeropier/homebrew-alint with write access; private half
         # stored as the HOMEBREW_TAP_DEPLOY_KEY secret.
         uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
         with:
@@ -841,7 +950,7 @@ jobs:
           KNOWN_HOSTS
 
       - name: clone tap
-        run: git clone git@github.com:asamarts/homebrew-alint.git tap
+        run: git clone git@github.com:zeropier/homebrew-alint.git tap
 
       - name: regenerate Formula/alint.rb
         env:
@@ -907,16 +1016,17 @@ jobs:
           # stay at any past version (so local `vsce package` during
           # development works); CI rewrites to the release tag here.
           ver="${TAG#v}"
-          node -e "
-            const fs = require('fs');
-            const pkg = require('./package.json');
-            pkg.version = '$ver';
-            fs.writeFileSync('./package.json', JSON.stringify(pkg, null, 2) + '\n');
-          "
+          VER="$ver" node -e '
+            const fs = require("fs");
+            const pkg = require("./package.json");
+            pkg.version = process.env.VER;
+            fs.writeFileSync("./package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
           echo "==> extension version set to $ver"
           npm ci
           npm run audit
           npm run check-types
+          npm run test:unit
           npm run build
           # vsce/ovsx read VSCE_PAT/OVSX_PAT from the environment.
           npx --no-install vsce publish --no-dependencies --skip-duplicate
@@ -934,11 +1044,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: stamp version from tag + publish
         env:
           # Repo secrets (Settings → Secrets → Actions):

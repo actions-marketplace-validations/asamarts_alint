@@ -72,6 +72,7 @@ model {
       bench   = crate 'alint-bench'   'Criterion micro-benchmarks and the seeded deterministic tree generator.'
       testkit = crate 'alint-testkit' 'Public policy-test v1 model, validating hermetic runner, tree fixtures, and optional proptest strategies.'
       e2e     = crate 'alint-e2e'     'General policy tests plus coverage audits and cross-cutting invariant tests.'
+      consumer = crate 'alint-witforge-consumer' 'Generated compile and round-trip proof for the committed plugin contract.'
       xtask   = crate 'xtask'         'Build automation: bench-release, docs-export, gen-schema, gen-facts, gen-arch.'
     }
   }
@@ -253,7 +254,7 @@ views {
   dynamic view walkerFlow {
     title 'Walk + gitignore + git-tracked filtering'
 
-    alintBin -> core 'parallel walk (ignore crate WalkBuilder.build_parallel)'
+    alintBin -> core 'owned parallel walk (rayon::scope + ignore::gitignore)'
     core -> core 'honor .gitignore/.ignore + ignore: globs'
     core -> core 'merge thread-local FileEntry vecs + deterministic sort'
     core -> core 'build lazy indices: path set, parent->children, git-tracked'

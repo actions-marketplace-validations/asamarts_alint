@@ -2,13 +2,13 @@
 
 > Status: Living design document. Describes alint's internals for contributors
 > and embedders. For the current scope by version, see
-> [ROADMAP.md](https://github.com/asamarts/alint/blob/main/docs/design/ROADMAP.md).
+> [ROADMAP.md](https://github.com/zeropier/alint/blob/main/docs/design/ROADMAP.md).
 
 > **Diagrams:** this document embeds interactive architecture diagrams that
 > render on [alint.org](https://alint.org/docs/about/architecture/); GitHub
 > strips the `<likec4-view>` web component, so on GitHub they appear blank. The
 > same views are static Mermaid flowcharts, generated from the same model, in
-> [DIAGRAMS.md](https://github.com/asamarts/alint/blob/main/docs/design/architecture/DIAGRAMS.md).
+> [DIAGRAMS.md](https://github.com/zeropier/alint/blob/main/docs/design/architecture/DIAGRAMS.md).
 
 ## Overview
 
@@ -20,9 +20,9 @@ remediations.
 
 For the precise scope of the "general linter" claim, the limits of the current model, and
 the proposed selector/extractor/relation/constraint direction, see
-[`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md).
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md).
 The companion
-[`rule-coverage-gaps.md`](https://github.com/asamarts/alint/blob/main/docs/design/rule-coverage-gaps.md)
+[`rule-coverage-gaps.md`](https://github.com/zeropier/alint/blob/main/docs/design/rule-coverage-gaps.md)
 inventories missing detection classes.
 
 <likec4-view view-id="index"></likec4-view>
@@ -53,7 +53,7 @@ The clarity of these non-goals is itself a feature.
 
 ## Design principles
 
-1. **A repository snapshot is the primary input.** Every filesystem rule sees a unified file/directory index; Git-aware rules may also request explicit local Git inputs. The engine builds its main index once for `check` and once per `fix` fixpoint pass (effectful delegated rules may perform their own explicitly documented probes; see the [v0.17 fixpoint design](https://github.com/asamarts/alint/blob/main/docs/design/v0.17/fixpoint.md)).
+1. **A repository snapshot is the primary input.** Every filesystem rule sees a unified file/directory index; Git-aware rules may also request explicit local Git inputs. The engine builds its main index once for `check` and once per `fix` fixpoint pass (effectful delegated rules may perform their own explicitly documented probes; see the [v0.17 fixpoint design](https://github.com/zeropier/alint/blob/main/docs/design/v0.17/fixpoint.md)).
 2. **A small set of composable rule families.** Existence, content, naming, and cross-file were the original shapes; the model has since grown to thirteen families, all built on the same rule record. The [rule reference](https://alint.org/docs/rules/) lists every kind by family.
 3. **Declarative by default, programmable at the edges.** YAML covers typical rules. A bounded expression language gates rules on facts. The `command` rule is the current escape hatch for user-defined logic; a capability-limited WASM host remains a possible future extension.
 4. **Walk once per pass; share and parallelize safe work.** The walker and check evaluator use `rayon`; the shared index and file-major dispatch coalesce hot-path reads. Fix application remains serial and ordered.
@@ -149,7 +149,7 @@ file-major loop and `None` stays rule-major. The two traits are views of the sam
 identity, severity, fixes, and other common behavior stay on `Rule`. The opted-in set spans
 content, text-hygiene, security/Unicode, and encoding rules. Metadata rules and full-index rules
 remain rule-major. Full design, and the rules that did or did not migrate, is in
-[the v0.9 dispatch-flip pass](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/dispatch_flip.md).
+[the v0.9 dispatch-flip pass](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/dispatch_flip.md).
 
 ### Memory layout on the hot path (v0.9.2)
 
@@ -171,14 +171,14 @@ across every violation of a rule:
 
 Behavioural invariants verified via the cross-formatter snapshot
 test: byte-identical output before/after the type pass. Full design:
-[the v0.9 memory pass](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/memory_pass.md).
+[the v0.9 memory pass](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/memory_pass.md).
 
 ## DSL
 
 <likec4-view view-id="configModel"></likec4-view>
 
 The JSON Schema (draft 2020-12) at
-[`schemas/v1/config.json`](https://github.com/asamarts/alint/blob/main/schemas/v1/config.json) is
+[`schemas/v1/config.json`](https://github.com/zeropier/alint/blob/main/schemas/v1/config.json) is
 generated from canonical Rust option types, a shared exact optionless model, and `KindMeta`
 common-field restrictions. Recursively nested `require:` rules reuse the same generated kind
 dispatch while excluding parent-only fields. The committed file remains the descriptive base for
@@ -208,7 +208,7 @@ For editor autocomplete, reference the schema via the YAML language server pragm
 
 ```yaml
 # yaml-language-server: $schema=./schemas/v1/config.json
-# or: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# or: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 ```
 
 ```yaml
@@ -218,7 +218,7 @@ requires:
   alint: "0.20.0"
 
 extends:
-  # Optional subresource integrity is a `#sha256-<hex>` URL fragment.
+  # Required subresource integrity for HTTPS extends is a `#sha256-<hex>` URL fragment.
   - url: "https://raw.githubusercontent.com/example/rulesets/base.yaml#sha256-0000000000000000000000000000000000000000000000000000000000000000"
   # A local path is a bare string entry.
   - ./team-policy.alint.yml
@@ -438,9 +438,9 @@ iteration order is an optimization; all declared gates must admit the target.
 
 Cross-file rules (`pair`, `for_each_dir`, `file_exists`, ...) reject `scope_filter:` at build time and direct authors to `for_each_dir + when_iter:`. Per-file rules, both `PerFileRule` and the remaining rule-major ones, honour the filter through the shared `Scope::matches` call (see the v0.9.10 structural fix below).
 
-Used by the seven bundled ecosystem rulesets (`rust@v1`, `node@v1`, `python@v1`, `go@v1`, `java@v1`, `dotnet@v1`, `php@v1`) so their per-file content rules narrow to files inside their ecosystem's package subtree in polyglot monorepos. Full design: [the v0.9 scope-filter pass](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/scope-filter.md).
+Used by five of the bundled ecosystem rulesets (`rust@v1`, `node@v1`, `python@v1`, `go@v1`, `java@v1`) so their per-file content rules narrow to files inside their ecosystem's package subtree in polyglot monorepos (`dotnet@v1` and `php@v1` currently rely on tree-level `when:` gates). Full design: [the v0.9 scope-filter pass](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/scope-filter.md).
 
-**Structural fix in v0.9.10**: `Scope` owns its `Option<ScopeFilter>` and `Scope::matches(&Path, &FileIndex)` consults both predicates in one call. The signature change is compile-enforced (every per-rule path check must thread the index), so the silent-drop bug class that produced sweeps in v0.9.7 and v0.9.9 is structurally closed. No rule has a separate `scope_filter` field to forget about. Full design: [the v0.9 scope-owns-scope-filter pass](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/scope-owns-scope-filter.md).
+**Structural fix in v0.9.10**: `Scope` owns its `Option<ScopeFilter>` and `Scope::matches(&Path, &FileIndex)` consults both predicates in one call. The signature change is compile-enforced (every per-rule path check must thread the index), so the silent-drop bug class that produced sweeps in v0.9.7 and v0.9.9 is structurally closed. No rule has a separate `scope_filter` field to forget about. Full design: [the v0.9 scope-owns-scope-filter pass](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/scope-owns-scope-filter.md).
 
 ### Git-tracked filtered index (v0.9.11)
 
@@ -450,11 +450,11 @@ Used by the seven bundled ecosystem rulesets (`rust@v1`, `node@v1`, `python@v1`,
 Through v0.9.10 each opted-in existence rule consulted `ctx.is_git_tracked(path)` inline, the
 same silent-drop bug class that hit `scope_filter:`.
 
-v0.9.11 builds two filtered `FileIndex` views once per run when any rule opts in: a file-tracked subset (entries where `git_tracked.contains(path)`) and a dir-aware subset (dirs that recursively contain at least one tracked file). The engine substitutes the pre-filtered index via `pick_ctx`; the rule's `evaluate` body never sees an untracked path, and the runtime `is_git_tracked()` check disappears from per-rule code. Full design: [the v0.9 git-tracked filtered-index pass](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/git-tracked-filtered-index.md).
+v0.9.11 builds two filtered `FileIndex` views once per run when any rule opts in: a file-tracked subset (entries where `git_tracked.contains(path)`) and a dir-aware subset (dirs that recursively contain at least one tracked file). The engine substitutes the pre-filtered index via `pick_ctx`; the rule's `evaluate` body never sees an untracked path, and the runtime `is_git_tracked()` check disappears from per-rule code. Full design: [the v0.9 git-tracked filtered-index pass](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/git-tracked-filtered-index.md).
 
 ### Composition
 
-`extends` accepts local paths, HTTPS URLs (with optional SHA-256 subresource integrity), and
+`extends` accepts local paths, HTTPS URLs (with required SHA-256 subresource integrity), and
 bundled URIs. Entries may filter inherited rule IDs with `only`/`except`. Sources resolve
 left-to-right with cycle detection and caching; rule mappings merge one field level deep by ID,
 and the child wins. Setting `level: off` disables an inherited rule.
@@ -479,9 +479,11 @@ The pipeline from `alint check` to output:
    structurally validate its nested rules. Unknown kinds, unsupported fields/fixes, invalid
    options, and cross-field combinations fail load. JSON Schema is the matching editor/test
    contract, not a runtime validation pass.
-2. **Walk.** Build one full `FileIndex` with the `ignore` crate's parallel walker. Workers collect
-   entries locally; a deterministic post-sort removes filesystem/thread scheduling from output.
-   Lazy `OnceLock` indexes accelerate membership, child, descendant, and basename queries.
+2. **Walk.** Build one full `FileIndex` with `alint-core`'s owned parallel directory walker (built
+   on `ignore::gitignore::Gitignore` and `rayon::scope`), validating ignore files via open-then-`fstat`
+   directly from directory listings. Workers collect entries locally; a deterministic post-sort
+   removes filesystem/thread scheduling from output. Lazy `OnceLock` indexes accelerate membership,
+   child, descendant, and basename queries.
 3. **Inputs and derived views.** Evaluate facts sequentially against the full index. Collect Git
    tracked/blame data only if requested, resolve changed/manifest-derived scope maps once, and
    build changed or Git-tracked index views as needed. The LSP's single-file evaluator caches
@@ -514,7 +516,7 @@ that work is outside the shared-walk guarantee. The stronger read-once guarantee
 file-major partition only, not to every rule or fact provider. Check evaluation is parallel; fix
 evaluation/application is ordered and serial. Content writes are atomic per flushed file, but the
 whole multi-file fix pass is not a transaction. See the
-[v0.17 fixpoint design](https://github.com/asamarts/alint/blob/main/docs/design/v0.17/fixpoint.md).
+[v0.17 fixpoint design](https://github.com/zeropier/alint/blob/main/docs/design/v0.17/fixpoint.md).
 
 Step 3 in detail: facts are evaluated once per normal engine run, then gate rules through their
 `when:` conditions. The LSP reuses a cached result while its index is valid.
@@ -535,7 +537,7 @@ alint is a Cargo workspace, the standard shape for Rust tools (rustc, cargo, tok
 ### Building block view
 
 The **crate dependency graph** is generated from `cargo metadata` and committed at
-[`docs/design/architecture/crate-graph.md`](https://github.com/asamarts/alint/blob/main/docs/design/architecture/crate-graph.md)
+[`docs/design/architecture/crate-graph.md`](https://github.com/zeropier/alint/blob/main/docs/design/architecture/crate-graph.md)
 — now the generated LikeC4 `crateGraph` view (`crate-graph.gen.c4`, solid = runtime deps,
 dashed = dev/build-only; the original Mermaid is subsumed by that view) plus a crate-by-tier
 table, regenerated by `cargo run -p xtask -- gen-arch` and gated by `gen-arch --check` (so it
@@ -544,17 +546,17 @@ sink, enforced by a test); the `alint` binary and `xtask` sit at the top.
 
 The **C4 model** (intent: system context, containers, the crates as components) now lives in
 the single LikeC4 model under
-[`docs/design/architecture/model/`](https://github.com/asamarts/alint/tree/main/docs/design/architecture/model)
-([ADR-0005](https://github.com/asamarts/alint/blob/main/docs/adr/0005-adopt-likec4-for-architecture-diagrams.md));
+[`docs/design/architecture/model/`](https://github.com/zeropier/alint/tree/main/docs/design/architecture/model)
+([ADR-0005](https://github.com/zeropier/alint/blob/main/docs/adr/0005-adopt-likec4-for-architecture-diagrams.md));
 its crate elements are gated against the `cargo metadata` workspace members, so the model can't
 silently omit a crate. The hand-modeled Structurizr
-[`workspace.dsl`](https://github.com/asamarts/alint/blob/main/docs/design/architecture/workspace.dsl)
+[`workspace.dsl`](https://github.com/zeropier/alint/blob/main/docs/design/architecture/workspace.dsl)
 is retained through the transition and retires once the LikeC4 model fully subsumes it.
 Architecture decisions are recorded as ADRs under
-[`docs/adr/`](https://github.com/asamarts/alint/tree/main/docs/adr). See
-[`architecture-as-code.md`](https://github.com/asamarts/alint/blob/main/docs/design/architecture-as-code.md)
+[`docs/adr/`](https://github.com/zeropier/alint/tree/main/docs/adr). See
+[`architecture-as-code.md`](https://github.com/zeropier/alint/blob/main/docs/design/architecture-as-code.md)
 (the original Mermaid + Structurizr generator design, Phase 4 / WS3) and its LikeC4 follow-on
-[`architecture-diagrams.md`](https://github.com/asamarts/alint/blob/main/docs/design/architecture-diagrams.md)
+[`architecture-diagrams.md`](https://github.com/zeropier/alint/blob/main/docs/design/architecture-diagrams.md)
 (ADR-0005).
 
 <!-- These cross-references use absolute GitHub URLs on purpose: relative links would
@@ -573,31 +575,33 @@ alint/
 │   ├── alint-dsl/          YAML composition/typed loading + embedded editor schema + bundled rulesets
 │   ├── alint-rules/        built-in rule implementations
 │   ├── alint-output/       formatters (human, json, sarif, github, gitlab, junit, markdown, agent)
-│   ├── alint-lsp/          language server behind the `lsp` subcommand (tower-lsp)
+│   ├── alint-lsp/          language server behind the `lsp` subcommand (lsp-server)
 │   ├── alint-bench/        criterion micro-benches + seeded tree generator
 │   ├── alint-testkit/      public policy-test v1 model, hermetic runner, tree fixtures, optional strategies
-│   └── alint-e2e/          general policy tests + coverage audits + cross-cutting invariant tests
+│   ├── alint-e2e/          general policy tests + coverage audits + cross-cutting invariant tests
+│   └── alint-witforge-consumer/  WIT plugin-contract verification consumer (witforge)
 ├── xtask/                  cargo-xtask helpers (bench-release driver, docs-export, publish-benches)
 ├── ci/                     self-hosted runner + per-job shell scripts
 ├── editors/                editor integrations (VS Code, Zed, JetBrains, Neovim, Helix, Emacs, Sublime, Eclipse)
-├── schemas/v1/             JSON Schemas for config, reports, and policy tests (config.json is mirrored in alint-dsl)
+├── schemas/
+│   ├── v1/                 JSON Schemas for config, reports, and policy tests (config.json is mirrored in alint-dsl)
+│   └── v2/                 draft version: 2 config JSON Schema (generated by xtask gen-schema)
 ├── docs/
 │   ├── design/             architecture, roadmap, per-cut design passes (v0.7, v0.9, ...)
 │   ├── development/        contributor docs (rule-authoring.md)
 │   └── benchmarks/         methodology + per-platform published numbers (micro/, macro/, investigations/, archive/)
 ├── install.sh              curl-pipeable platform-detecting installer
 ├── action.yml              official GitHub Action (composite)
-├── npm/                    npm wrapper that downloads the platform-matched binary
+├── npm/                    npm wrapper package using platform-matched `optionalDependencies` binaries
 ├── Dockerfile              distroless image; rebuilt per release
 ├── .alint.yml              dogfood config
 └── Cargo.toml              workspace manifest
 ```
 
 **Possible future extraction/extension points (see
-[ROADMAP.md](https://github.com/asamarts/alint/blob/main/docs/design/ROADMAP.md)):**
+[ROADMAP.md](https://github.com/zeropier/alint/blob/main/docs/design/ROADMAP.md)):**
 
-- `crates/alint-plugin/`: a WASM plugin host remains unscheduled backlog; the tier-1 `command`
-  plugin already lives in `alint-rules`.
+- `crates/alint-plugin/`: host runtime for the three-host plugin model (native, process, WASM; planned per [ADR-0019](https://github.com/zeropier/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md), [ADR-0048](https://github.com/zeropier/alint/blob/main/docs/adr/0048-v024-owner-decisions.md), and [ADR-0051](https://github.com/zeropier/alint/blob/main/docs/adr/0051-v025-owner-decisions.md)). The tier-1 `command` plugin already lives in `alint-rules`, and the draft WIT contract lives in `wit/alint-plugin/v0.1/plugin.wit`.
 - `crates/alint-facts/`: currently subsumed by `alint-core::facts`; promotion to its own crate is deferred until the language and license detectors (`detect: linguist`, `detect: askalono`) land.
 
 ### Publishing intent (crates.io)
@@ -610,7 +614,7 @@ The public crate surface is kept narrow so the semver-stable API remains maintai
 | `alint-core` | public | Embeddable engine for custom drivers: scripts, custom CI gates, third-party hosts. Semver-stable from 1.0. |
 | `alint-testkit` | public | Versioned policy-test documents, validating hermetic runner, and fixture utilities for third-party rulesets. |
 | `alint-dsl`, `alint-rules`, `alint-output`, `alint-lsp` | published, but documented as internal | Cargo requires the binary and testkit workspace dependencies to be resolvable from crates.io. Publication does not make these semver-stable public APIs. |
-| `alint-bench`, `alint-e2e`, `xtask` | `publish = false` | Repository-only benchmarking, integration testing, and maintenance tooling. |
+| `alint-bench`, `alint-e2e`, `alint-witforge-consumer`, `xtask` | `publish = false` | Repository-only benchmarking, integration testing, WIT contract consumer check, and maintenance tooling. |
 
 `publish` is a packaging property, not an API-stability promise. `alint-core` and
 `alint-testkit` are the supported library surfaces; implementation crates carry an `Internal`
@@ -621,15 +625,15 @@ package description even though the release pipeline publishes them as dependenc
 <likec4-view view-id="pluginModel"></likec4-view>
 
 Today there is one tier, and a three-host model is decided
-([ADR-0019](https://github.com/asamarts/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md),
-[`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md) section 9.4,
-detailed in [`plugin-architecture.md`](https://github.com/asamarts/alint/blob/main/docs/design/plugin-architecture.md)):
+([ADR-0019](https://github.com/zeropier/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md),
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md) section 9.4,
+detailed in [`plugin-architecture.md`](https://github.com/zeropier/alint/blob/main/docs/design/plugin-architecture.md)):
 
 - **`command` rule kind** (shipped). The rule spawns a configured argv per matched file; it does
   not implicitly invoke a shell. Exit code is the verdict; bounded stdout/stderr form the default
   failure message. Environment variables expose path, root, rule id, level, vars, and facts.
   Simple, scriptable, language-agnostic.
-- **Plugin contract** (planned, designed with the Phase 2 relation layer). One versioned
+- **Plugin contract** (draft shipped in v0.21 at `wit/alint-plugin/v0.1/plugin.wit`, gated by `witforge` in CI). One versioned
   contract, written in WIT, with adapter, analyzer, and fixer roles. Plugins propose typed
   edits; the host applies them. Built-in kinds and formats implement the same internal traits.
 - **Three hosts for that contract** (planned, in this order):
@@ -660,7 +664,7 @@ Selected via `--format`:
 
 All eight formats preserve typed analysis failures separately from policy violations. Failures
 always count as errors, cannot be baselined or fixed, and retain a stable class plus resource
-location where available. See the [output-format reference](../site/reference/output-formats/index.md).
+location where available. See the [output-format reference](https://alint.org/docs/reference/output-formats/).
 
 ## Full example
 
@@ -740,7 +744,7 @@ A new kind follows the repository's spec-driven workflow, not only a trait imple
 6. Update roadmap/design status only when the implementation and evidence ship together.
 
 The authoritative checklist is
-[`docs/development/rule-authoring.md`](https://github.com/asamarts/alint/blob/main/docs/development/rule-authoring.md),
+[`docs/development/rule-authoring.md`](https://github.com/zeropier/alint/blob/main/docs/development/rule-authoring.md),
 with non-negotiable invariants in
-[`constitution.md`](https://github.com/asamarts/alint/blob/main/docs/design/constitution.md) and
-the [spec-driven development guide](https://github.com/asamarts/alint/blob/main/docs/design/spec-driven-development.md).
+[`constitution.md`](https://github.com/zeropier/alint/blob/main/docs/design/constitution.md) and
+the [spec-driven development guide](https://github.com/zeropier/alint/blob/main/docs/design/spec-driven-development.md).

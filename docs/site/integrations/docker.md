@@ -10,7 +10,7 @@ A distroless multi-arch image is published to ghcr.io on every alint release.
 ## Run against the current directory
 
 ```bash
-docker run --rm -v "$PWD:/repo" ghcr.io/asamarts/alint:latest
+docker run --rm -v "$PWD:/repo" ghcr.io/zeropier/alint:latest
 ```
 
 The image's `WORKDIR` is `/repo`, so the bind-mount lets alint see your repo as if it were running on the host.
@@ -18,17 +18,17 @@ The image's `WORKDIR` is `/repo`, so the bind-mount lets alint see your repo as 
 ## Pin to a version
 
 ```bash
-docker run --rm -v "$PWD:/repo" ghcr.io/asamarts/alint:v0.20.1 check
+docker run --rm -v "$PWD:/repo" ghcr.io/zeropier/alint:v0.24.0 check
 ```
 
-Tags published per release: the exact git tag (`:v0.20.1`), the bare semver (`:0.20.1`), the `<major>.<minor>` channel (`:0.20`), and `:latest`.
+Tags published per release: the exact git tag (`:v0.24.0`), the bare semver (`:0.24.0`), the `<major>.<minor>` channel (`:0.24`), and `:latest`.
 
 ## Apply auto-fixes
 
 The default user is the distroless `nonroot` user (UID 65532). For `alint fix` to write with host file ownership preserved, pass `-u`:
 
 ```bash
-docker run --rm -u $(id -u):$(id -g) -v "$PWD:/repo" ghcr.io/asamarts/alint:latest fix
+docker run --rm -u $(id -u):$(id -g) -v "$PWD:/repo" ghcr.io/zeropier/alint:latest fix
 ```
 
 Without `-u`, fixed files end up owned by UID 65532 on the host — annoying to clean up.
@@ -46,7 +46,7 @@ For one-shot lint runs in CI systems that prefer containers over running custom 
 ```yaml
 # Generic CI (GitLab, Drone, BuildKite, …)
 script:
-  - docker run --rm -v "$PWD:/repo" ghcr.io/asamarts/alint:v0.20.1 check --format json
+  - docker run --rm -v "$PWD:/repo" ghcr.io/zeropier/alint:v0.24.0 check --format json
 ```
 
 For GitHub Actions specifically, the [official Action](/docs/integrations/github-actions/) is more ergonomic.

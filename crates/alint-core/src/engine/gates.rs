@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 use crate::rule::{Rule, Violation};
-use crate::walker::FileIndex;
+use crate::scope::ChangedPaths;
+use crate::walker::{FileEntry, FileIndex};
 use crate::when::WhenEnv;
 
 use super::{
@@ -14,7 +16,110 @@ use super::{
     visit_active_rule_tree_with_registry, visit_rule_tree_with_registry,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread's `build_git_tracked_indexes` searched for
+    /// the tracked paths an ignore file hid.
+    pub(super) static HIDDEN_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What one pass judges `--changed` against: the index, the files this `fix`
+/// run created, and what each top-level rule's trigger scope takes of the
+/// changed paths ([`crate::relation::TriggerScope`]), found once and read by
+/// every gate of the pass, before the manifests are resolved and after.
+pub(super) struct ChangedPass<'a> {
+    pub(super) index: &'a FileIndex,
+    pub(super) created: Option<&'a HashSet<PathBuf>>,
+    /// The changed set, `None` for a full run.
+    changed: Option<&'a HashSet<PathBuf>>,
+    /// Those of the changed paths Git lists as a directory.
+    directories: &'a HashSet<PathBuf>,
+    /// The changed set and the created files, indexed once, when a trigger
+    /// scope first reads them.
+    paths: OnceLock<ChangedPaths<'a>>,
+    /// The address of each top-level rule's trigger scope, with what it takes
+    /// once found. A nested rule's (none is built today) is found anew.
+    triggers: Vec<(usize, OnceLock<TriggerHits>)>,
+}
+
+/// What a trigger scope takes of one pass's changed paths
+/// ([`crate::relation::TriggerScope::hits`]).
+#[derive(Debug)]
+struct TriggerHits {
+    /// A changed path runs the rule whatever the manifests say.
+    runs: bool,
+    /// The changes that run it when the manifests keep them.
+    pending: Vec<(usize, usize)>,
+}
+
+/// The address of a trigger scope, which identifies a top-level rule's for
+/// the length of a pass: the engine holds the rule.
+fn trigger_address(trigger: &crate::relation::TriggerScope) -> usize {
+    std::ptr::from_ref(trigger) as usize
+}
+
+impl ChangedPass<'_> {
+    /// Whether `trigger` runs its rule: with the manifests resolved on the
+    /// index, or with every manifest-derived predicate left out.
+    fn trigger_runs(&self, trigger: &crate::relation::TriggerScope, manifests: bool) -> bool {
+        let Some(changed) = self.changed else {
+            return true;
+        };
+        let paths = self.paths.get_or_init(|| {
+            ChangedPaths::new(
+                changed
+                    .iter()
+                    .chain(self.created.into_iter().flatten())
+                    .map(PathBuf::as_path),
+                self.directories,
+            )
+        });
+        let find = || {
+            let mut pending = Vec::new();
+            let runs = trigger.hits(paths, self.index, &mut pending);
+            TriggerHits { runs, pending }
+        };
+        let address = trigger_address(trigger);
+        let found;
+        let hits = if let Some((_, hits)) = self.triggers.iter().find(|(at, _)| *at == address) {
+            hits.get_or_init(find)
+        } else {
+            found = find();
+            &found
+        };
+        hits.runs
+            || if manifests {
+                trigger.pending_runs(&hits.pending, paths, self.index)
+            } else {
+                !hits.pending.is_empty()
+            }
+    }
+}
+
 impl Engine {
+    /// The `--changed` gates of one pass over `index`, with the files this
+    /// `fix` run created (`None` for `check`).
+    pub(super) fn changed_pass<'a>(
+        &'a self,
+        index: &'a FileIndex,
+        created: Option<&'a HashSet<PathBuf>>,
+    ) -> ChangedPass<'a> {
+        let triggers = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.rule.trigger_scope())
+            .map(|trigger| (trigger_address(trigger), OnceLock::new()))
+            .collect();
+        ChangedPass {
+            index,
+            created,
+            changed: self.changed_paths.as_ref(),
+            directories: &self.changed_directories,
+            paths: OnceLock::new(),
+            triggers,
+        }
+    }
+
     /// Resolve active Git dependencies from each configured rule tree's
     /// capability metadata. The vector stays aligned with `self.entries`.
     pub(super) fn git_requirements(
@@ -129,7 +234,13 @@ impl Engine {
             .filter(|e| set.contains(&*e.path) || created.is_some_and(|c| c.contains(&*e.path)))
             .cloned()
             .collect();
-        let filtered = FileIndex::from_entries(entries);
+        let escaping = full
+            .escaping_symlinks()
+            .iter()
+            .filter(|p| set.contains(p.as_ref()) || created.is_some_and(|c| c.contains(p.as_ref())))
+            .cloned()
+            .collect();
+        let filtered = FileIndex::from_entries_with_escaping(entries, escaping);
         full.share_relation_caches(&filtered);
         Some(filtered)
     }
@@ -155,11 +266,21 @@ impl Engine {
     ///   any nested per-file consultation by these rules still
     ///   works against the same index.
     ///
-    /// Build cost: O(N) per mode (one `HashSet` lookup or one
-    /// `dir_has_tracked_files` walk per entry). Amortised across
-    /// however many rules opt into each mode.
+    /// Both start from the walked entries plus the tracked files the walk
+    /// left out only because an ignore file excludes them, with their
+    /// directories (`tracked_entries_ignore_files_hid`): a force-added file
+    /// is tracked whatever `.gitignore` says (#503, ADR-0033 decision 3).
+    ///
+    /// Build cost: one `HashSet` lookup per walked entry, shared by the two
+    /// views, and for `dir_aware` one per directory, after one pass over the
+    /// tracked paths for the directories above them. Only when the walk left
+    /// out a tracked path, so that fewer walked entries are tracked than git
+    /// tracks paths, does the search for what an ignore file hid run: a lookup
+    /// per tracked path and a `stat` for each one the walk left out. Amortised
+    /// across however many rules opt into each mode.
     pub(super) fn build_git_tracked_indexes(
         &self,
+        root: &Path,
         full: &FileIndex,
         tracked: Option<&std::collections::HashSet<std::path::PathBuf>>,
     ) -> Option<GitTrackedIndexes> {
@@ -195,39 +316,69 @@ impl Engine {
             });
         };
 
-        let file_only = if any_file_only {
-            let entries = full
+        // Whether git tracks each walked entry, by position. When every
+        // tracked path is a walked entry, the walk left none out, and the
+        // search for what an ignore file hid (which finds only paths the walk
+        // left out) is skipped: in most repositories it would find nothing.
+        let walked_tracked: Vec<bool> = full
+            .entries
+            .iter()
+            .map(|e| tracked.contains(&*e.path))
+            .collect();
+        let hidden = if walked_tracked.iter().filter(|&&t| t).count() == tracked.len() {
+            Vec::new()
+        } else {
+            #[cfg(test)]
+            HIDDEN_SEARCHES.set(HIDDEN_SEARCHES.get() + 1);
+            crate::walker::tracked_entries_ignore_files_hid(root, full, tracked)
+        };
+        // The walked entries and the hidden ones, each sorted by path, merged
+        // in that order as the walk sorts its own. `keep` is given an entry
+        // and whether git tracks its path.
+        let tracked_index = |keep: &dyn Fn(&FileEntry, bool) -> bool| {
+            let mut walked = full
                 .entries
                 .iter()
-                .filter(|e| !e.is_dir && tracked.contains(&*e.path))
-                .cloned()
-                .collect();
+                .zip(&walked_tracked)
+                .filter(|&(e, &is_tracked)| keep(e, is_tracked))
+                .map(|(e, _)| e)
+                .peekable();
+            let mut extra = hidden
+                .iter()
+                .filter(|e| keep(e, tracked.contains(&*e.path)))
+                .peekable();
+            let mut entries = Vec::new();
+            loop {
+                let next = match (walked.peek(), extra.peek()) {
+                    (Some(a), Some(b)) if b.path < a.path => extra.next(),
+                    (Some(_), _) => walked.next(),
+                    (None, _) => extra.next(),
+                };
+                let Some(entry) = next else { break };
+                entries.push(entry.clone());
+            }
             let index = FileIndex::from_entries(entries);
             full.share_relation_caches(&index);
-            Some(index)
-        } else {
-            None
+            index
         };
 
-        let dir_aware = if any_dir_aware {
-            let entries = full
-                .entries
-                .iter()
-                .filter(|e| {
-                    if e.is_dir {
-                        crate::git::dir_has_tracked_files(&e.path, tracked)
-                    } else {
-                        tracked.contains(&*e.path)
-                    }
-                })
-                .cloned()
-                .collect();
-            let index = FileIndex::from_entries(entries);
-            full.share_relation_caches(&index);
-            Some(index)
-        } else {
-            None
-        };
+        let file_only = any_file_only
+            .then(|| tracked_index(&|e: &FileEntry, is_tracked| !e.is_dir && is_tracked));
+
+        let dir_aware = any_dir_aware.then(|| {
+            // Each path with a tracked path at or below it, as
+            // `git::dir_has_tracked_files` defines it: one lookup per
+            // directory instead of a scan of every tracked path.
+            let tracked_dirs: std::collections::HashSet<&Path> =
+                tracked.iter().flat_map(|path| path.ancestors()).collect();
+            tracked_index(&|e: &FileEntry, is_tracked| {
+                if e.is_dir {
+                    tracked_dirs.contains(&*e.path)
+                } else {
+                    is_tracked
+                }
+            })
+        });
 
         Some(GitTrackedIndexes {
             file_only,
@@ -254,8 +405,7 @@ impl Engine {
     /// top-level rules matter.
     pub(super) fn needs_tree_files(
         &self,
-        index: &FileIndex,
-        created: Option<&HashSet<PathBuf>>,
+        pass: &ChangedPass<'_>,
         per_file_on_filtered: bool,
     ) -> bool {
         self.entries.iter().any(|entry| {
@@ -281,7 +431,7 @@ impl Engine {
             rule.git_tracked_mode() == crate::rule::GitTrackedMode::Off
                 && !rule.requires_full_index()
                 && !self.dependency_changed(rule)
-                && !self.skip_for_changed(rule, index, created)
+                && !self.skip_for_changed(rule, pass)
         })
     }
 
@@ -297,19 +447,28 @@ impl Engine {
             .any(|dep| crate::pathsafe::normalize_confined(dep).is_some_and(|p| set.contains(&p)))
     }
 
-    pub(super) fn skip_for_changed(
-        &self,
-        rule: &dyn Rule,
-        index: &FileIndex,
-        created: Option<&HashSet<PathBuf>>,
-    ) -> bool {
+    pub(super) fn skip_for_changed(&self, rule: &dyn Rule, pass: &ChangedPass<'_>) -> bool {
         let Some(set) = &self.changed_paths else {
             return false;
         };
         if self.dependency_changed(rule) {
             return false;
         }
-        let Some(scope) = rule.path_scope() else {
+        // A rule that reads relations runs when a changed path is one their
+        // selectors read (design `v0.23/selectors-and-constraints.md` section
+        // 9); it then sees the full index, as every full-index rule does.
+        if let Some(trigger) = rule.trigger_scope() {
+            return !pass.trigger_runs(trigger, true);
+        }
+        // A full-index per-file rule (e.g. `markdown_paths_resolve`,
+        // `markdown_links_resolve`) is never `--changed`-skipped by its own
+        // path scope: a change outside its scope (a deleted target) can still
+        // change its verdict in both `check --changed` and `fix --changed`.
+        if rule.as_per_file().is_some() && rule.requires_full_index() {
+            return false;
+        }
+        let (index, created) = (pass.index, pass.created);
+        let Some(scope) = effective_path_scope(rule) else {
             return false;
         };
         // If manifest resolution failed, matching through the unavailable set
@@ -341,12 +500,14 @@ impl Engine {
     /// Manifest membership itself cannot decide whether its own source should
     /// be read. Match the configured globs and every already-resolved
     /// non-manifest predicate; if none can see a changed/created path, the rule
-    /// is invocation-inactive and its manifest remains untouched.
+    /// is invocation-inactive and its manifest remains untouched. A rule with a
+    /// trigger scope is judged by it, with the manifest predicates of its
+    /// selectors left out, so that a change it cannot run on reads none of the
+    /// manifests they consult ([`Self::resolve_manifest_paths`]).
     pub(super) fn skip_for_changed_without_manifest(
         &self,
         rule: &dyn Rule,
-        index: &FileIndex,
-        created: Option<&HashSet<PathBuf>>,
+        pass: &ChangedPass<'_>,
     ) -> bool {
         let Some(set) = &self.changed_paths else {
             return false;
@@ -354,12 +515,18 @@ impl Engine {
         if self.dependency_changed(rule) {
             return false;
         }
+        if let Some(trigger) = rule.trigger_scope() {
+            return !pass.trigger_runs(trigger, false);
+        }
+        if rule.as_per_file().is_some() && rule.requires_full_index() {
+            return false;
+        }
         let Some(scope) = effective_path_scope(rule) else {
             return false;
         };
         !set.iter()
-            .chain(created.into_iter().flatten())
-            .any(|path| scope.matches_without_manifest(path, index))
+            .chain(pass.created.into_iter().flatten())
+            .any(|path| scope.matches_without_manifest(path, pass.index))
     }
 
     /// Whether a fix for `violation` under `rule` would write OUTSIDE the
@@ -478,7 +645,10 @@ impl Engine {
             return Ok(());
         }
         let mut refs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        self.visit_active_rules(index, when_env, &mut |rule, _spec| {
+        // Refs read from the environment or set in a `sensitive: true` rule;
+        // an error leaves them out.
+        let mut secret_refs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        self.visit_active_rules(index, when_env, &mut |rule, spec| {
             // Per-file rules expose their scope via `PerFileRule::path_scope`
             // (the `Rule::path_scope` default is `None`); rule-major rules
             // expose it via `Rule::path_scope`. changed_since is a per-file
@@ -493,6 +663,9 @@ impl Engine {
                 && let Some(since) = filter.changed_since()
             {
                 refs.insert(since.to_string());
+                if spec.is_some_and(|spec| spec.field_is_sensitive("scope_filter")) {
+                    secret_refs.insert(since.to_string());
+                }
             }
             Ok(())
         })?;
@@ -508,7 +681,15 @@ impl Engine {
                 Ok(None) => {
                     map.insert(since, std::collections::HashSet::new());
                 }
-                Err(crate::git::CommitRangeError::BadRange { stderr }) => {
+                Err(crate::git::CommitRangeError::BadRange { mut stderr }) => {
+                    let mut since = since;
+                    if secret_refs.contains(&since) {
+                        // Git quotes the ref, or only part of it (`a:b` is
+                        // "invalid object name 'a'"), so its message is left
+                        // out whole.
+                        crate::git::BAD_RANGE_MESSAGE_LEFT_OUT.clone_into(&mut stderr);
+                        crate::CONFIGURATION_MASK.clone_into(&mut since);
+                    }
                     return Err(crate::error::Error::Other(format!(
                         "scope_filter.changed_since: could not resolve `{since}...HEAD`: \
                          {stderr}. Common cause: shallow clone. In a GitHub Actions PR \
@@ -563,10 +744,20 @@ impl Engine {
     pub(super) fn resolve_manifest_paths(
         &self,
         root: &Path,
-        index: &FileIndex,
         when_env: &WhenEnv<'_>,
-        created: Option<&HashSet<PathBuf>>,
+        pass: &ChangedPass<'_>,
     ) -> Result<()> {
+        self.resolve_manifest_paths_with_context(root, when_env, pass, None)
+    }
+
+    pub(super) fn resolve_manifest_paths_with_context(
+        &self,
+        root: &Path,
+        when_env: &WhenEnv<'_>,
+        pass: &ChangedPass<'_>,
+        cache_ctx: Option<&crate::Context<'_>>,
+    ) -> Result<()> {
+        let index = pass.index;
         if index.manifest_paths_initialized() {
             return Ok(());
         }
@@ -579,6 +770,14 @@ impl Engine {
             String,
             Vec<crate::scope_filter::ManifestPredicate>,
         > = std::collections::BTreeMap::new();
+        // Groups a rule reads from the environment or marks `sensitive: true`;
+        // a warning leaves their manifest out.
+        let mut secret_groups: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        // Groups a rule's own scope reads, which may warn when empty; a
+        // trigger scope's (below) are read only to decide whether a rule runs.
+        let mut scope_groups: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for entry in &self.entries {
             if entry
                 .when
@@ -586,7 +785,7 @@ impl Engine {
                 .is_some_and(|expr| !matches!(expr.evaluate(when_env), Ok(true)))
                 || (!entry.expect_matches()
                     && !entry.rule.requires_full_index()
-                    && self.skip_for_changed_without_manifest(entry.rule.as_ref(), index, created))
+                    && self.skip_for_changed_without_manifest(entry.rule.as_ref(), pass))
             {
                 continue;
             }
@@ -596,11 +795,33 @@ impl Engine {
                 entry.spec.as_deref(),
                 index,
                 when_env,
-                &mut |rule, _spec| {
+                &mut |rule, spec| {
                     if let Some(scope) = effective_path_scope(rule)
                         && let Some(filter) = scope.scope_filter()
                     {
+                        let secret =
+                            spec.is_some_and(|spec| spec.field_is_sensitive("scope_filter"));
                         for pred in filter.manifest_predicates() {
+                            if secret {
+                                secret_groups.insert(pred.cache_key().to_string());
+                            }
+                            scope_groups.insert(pred.cache_key().to_string());
+                            groups
+                                .entry(pred.cache_key().to_string())
+                                .or_default()
+                                .push(pred.clone());
+                        }
+                    }
+                    // Under `--changed`, the manifests a trigger scope's
+                    // selectors read decide whether its rule runs; resolved
+                    // here once, the relations read the same sets. A rule no
+                    // changed path can run without them (judged with every
+                    // manifest predicate left out) needs none of them read.
+                    if self.changed_paths.is_some()
+                        && let Some(trigger) = rule.trigger_scope()
+                        && !self.skip_for_changed_without_manifest(rule, pass)
+                    {
+                        for pred in trigger.manifest_predicates() {
                             groups
                                 .entry(pred.cache_key().to_string())
                                 .or_default()
@@ -625,9 +846,9 @@ impl Engine {
             // typed failure before policy evaluation.
             let rep = &group[0];
             let resolution = crate::scope_filter::read_manifest_confined(root, rep.source())
-                .and_then(|text| rep.resolve_set(&text));
+                .and_then(|text| rep.resolve_entries_with_context(cache_ctx, &text));
             let set = match resolution {
-                Ok(resolved) => crate::scope_filter::ManifestSet::from_paths(resolved),
+                Ok(resolved) => crate::scope_filter::ManifestSet::from_entries(resolved),
                 Err(failure) => {
                     failures.insert(key.clone(), failure);
                     crate::scope_filter::ManifestSet::from_paths(Vec::new())
@@ -638,15 +859,20 @@ impl Engine {
             // not duplicate log-only warnings.
             if !failures.contains_key(&key)
                 && set.is_empty()
+                && scope_groups.contains(&key)
                 && group
                     .iter()
                     .any(crate::scope_filter::ManifestPredicate::warns_on_empty)
             {
+                let source = if secret_groups.contains(&key) {
+                    crate::CONFIGURATION_MASK.to_string()
+                } else {
+                    rep.source().display().to_string()
+                };
                 tracing::warn!(
-                    "scope_filter.include_manifest_paths: `{}` resolved to no paths (the manifest \
-                     declares none), so the rule matches nothing. Set `expect_nonempty: false` if \
-                     that is intended.",
-                    rep.source().display()
+                    "scope_filter.include_manifest_paths: `{source}` resolved to no paths (the \
+                     manifest declares none), so the rule matches nothing. Set \
+                     `expect_nonempty: false` if that is intended."
                 );
             }
             paths.insert(key, set);

@@ -18,7 +18,7 @@ use super::rule_pages::{
 /// GitHub repo-relative base for source-of-truth links rendered
 /// into the bundled-ruleset pages. Pinned to `main` so readers
 /// always land on the latest version of each ruleset.
-const ALINT_REPO_BLOB_URL: &str = "https://github.com/asamarts/alint/blob/main";
+const ALINT_REPO_BLOB_URL: &str = "https://github.com/zeropier/alint/blob/main";
 
 /// One rule of a bundled ruleset as written in its YAML file: the
 /// author's comments about it, rendered as markdown, and its
@@ -295,9 +295,10 @@ pub(super) fn overview_paragraph(lines: &[String]) -> String {
     out.join("\n")
 }
 
-/// The ruleset's top-level `facts:` block, verbatim, if it has one.
-fn facts_block(yaml_text: &str) -> Option<String> {
-    let mut lines = yaml_text.lines().skip_while(|l| l.trim_end() != "facts:");
+/// A ruleset's top-level YAML block for `header` (e.g. `"facts:"`,
+/// `"selectors:"`, `"relations:"`), verbatim, if present.
+fn top_level_block(yaml_text: &str, header: &str) -> Option<String> {
+    let mut lines = yaml_text.lines().skip_while(|l| l.trim_end() != header);
     let first = lines.next()?;
     let mut block = vec![first.to_string()];
     for line in lines {
@@ -315,6 +316,21 @@ fn facts_block(yaml_text: &str) -> Option<String> {
     Some(block.join("\n"))
 }
 
+/// The ruleset's top-level `facts:` block, verbatim, if it has one.
+fn facts_block(yaml_text: &str) -> Option<String> {
+    top_level_block(yaml_text, "facts:")
+}
+
+/// The ruleset's top-level `selectors:` block, verbatim, if it has one.
+fn selectors_block(yaml_text: &str) -> Option<String> {
+    top_level_block(yaml_text, "selectors:")
+}
+
+/// The ruleset's top-level `relations:` block, verbatim, if it has one.
+fn relations_block(yaml_text: &str) -> Option<String> {
+    top_level_block(yaml_text, "relations:")
+}
+
 /// A rule's message as one line, fit for a table cell.
 fn table_cell(text: &str) -> String {
     text.split_whitespace()
@@ -327,10 +343,10 @@ fn table_cell(text: &str) -> String {
 /// so it can never be removed by a cap; a long author-written overview is
 /// shortened with an explicit ellipsis rather than presented as a complete but
 /// grammatically broken sentence.
-pub(super) fn ruleset_meta_description(name: &str, overview_md: &str) -> String {
+pub(super) fn ruleset_meta_description(name: &str, rev: &str, overview_md: &str) -> String {
     const MAX_CHARS: usize = 158;
 
-    let lead = format!("{name}@v1 bundled alint ruleset");
+    let lead = format!("{name}@{rev} bundled alint ruleset");
     let opening = strip_markup(&first_overview_sentence(overview_md));
     let opening = meta_desc_clean(&opening, usize::MAX);
     if opening.chars().count() < 25 {
@@ -376,16 +392,18 @@ pub(super) fn ruleset_meta_description(name: &str, overview_md: &str) -> String 
 /// emits a warning in that case so the gap surfaces.
 pub(super) fn render_ruleset_page(
     name: &str,
+    rev: &str,
     overview_md: &str,
     yaml_text: &str,
     rel_repo_path: &str,
-    yaml: &yaml_serde::Value,
+    yaml: &ayaml::Value,
     kind_to_family: &std::collections::HashMap<String, String>,
 ) -> String {
+    let is_v2 = yaml.get("version").and_then(ayaml::Value::as_u64) == Some(2);
     let mut out = String::new();
     let _ = writeln!(&mut out, "---");
-    let _ = writeln!(&mut out, "title: '{name}@v1'");
-    let ruleset_desc = ruleset_meta_description(name, overview_md);
+    let _ = writeln!(&mut out, "title: '{name}@{rev}'");
+    let ruleset_desc = ruleset_meta_description(name, rev, overview_md);
     let _ = writeln!(
         &mut out,
         "description: '{}'",
@@ -405,19 +423,28 @@ pub(super) fn render_ruleset_page(
         let _ = writeln!(&mut out, "## Adopt with");
         let _ = writeln!(&mut out);
         let _ = writeln!(&mut out, "```yaml");
+        if is_v2 {
+            let _ = writeln!(&mut out, "version: 2");
+        }
         let _ = writeln!(&mut out, "extends:");
-        let _ = writeln!(&mut out, "  - alint://bundled/{name}@v1");
+        let _ = writeln!(&mut out, "  - alint://bundled/{name}@{rev}");
         let _ = writeln!(&mut out, "```");
         let _ = writeln!(&mut out);
     }
 
+    let selectors = selectors_block(yaml_text);
+    let relations = relations_block(yaml_text);
     let rules = yaml
         .get("rules")
         .and_then(|r| r.as_sequence())
         .filter(|r| !r.is_empty());
     let Some(rules) = rules else {
-        let _ = writeln!(&mut out, "_(No rules: this ruleset is a placeholder.)_");
-        let _ = writeln!(&mut out);
+        if selectors.is_none() && relations.is_none() {
+            let _ = writeln!(&mut out, "_(No rules: this ruleset is a placeholder.)_");
+            let _ = writeln!(&mut out);
+        } else {
+            write_v2_blocks(&mut out, selectors.as_deref(), relations.as_deref());
+        }
         write_ruleset_source(&mut out, rel_repo_path);
         return out;
     };
@@ -434,6 +461,8 @@ pub(super) fn render_ruleset_page(
         write_rule_section(&mut out, &id, rule, sources.get(&id), kind_to_family);
     }
 
+    write_v2_blocks(&mut out, selectors.as_deref(), relations.as_deref());
+
     if let Some(facts) = facts_block(yaml_text) {
         let _ = writeln!(&mut out, "## Facts");
         let _ = writeln!(&mut out);
@@ -449,13 +478,46 @@ pub(super) fn render_ruleset_page(
         let _ = writeln!(&mut out);
     }
 
-    write_ruleset_customize(&mut out, name, rules);
+    write_ruleset_customize(&mut out, name, rev, is_v2, rules);
     write_ruleset_source(&mut out, rel_repo_path);
     out
 }
 
+/// Emit `## Selectors` and `## Relations` sections for `version: 2` bundled
+/// rulesets so consumers adopting via `as:` can inspect the exported names.
+fn write_v2_blocks(out: &mut String, selectors: Option<&str>, relations: Option<&str>) {
+    if let Some(selectors) = selectors {
+        let _ = writeln!(out, "## Selectors");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Named selectors declared by this `version: 2` ruleset. Bind an alias (`as: <alias>`) \
+             on the `extends:` entry to reference them as `<alias>.<name>` in your own relations."
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "```yaml");
+        let _ = writeln!(out, "{selectors}");
+        let _ = writeln!(out, "```");
+        let _ = writeln!(out);
+    }
+    if let Some(relations) = relations {
+        let _ = writeln!(out, "## Relations");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Named relations declared by this `version: 2` ruleset. Bind an alias (`as: <alias>`) \
+             on the `extends:` entry to reference them as `<alias>.<name>` in your own `constraint` rules."
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "```yaml");
+        let _ = writeln!(out, "{relations}");
+        let _ = writeln!(out, "```");
+        let _ = writeln!(out);
+    }
+}
+
 /// A string field of a rule mapping.
-fn str_field(rule: &yaml_serde::Value, key: &str) -> Option<String> {
+fn str_field(rule: &ayaml::Value, key: &str) -> Option<String> {
     rule.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
@@ -465,7 +527,7 @@ fn str_field(rule: &yaml_serde::Value, key: &str) -> Option<String> {
 /// `when:` fact gates. Two columns, and the ids as plain link text (which
 /// wraps at its hyphens, where a code span wouldn't), so the table fits the
 /// content width.
-fn write_ruleset_summary(out: &mut String, rules: &[yaml_serde::Value]) {
+fn write_ruleset_summary(out: &mut String, rules: &[ayaml::Value]) {
     let _ = writeln!(out, "## What it checks");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -529,7 +591,7 @@ fn write_ruleset_summary(out: &mut String, rules: &[yaml_serde::Value]) {
 fn write_rule_section(
     out: &mut String,
     id: &str,
-    rule: &yaml_serde::Value,
+    rule: &ayaml::Value,
     source: Option<&RuleSource>,
     kind_to_family: &std::collections::HashMap<String, String>,
 ) {
@@ -594,7 +656,13 @@ fn write_rule_section(
 /// The "Customize" section, with this ruleset's own ids: the first rule
 /// turned off, and the next rule that isn't already an error promoted to
 /// one (left out when every other rule is an error).
-fn write_ruleset_customize(out: &mut String, name: &str, rules: &[yaml_serde::Value]) {
+fn write_ruleset_customize(
+    out: &mut String,
+    name: &str,
+    rev: &str,
+    is_v2: bool,
+    rules: &[ayaml::Value],
+) {
     let first = str_field(&rules[0], "id").unwrap_or_default();
     let promote = rules[1..]
         .iter()
@@ -610,8 +678,11 @@ fn write_ruleset_customize(out: &mut String, name: &str, rules: &[yaml_serde::Va
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "```yaml");
+    if is_v2 {
+        let _ = writeln!(out, "version: 2");
+    }
     let _ = writeln!(out, "extends:");
-    let _ = writeln!(out, "  - alint://bundled/{name}@v1");
+    let _ = writeln!(out, "  - alint://bundled/{name}@{rev}");
     let _ = writeln!(out, "rules:");
     let _ = writeln!(out, "  - id: {first}");
     let _ = writeln!(out, "    level: off");
@@ -627,8 +698,11 @@ fn write_ruleset_customize(out: &mut String, name: &str, rules: &[yaml_serde::Va
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "```yaml");
+    if is_v2 {
+        let _ = writeln!(out, "version: 2");
+    }
     let _ = writeln!(out, "extends:");
-    let _ = writeln!(out, "  - url: alint://bundled/{name}@v1");
+    let _ = writeln!(out, "  - url: alint://bundled/{name}@{rev}");
     let _ = writeln!(out, "    except: [{first}]");
     let _ = writeln!(out, "```");
     let _ = writeln!(out);
@@ -649,36 +723,45 @@ fn write_ruleset_source(out: &mut String, rel_repo_path: &str) {
          [`{rel_repo_path}`]({ALINT_REPO_BLOB_URL}/{rel_repo_path}) in the alint repo.",
     );
 }
-/// One markdown page per `crates/alint-dsl/rulesets/v1/**/*.yml`,
+
+/// Split `<rev>/<name>` from a ruleset path relative to `crates/alint-dsl/rulesets/`.
+pub(super) fn split_ruleset_rev_name(rel_no_ext: &str) -> Result<(&str, &str)> {
+    rel_no_ext.split_once('/').with_context(|| {
+        format!("bundled ruleset path {rel_no_ext:?} must live under a `<rev>/` directory")
+    })
+}
+
+/// One markdown page per `crates/alint-dsl/rulesets/<rev>/**/*.yml`,
 /// summarising the ruleset's rules with their level / kind / message
 /// / policy URL. Slash-separated names (`hygiene/lockfiles`,
-/// `ci/github-actions`) are flattened with a `-` for the bundle
-/// filename so Starlight's autogen sidebar produces a flat list.
+/// `ci/github-actions`, `js/workspace-deps`) are flattened with a `-` for the
+/// bundle filename so Starlight's autogen sidebar produces a flat list.
 ///
-/// Each page now also carries:
+/// Each page carries:
 /// - An overview parsed from the YAML's leading comment block
 ///   (the natural-language description the ruleset author wrote
-///   above `version: 1`).
+///   above `version:`).
 /// - A `## Source` section with a link back to the canonical YAML
-///   in the alint repo plus the full file embedded as a fenced
-///   code block, so readers can see the exact rule definitions
-///   without leaving the docs.
+///   in the alint repo.
+struct RulesetEntry {
+    pretty: String,
+    rev: String,
+    flat_slug: String,
+    summary: String,
+}
+
 pub(super) fn generate_bundled_ruleset_pages(
     workspace: &Path,
     target_dir: &Path,
     kind_to_family: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
-    struct RulesetEntry {
-        pretty: String,
-        flat_slug: String,
-        summary: String,
-    }
-
     let rulesets_root = workspace.join(docs_paths::RULESETS_DIR);
     let bundled_dir = target_dir.join("bundled-rulesets");
     fs::create_dir_all(&bundled_dir)?;
 
     let mut entries: Vec<RulesetEntry> = Vec::new();
+    let mut seen_slugs: std::collections::BTreeMap<String, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
 
     for entry in walkdir_plain(&rulesets_root)? {
         let md = fs::metadata(&entry)?;
@@ -690,14 +773,27 @@ pub(super) fn generate_bundled_ruleset_pages(
             continue;
         }
         let rel = entry.strip_prefix(&rulesets_root).unwrap();
-        let pretty_name = rel.with_extension("");
-        let pretty_str = pretty_name.to_string_lossy().replace('\\', "/");
-        let flat_slug = pretty_str.replace('/', "-");
+        let rel_no_ext = rel.with_extension("").to_string_lossy().replace('\\', "/");
+        let (rev, name) = split_ruleset_rev_name(&rel_no_ext)?;
+        let pretty_str = name.to_string();
+        let rev_str = rev.to_string();
+        let flat_slug = if rev == "v1" {
+            pretty_str.replace('/', "-")
+        } else {
+            format!("{}-{rev}", pretty_str.replace('/', "-"))
+        };
+        if let Some(prev) = seen_slugs.insert(flat_slug.clone(), entry.clone()) {
+            anyhow::bail!(
+                "bundled ruleset page slug collision `{flat_slug}` between {} and {}",
+                prev.display(),
+                entry.display()
+            );
+        }
         let flat_filename = format!("{flat_slug}.md");
 
         let yaml_text =
             fs::read_to_string(&entry).with_context(|| format!("reading {}", entry.display()))?;
-        let yaml: yaml_serde::Value = yaml_serde::from_str(&yaml_text)
+        let yaml: ayaml::Value = alint_core::yaml::from_str(&yaml_text)
             .with_context(|| format!("parsing {}", entry.display()))?;
 
         // Repo-relative path for the source link, always forward-
@@ -710,6 +806,7 @@ pub(super) fn generate_bundled_ruleset_pages(
 
         let page = render_ruleset_page(
             &pretty_str,
+            &rev_str,
             &overview_md,
             &yaml_text,
             &rel_repo_path,
@@ -721,6 +818,7 @@ pub(super) fn generate_bundled_ruleset_pages(
 
         entries.push(RulesetEntry {
             pretty: pretty_str,
+            rev: rev_str,
             flat_slug,
             summary,
         });
@@ -731,7 +829,11 @@ pub(super) fn generate_bundled_ruleset_pages(
     // alint.org. Each entry shows a one-line summary (the first
     // sentence of the ruleset's leading comment block) so the
     // index is scannable without opening every page.
-    entries.sort_by(|a, b| a.pretty.cmp(&b.pretty));
+    entries.sort_by(|a, b| a.pretty.cmp(&b.pretty).then_with(|| a.rev.cmp(&b.rev)));
+    write_bundled_rulesets_index(&bundled_dir, &entries)
+}
+
+fn write_bundled_rulesets_index(bundled_dir: &Path, entries: &[RulesetEntry]) -> Result<()> {
     let mut index = String::new();
     let _ = writeln!(&mut index, "---");
     let _ = writeln!(&mut index, "title: Bundled Rulesets");
@@ -745,31 +847,32 @@ pub(super) fn generate_bundled_ruleset_pages(
     let _ = writeln!(&mut index);
     let _ = writeln!(
         &mut index,
-        "Adopt with `extends: [alint://bundled/<name>@v1]`. Each ruleset's full rule list lives on its own page below."
+        "Adopt with `extends: [alint://bundled/<name>@<rev>]` (`@v2` rulesets require `version: 2`). Each ruleset's full rule list lives on its own page below."
     );
     let _ = writeln!(&mut index);
     let _ = writeln!(&mut index, "## Currently shipped");
     let _ = writeln!(&mut index);
-    for e in &entries {
+    for e in entries {
         if e.summary.is_empty() {
             let _ = writeln!(
                 &mut index,
-                "- [`{name}@v1`](/docs/bundled-rulesets/{slug}/)",
+                "- [`{name}@{rev}`](/docs/bundled-rulesets/{slug}/)",
                 name = e.pretty,
+                rev = e.rev,
                 slug = e.flat_slug
             );
         } else {
             let _ = writeln!(
                 &mut index,
-                "- [`{name}@v1`](/docs/bundled-rulesets/{slug}/) — {summary}",
+                "- [`{name}@{rev}`](/docs/bundled-rulesets/{slug}/) — {summary}",
                 name = e.pretty,
+                rev = e.rev,
                 slug = e.flat_slug,
                 summary = e.summary,
             );
         }
     }
     fs::write(bundled_dir.join("index.md"), index)?;
-
     Ok(())
 }
 

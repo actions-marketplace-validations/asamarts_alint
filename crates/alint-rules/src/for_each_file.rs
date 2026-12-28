@@ -157,7 +157,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
     }
     let select_scope = resolve_select(opts.select, &spec.id)?;
     let when_iter = parse_when_iter(spec, opts.when_iter.as_deref())?;
-    let require = compile_nested_require(&spec.id, opts.require)?;
+    let require = compile_nested_require(spec, opts.require)?;
     Ok(Box::new(ForEachFileRule {
         id: spec.id.clone(),
         level: spec.level,
@@ -194,9 +194,14 @@ mod tests {
 
     #[test]
     fn passes_when_every_file_has_required_sibling() {
-        let require: Vec<NestedRuleSpec> =
-            vec![yaml_serde::from_str("kind: file_exists\npaths: \"{dir}/{stem}.h\"\n").unwrap()];
-        let require = compile_nested_require("t", require).unwrap();
+        let require: Vec<NestedRuleSpec> = vec![
+            alint_core::yaml::from_str("kind: file_exists\npaths: \"{dir}/{stem}.h\"\n").unwrap(),
+        ];
+        let require = compile_nested_require(
+            &crate::test_support::spec_yaml("id: t\nkind: for_each_dir\nlevel: error\n"),
+            require,
+        )
+        .unwrap();
         let r = ForEachFileRule {
             id: "t".into(),
             level: Level::Error,
@@ -213,27 +218,21 @@ mod tests {
             ("src/bar.h", false),
         ]);
         let reg = registry();
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: Some(&reg),
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx).with_registry(Some(&reg));
         let v = r.evaluate(&ctx).unwrap();
         assert!(v.is_empty(), "unexpected: {v:?}");
     }
 
     #[test]
     fn violates_per_missing_sibling() {
-        let require: Vec<NestedRuleSpec> =
-            vec![yaml_serde::from_str("kind: file_exists\npaths: \"{dir}/{stem}.h\"\n").unwrap()];
-        let require = compile_nested_require("t", require).unwrap();
+        let require: Vec<NestedRuleSpec> = vec![
+            alint_core::yaml::from_str("kind: file_exists\npaths: \"{dir}/{stem}.h\"\n").unwrap(),
+        ];
+        let require = compile_nested_require(
+            &crate::test_support::spec_yaml("id: t\nkind: for_each_dir\nlevel: error\n"),
+            require,
+        )
+        .unwrap();
         let r = ForEachFileRule {
             id: "t".into(),
             level: Level::Error,
@@ -250,18 +249,7 @@ mod tests {
             ("src/baz.c", false), // no baz.h
         ]);
         let reg = registry();
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: Some(&reg),
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx).with_registry(Some(&reg));
         let v = r.evaluate(&ctx).unwrap();
         assert_eq!(v.len(), 2);
         assert!(v.iter().all(|v| v.message == "add the matching header"));

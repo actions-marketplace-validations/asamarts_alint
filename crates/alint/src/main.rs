@@ -80,14 +80,61 @@ fn error_is_internal(err: &anyhow::Error) -> bool {
     })
 }
 
+/// The values the environment supplied to the loaded config's top-level
+/// fields ([`alint_core::Config::environment_values`]). An error met after the
+/// load (an invalid `ignore:` glob in the walk, a fact that cannot be
+/// evaluated) can quote one, so [`terminal_error`] removes them via one
+/// set-backed Aho-Corasick redactor.
+static ENVIRONMENT_VALUES: std::sync::LazyLock<std::sync::Mutex<alint_core::EnvironmentRedactor>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(alint_core::EnvironmentRedactor::new()));
+
+/// Record `values` for [`redact_environment_values`] (used by the CLI and LSP
+/// tracing redaction hook).
+fn remember_environment_value_slice(values: &[String]) {
+    let mut known = ENVIRONMENT_VALUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.extend(values);
+}
+
+/// Record `config`'s environment values for [`redact_environment_values`].
+fn remember_environment_values(config: &alint_core::Config) {
+    remember_environment_value_slice(&config.environment_values);
+}
+
+/// `message` without the environment values of any config loaded so far.
+fn redact_environment_values(message: &str) -> std::borrow::Cow<'_, str> {
+    let mut known = ENVIRONMENT_VALUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match known.redact_lazy(message) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(message),
+        std::borrow::Cow::Owned(redacted) => std::borrow::Cow::Owned(redacted),
+    }
+}
+
+/// The pattern hints for `facts`, leaving out a pattern that holds an
+/// environment value of a config loaded so far
+/// ([`alint_core::pattern_hints::environment_fact_hints_with`]).
+fn fact_pattern_hints(
+    facts: &[alint_core::FactSpec],
+) -> Vec<alint_core::pattern_hints::ConfigHint> {
+    let mut known = ENVIRONMENT_VALUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.compile();
+    alint_core::pattern_hints::environment_fact_hints_with(facts, &known)
+}
+
 /// Render a multi-line top-level error without letting an untrusted newline
-/// escape the CLI's `alint:` record prefix.
+/// escape the CLI's `alint:` record prefix, and without the environment values
+/// of the loaded config ([`redact_environment_values`]).
 fn terminal_error(message: &str) -> impl std::fmt::Display + '_ {
-    struct Prefixed<'a>(&'a str);
+    struct Prefixed<'a>(std::borrow::Cow<'a, str>);
 
     impl std::fmt::Display for Prefixed<'_> {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let safe = term_multiline(self.0);
+            let safe = term_multiline(&self.0);
             for (index, line) in safe.split('\n').enumerate() {
                 if index > 0 {
                     formatter.write_str("\nalint: ")?;
@@ -98,7 +145,7 @@ fn terminal_error(message: &str) -> impl std::fmt::Display + '_ {
         }
     }
 
-    Prefixed(message)
+    Prefixed(redact_environment_values(message))
 }
 
 /// Whether the error chain carries an EPIPE: stdout's reader went away.
@@ -139,6 +186,7 @@ fn init_panic_hook() {
         return;
     }
     std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
         let location = info.location().map_or_else(
             || "(unknown)".to_string(),
             |l| format!("{}:{}", l.file(), l.line()),
@@ -149,32 +197,49 @@ fn init_panic_hook() {
             .copied()
             .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
             .unwrap_or("(non-string panic payload)");
-        let title = format!("alint panic: {payload}");
-        let body = format!(
-            "alint version: {ver}\n\
-             OS: {os}\n\
-             Panic location: {location}\n\
-             Panic message: {payload}\n\n\
-             Steps to reproduce:\n\
-             1. ...\n\
-             2. ...\n\
-             3. ...\n\n\
-             Expected behaviour:\n\n\
-             Actual behaviour:\n",
-            ver = ALINT_LONG_VERSION,
-            os = std::env::consts::OS,
+        let redacted_location = redact_environment_values(&location);
+        let redacted_payload = redact_environment_values(payload);
+        let url = format_panic_issue_url(&redacted_location, &redacted_payload);
+        let mut err = io::stderr().lock();
+        let safe_payload = term(&redacted_payload);
+        let safe_location = term(&redacted_location);
+        let _ = writeln!(
+            err,
+            "\nalint crashed unexpectedly. This is a bug - please file a report:"
         );
-        let url = format!(
-            "https://github.com/asamarts/alint/issues/new?title={}&body={}",
-            url_encode(&title),
-            url_encode(&body),
+        let _ = writeln!(err, "  {url}\n");
+        let _ = writeln!(err, "Panic: {safe_payload}");
+        let _ = writeln!(err, "Location: {safe_location}");
+        let _ = writeln!(
+            err,
+            "Re-run with `RUST_BACKTRACE=1` for the full backtrace."
         );
-        eprintln!("\nalint crashed unexpectedly. This is a bug - please file a report:");
-        eprintln!("  {url}\n");
-        eprintln!("Panic: {payload}");
-        eprintln!("Location: {location}");
-        eprintln!("Re-run with `RUST_BACKTRACE=1` for the full backtrace.");
     }));
+}
+
+fn format_panic_issue_url(location: &str, payload: &str) -> String {
+    let redacted_location = redact_environment_values(location);
+    let redacted_payload = redact_environment_values(payload);
+    let title = format!("alint panic: {redacted_payload}");
+    let body = format!(
+        "alint version: {ver}\n\
+         OS: {os}\n\
+         Panic location: {redacted_location}\n\
+         Panic message: {redacted_payload}\n\n\
+         Steps to reproduce:\n\
+         1. ...\n\
+         2. ...\n\
+         3. ...\n\n\
+         Expected behaviour:\n\n\
+         Actual behaviour:\n",
+        ver = ALINT_LONG_VERSION,
+        os = std::env::consts::OS,
+    );
+    format!(
+        "https://github.com/zeropier/alint/issues/new?title={}&body={}",
+        url_encode(&title),
+        url_encode(&body),
+    )
 }
 
 /// Minimal RFC 3986 percent-encoder for the panic-hook URL's query
@@ -211,18 +276,98 @@ fn tracing_ansi(color: &str, no_color: bool, stderr_tty: bool) -> bool {
     }
 }
 
+struct RedactingFieldFormatter;
+
+struct RedactingFieldVisitor<'a> {
+    writer: tracing_subscriber::fmt::format::Writer<'a>,
+    is_empty: bool,
+    result: std::fmt::Result,
+}
+
+impl RedactingFieldVisitor<'_> {
+    fn write_field(&mut self, field: &tracing::field::Field, rendered: &str) {
+        if self.result.is_err() {
+            return;
+        }
+        let sep = if self.is_empty { "" } else { " " };
+        self.is_empty = false;
+        let safe = term(rendered);
+        self.result = if field.name() == "message" {
+            write!(self.writer, "{sep}{safe}")
+        } else {
+            write!(self.writer, "{sep}{}={safe}", field.name())
+        };
+    }
+}
+
+impl tracing::field::Visit for RedactingFieldVisitor<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        // Redact raw `&str` BEFORE Debug-quoting so secrets containing `"` or
+        // `\` match the literal environment redactor instead of escaping past it.
+        let redacted = redact_environment_values(value);
+        if field.name() == "message" {
+            self.write_field(field, &redacted);
+        } else {
+            let quoted = format!("{:?}", redacted.as_ref());
+            self.write_field(field, &quoted);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let text = format!("{value:?}");
+        let redacted = redact_environment_values(&text);
+        self.write_field(field, &redacted);
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for RedactingFieldFormatter {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: tracing_subscriber::fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        let mut visitor = RedactingFieldVisitor {
+            writer,
+            is_empty: true,
+            result: Ok(()),
+        };
+        fields.record(&mut visitor);
+        visitor.result
+    }
+}
+
 fn init_tracing(color: &str) {
     use tracing_subscriber::{EnvFilter, fmt};
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let ansi = tracing_ansi(color, no_color, io::stderr().is_terminal());
-    let filter = EnvFilter::try_from_env("ALINT_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
-    // Diagnostics go to stderr, never stdout: a `warn!` (e.g. an empty
-    // `include_manifest_paths` set) must not corrupt `--format json`/SARIF, which
-    // machine consumers read from stdout. `fmt()`'s default writer is stdout.
+    let raw_log = std::env::var("ALINT_LOG").ok();
+    let mut filter = raw_log
+        .as_deref()
+        .and_then(|s| EnvFilter::try_new(s).ok())
+        .unwrap_or_else(|| EnvFilter::new("warn"));
+    // `lsp-server` logs raw JSON-RPC frames (including unsaved editor buffers
+    // and secrets) at `debug` via `log`, which `tracing-log` bridges into
+    // `tracing`. Cap `lsp_server` at `warn` unless the caller explicitly asked
+    // for `lsp_server` directives in `ALINT_LOG`.
+    if !raw_log.as_deref().is_some_and(|s| s.contains("lsp_server"))
+        && let Ok(directive) = "lsp_server=warn".parse()
+    {
+        filter = filter.add_directive(directive);
+    }
     let _ = fmt()
+        // Every field a diagnostic prints is a log field, often a path from the
+        // repository: its control characters print as escapes, so a file name
+        // cannot forge a record or drive the terminal, and the values the
+        // environment gave the loaded config are left out
+        // ([`redact_environment_values`]), as in `terminal_error`.
+        .fmt_fields(RedactingFieldFormatter)
         .with_env_filter(filter)
         .with_target(false)
         .with_ansi(ansi)
+        // Diagnostics go to stderr, never stdout: a `warn!` (e.g. an empty
+        // `include_manifest_paths` set) must not corrupt `--format json`/SARIF,
+        // which machine consumers read from stdout. `fmt()`'s default writer is
+        // stdout.
         .with_writer(std::io::stderr)
         .try_init();
 }
@@ -277,6 +422,43 @@ fn run(mut cli: Cli) -> Result<ExitCode> {
             "`--baseline` applies only to `check` and `fix` (the `baseline` \
              subcommand writes via `--output`)"
         );
+    }
+    // `--no-spawn` and `--untrusted` refuse what a loaded config would run and
+    // what alint would run for it (`suggest` runs Git to look for stale TODOs);
+    // a subcommand that loads no config and runs nothing would silently ignore
+    // them.
+    if let Some(flag) = cli.process_refusal()
+        && matches!(command, Command::Init { .. } | Command::Rules { .. })
+    {
+        bail!(
+            "`{flag}` applies only to `check`, `fix`, `baseline`, `list`, `explain`, \
+             `facts`, `validate-config`, `export-agents-md`, `suggest`, `test` and `lsp`; \
+             this subcommand loads no config and runs nothing"
+        );
+    }
+    if let Some(flag) = cli.process_refusal() {
+        // Git runs the commands a repository's own `.git/config` names, so a
+        // run that may not spawn runs no Git: `--changed` lists the changed
+        // files with Git, and nothing else here may run it either (a rule
+        // that needs Git is refused when the config loads). `alint test` runs
+        // Git only in the repository its sandbox makes.
+        if matches!(
+            command,
+            Command::Check { changed: true, .. }
+                | Command::Check { base: Some(_), .. }
+                | Command::Fix { changed: true, .. }
+                | Command::Fix { base: Some(_), .. }
+                | Command::Explain { changed: true, .. }
+                | Command::Explain { base: Some(_), .. }
+        ) {
+            bail!(
+                "`--changed` and `--base` list the changed files with Git, which runs the \
+                 commands a repository's Git configuration names; `{flag}` refuses them"
+            );
+        }
+        if !matches!(command, Command::Test { .. }) {
+            alint_core::git::deny_for_process();
+        }
     }
     if (cli.strict_baseline || cli.show_baselined) && !matches!(command, Command::Check { .. }) {
         bail!(
@@ -403,7 +585,7 @@ fn run(mut cli: Cli) -> Result<ExitCode> {
         Command::ValidateConfig { path, format } => cmd_validate_config(path, &format, &cli),
         Command::Lsp => {
             reject_non_human_format(&cli, "lsp")?;
-            cmd_lsp(cli.show_notes, cli.as_of, cli.registry())
+            cmd_lsp(&cli)
         }
         Command::Rules { command } => rules::run(&command, &cli),
     }
@@ -414,7 +596,10 @@ fn run(mut cli: Cli) -> Result<ExitCode> {
 /// by `init` and `lsp`, which — unlike `check`/`list`/`baseline`/… — take no
 /// `&cli` of their own.
 fn reject_non_human_format(cli: &Cli, cmd: &str) -> anyhow::Result<()> {
-    if cli.format != "human" {
+    if !matches!(
+        cli.format.to_ascii_lowercase().as_str(),
+        "human" | "pretty" | "text"
+    ) {
         anyhow::bail!(
             "`{cmd}` does not support `--format {}` - it produces no formatted report; drop `--format`",
             cli.format
@@ -424,7 +609,10 @@ fn reject_non_human_format(cli: &Cli, cmd: &str) -> anyhow::Result<()> {
 }
 
 fn reject_non_human_baseline_format(cli: &Cli) -> anyhow::Result<()> {
-    if cli.format != "human" {
+    if !matches!(
+        cli.format.to_ascii_lowercase().as_str(),
+        "human" | "pretty" | "text"
+    ) {
         anyhow::bail!(
             "`baseline` does not support `--format {}` - it writes the baseline file and a \
              human summary; drop `--format` (use `--quiet` to silence the summary)",
@@ -434,22 +622,39 @@ fn reject_non_human_baseline_format(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Start the LSP server over stdio. Blocks (running its own async
-/// runtime inside `alint-lsp`) until the client sends `exit` or
-/// disconnects; exits `0` after a clean `shutdown` + `exit`, `1` for an
-/// `exit` without `shutdown` (per the LSP specification).
-/// `--show-notes` lists informational notes on stderr after each check.
-fn cmd_lsp(
-    show_notes: bool,
-    analysis_time: Option<alint_core::AnalysisTime>,
-    registry: alint_core::RuleRegistry,
-) -> Result<ExitCode> {
-    let code = alint_lsp::run_stdio(alint_lsp::LspOptions {
-        show_notes,
-        analysis_time,
-        registry: Some(registry),
-    })
-    .context("running language server")?;
+/// Start the LSP server over stdio. Blocks (running its synchronous
+/// `lsp-server` transport loop and worker threads inside `alint-lsp`) until
+/// the client sends `exit` or disconnects; exits `0` after a clean
+/// `shutdown` + `exit`, `1` for an `exit` without `shutdown` (per the LSP
+/// specification).
+/// `--show-notes` lists informational notes on stderr after each check;
+/// `--config` lints every workspace folder with that config (trusted, as the
+/// user's own), `--no-gitignore` and `--no-spawn` apply as in `check`.
+fn cmd_lsp(cli: &Cli) -> Result<ExitCode> {
+    let config = match cli.config.first() {
+        Some(path) => {
+            // Resolved now, against the directory the editor started the
+            // server in, and checked, so a typo fails at startup rather than
+            // as a diagnostic on a file that does not exist.
+            let path = std::path::absolute(path)
+                .with_context(|| format!("resolving config path {}", path.display()))?;
+            if !path.is_file() {
+                bail!("config file not found: {}", path.display());
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    alint_lsp::set_tracing_env_hook(remember_environment_value_slice);
+    let options = alint_lsp::LspOptions::default()
+        .with_show_notes(cli.show_notes)
+        .with_analysis_time(cli.as_of)
+        .with_registry(Some(cli.registry()))
+        .with_config(config)
+        .with_no_gitignore(cli.no_gitignore)
+        .with_no_spawn(cli.no_spawn)
+        .with_untrusted(cli.untrusted);
+    let code = alint_lsp::run_stdio(options).context("running language server")?;
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
 
@@ -479,12 +684,7 @@ fn cmd_export_agents_md(opts: &ExportAgentsMdOptions, cli: &Cli) -> Result<ExitC
         section_title,
         include_info: opts.include_info,
     };
-    let registry = cli.registry();
-    export_agents_md::run(
-        cli.config.first().map(PathBuf::as_path),
-        &run_opts,
-        &registry,
-    )
+    export_agents_md::run(&run_opts, cli)
 }
 
 #[derive(Debug)]
@@ -512,8 +712,10 @@ fn cmd_suggest(path: &Path, opts: &SuggestOptions, cli: &Cli) -> Result<ExitCode
             .parse()
             .map_err(|e: String| anyhow::anyhow!(e))?
     };
-    let progress = progress::Progress::new(progress_mode);
-    let (mut out, _opts) = render_env(cli)?;
+    let (mut out, human_opts) = render_env(cli)?;
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let progress_color = tracing_ansi(&cli.color, no_color, io::stderr().is_terminal());
+    let progress = progress::Progress::with_style(progress_mode, progress_color, human_opts.glyphs);
     suggest::run(
         path,
         &suggest::RunOptions {
@@ -523,6 +725,9 @@ fn cmd_suggest(path: &Path, opts: &SuggestOptions, cli: &Cli) -> Result<ExitCode
             explain: opts.explain,
             quiet: cli.quiet,
             width: cli.width,
+            no_gitignore: cli.no_gitignore,
+            config_path: cli.config.first().cloned(),
+            glyphs: human_opts.glyphs,
         },
         &progress,
         &mut out,
@@ -530,6 +735,7 @@ fn cmd_suggest(path: &Path, opts: &SuggestOptions, cli: &Cli) -> Result<ExitCode
 }
 
 fn cmd_init(path: &Path, monorepo: bool) -> Result<ExitCode> {
+    check::require_directory(path)?;
     // Refuse to overwrite an existing `.alint.yml` (or any of
     // the other names the loader recognises). The user-visible
     // contract is: `alint init` is a one-shot scaffold; if a
@@ -571,5 +777,7 @@ fn cmd_init(path: &Path, monorepo: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(test)]
+mod registry_tests;
 #[cfg(test)]
 mod tests;

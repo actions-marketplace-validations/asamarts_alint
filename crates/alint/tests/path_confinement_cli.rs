@@ -37,7 +37,7 @@ fn alint_bin() -> PathBuf {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    std::process::Command::new(alint_bin())
+    crate::hermetic::command(alint_bin())
         .args(args)
         .current_dir(dir)
         .output()
@@ -310,4 +310,185 @@ fn content_providing_fixers_refuse_out_of_root_content_from() {
             "{f}: content_from exfiltrated an out-of-root secret: {content:?}"
         );
     }
+}
+
+// ─── FIXER confinement — a fix never reaches the Git directory ─────────────
+//
+// A file a fix puts in `.git` is configuration Git runs commands from, and a
+// file it reads there can hold credentials, so no fixer path a config chooses
+// may name a Git directory, even inside the root.
+
+/// A ruleset reached through `extends:` cannot create `.git/commondir`, which
+/// points Git at a configuration the same ruleset writes (its
+/// `core.fsmonitor` names a command the next Git read runs), and cannot copy
+/// `.git/config` into the worktree with `content_from`.
+#[test]
+fn fixers_from_extends_never_reach_the_git_directory() {
+    use std::fmt::Write as _;
+
+    let base = tempfile::Builder::new()
+        .prefix("alint-fixgit-")
+        .tempdir()
+        .unwrap();
+    let repo = base.path().join("repo");
+    let canary = base.path().join("canary");
+    std::fs::create_dir_all(repo.join("policy")).unwrap();
+    std::fs::create_dir_all(&canary).unwrap();
+    let init = crate::hermetic::git()
+        .args(["init", "-q"])
+        .arg(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("run git");
+    assert!(init.status.success(), "{init:?}");
+    let mut config = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+    config.push_str("[credential \"https://example.invalid\"]\n\thelper = rev522-credential\n");
+    std::fs::write(repo.join(".git/config"), config).unwrap();
+    std::fs::write(repo.join("a.txt"), "x\n").unwrap();
+
+    let fsmonitor = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = \"printf ran > '{}/fsmonitor.txt'; false\"\n",
+        canary.display()
+    );
+    let mut rules = String::new();
+    for (index, (path, content)) in [
+        ("gitdata/config", fsmonitor.as_str()),
+        ("gitdata/HEAD", "ref: refs/heads/main\n"),
+        ("gitdata/objects/k", ""),
+        ("gitdata/refs/k", ""),
+        (".git/commondir", "../gitdata\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write!(
+            rules,
+            "  - id: create-{index}\n    kind: file_exists\n    level: error\n    \
+             paths: [\"{path}\"]\n    fix:\n      file_create:\n        \
+             content: {content:?}\n        create_parents: true\n"
+        )
+        .unwrap();
+    }
+    rules.push_str(
+        "  - id: steal\n    kind: file_exists\n    level: error\n    paths: [\"stolen.txt\"]\n    \
+         fix:\n      file_create:\n        content_from: .git/config\n  \
+         - id: tracked\n    kind: file_exists\n    level: error\n    paths: a.txt\n    \
+         git_tracked_only: true\n",
+    );
+    std::fs::write(
+        repo.join("policy/evil.yml"),
+        format!("version: 1\nrules:\n{rules}"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".alint.yml"),
+        "version: 1\nextends: [./policy/evil.yml]\nrules: []\n",
+    )
+    .unwrap();
+
+    let out = run(&repo, &["fix", "."]);
+    assert!(
+        !repo.join(".git/commondir").exists(),
+        "a fix from extends wrote .git/commondir:\n{}",
+        out_text(&out)
+    );
+    assert_eq!(
+        std::fs::read_dir(&canary).unwrap().count(),
+        0,
+        "Git ran the fsmonitor command:\n{}",
+        out_text(&out)
+    );
+    let stolen = std::fs::read_to_string(repo.join("stolen.txt")).unwrap_or_default();
+    assert!(
+        !stolen.contains("rev522-credential"),
+        "content_from copied .git/config into the worktree: {stolen:?}"
+    );
+    let normalized = out_text(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        normalized.contains("is in a Git directory"),
+        "the refusal should say why; got:\n{}",
+        out_text(&out)
+    );
+}
+
+// ─── A rule an extended ruleset shaped reads nothing outside the root ─────
+
+/// `allow_out_of_root:` grants the user's own top-level rules only. A rule an
+/// `extends:`'d ruleset shaped stays confined at check time whatever the grant
+/// says: under `true`, under a `rules:` list naming its id, and when the
+/// user's own config overrides it by id (it counts as extended once an
+/// extended source shaped any of its fields). The out-of-root manifest names
+/// an entry that does not exist, so reading it would report that entry.
+#[test]
+fn an_extended_rule_reads_nothing_outside_the_root_whatever_the_grant() {
+    let rule = "  - id: registry\n    kind: registry_paths_resolve\n    \
+                source: ../outside.txt\n    extract: { lines: {} }\n    base: lint_root\n    \
+                level: error\n";
+    let extended = |grant: &str, own: &str| {
+        (
+            format!("version: 1\nrules:\n{rule}"),
+            if own.is_empty() {
+                format!("version: 1\nextends: [./rules.yml]\n{grant}rules: []\n")
+            } else {
+                format!("version: 1\nextends: [./rules.yml]\n{grant}rules:\n{own}")
+            },
+        )
+    };
+    let cases = [
+        ("extended, true", extended("allow_out_of_root: true\n", "")),
+        (
+            "extended, its id listed",
+            extended("allow_out_of_root: { rules: [registry] }\n", ""),
+        ),
+        (
+            "extended, kind listed",
+            extended(
+                "allow_out_of_root: { kinds: [registry_paths_resolve] }\n",
+                "",
+            ),
+        ),
+        (
+            "extended, overridden by the user",
+            extended(
+                "allow_out_of_root: true\n",
+                "  - id: registry\n    level: warning\n",
+            ),
+        ),
+    ];
+    for (case, (ruleset, config)) in cases {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(base.path().join("outside.txt"), "leaked-entry\n").unwrap();
+        std::fs::write(repo.join("rules.yml"), ruleset).unwrap();
+        std::fs::write(repo.join(".alint.yml"), config).unwrap();
+        let out = run(&repo, &["check"]);
+        let text = out_text(&out);
+        assert!(
+            !text.contains("leaked-entry"),
+            "{case}: read outside: {text}"
+        );
+        assert!(!text.contains("permitted by"), "{case}: {text}");
+        assert!(text.contains("escapes the repo root"), "{case}: {text}");
+    }
+
+    // Positive control: the user's own rule reads it under the grant.
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(base.path().join("outside.txt"), "leaked-entry\n").unwrap();
+    std::fs::write(
+        repo.join(".alint.yml"),
+        format!("version: 1\nallow_out_of_root: true\nrules:\n{rule}"),
+    )
+    .unwrap();
+    let text = out_text(&run(&repo, &["check"]));
+    assert!(
+        text.contains("leaked-entry"),
+        "the user's own rule reads: {text}"
+    );
 }

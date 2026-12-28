@@ -41,7 +41,15 @@ pub(crate) use options_schema_for;
 /// to reported paths.
 #[must_use]
 pub(crate) fn slash(path: impl AsRef<std::path::Path>) -> String {
-    path.as_ref().display().to_string().replace('\\', "/")
+    let path = path.as_ref();
+    if let Some(s) = path.to_str() {
+        return if s.contains('\\') {
+            s.replace('\\', "/")
+        } else {
+            s.to_owned()
+        };
+    }
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// One policy violation for a structured extractor that selected values a
@@ -93,40 +101,8 @@ pub(crate) fn is_nested(path: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
-mod helper_tests {
-    #[test]
-    fn renders_forward_slashes_regardless_of_separator() {
-        use std::path::Path;
-        // On Linux `\` is a legal filename byte, so this exercises exactly the
-        // replacement the fix relies on for Windows path separators.
-        assert_eq!(super::slash(Path::new("a\\b\\c")), "a/b/c");
-        assert_eq!(super::slash(Path::new("a/b/c")), "a/b/c");
-    }
-
-    #[test]
-    fn non_string_diagnostic_is_ordered_and_never_contains_values() {
-        use alint_core::NonStringValueKind::{Boolean, Number, Object};
-        use std::path::Path;
-
-        let violation = super::non_string_extract_violation(
-            Path::new("config.json"),
-            "registry extract",
-            &[Object, Number, Boolean, Number],
-        )
-        .expect("non-string matches produce a violation");
-
-        assert_eq!(
-            violation.message,
-            "config.json: registry extract matched non-string value(s) \
-             (boolean: 1, number: 2, object: 1); expected strings"
-        );
-        assert!(!violation.message.contains("do-not-report"));
-        assert!(
-            violation.not_fixable,
-            "a typed extraction mismatch cannot be repaired by the owning rule's fixer"
-        );
-    }
-}
+#[path = "lib_helper_tests.rs"]
+mod helper_tests;
 
 pub mod case;
 pub mod changeset_requires_path;
@@ -134,6 +110,7 @@ pub mod command;
 pub mod command_idempotent;
 pub mod commented_out_code;
 mod commit_range;
+pub mod constraint;
 pub mod cross_file;
 pub mod dir_absent;
 pub mod dir_contains;
@@ -196,6 +173,7 @@ pub mod max_files_per_directory;
 pub mod no_bidi_controls;
 pub mod no_bom;
 pub mod no_case_conflicts;
+pub mod no_duplicate_keys;
 pub mod no_empty_files;
 pub mod no_illegal_windows_names;
 pub mod no_merge_conflict_markers;
@@ -209,6 +187,7 @@ pub mod pair_changed_together;
 pub mod pair_hash;
 mod pathsafe;
 pub mod pinned_references;
+pub(crate) mod plural_groups;
 pub mod registry_paths_resolve;
 pub mod shebang_has_executable;
 mod spawn;
@@ -242,6 +221,7 @@ pub fn rule_option_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ("rule_dir_exists", dir_exists::options_schema()),
         ("rule_dir_absent", dir_absent::options_schema()),
         ("rule_cross_file", cross_file::options_schema()),
+        ("rule_constraint", constraint::options_schema()),
         (
             "rule_registry_paths_resolve",
             registry_paths_resolve::options_schema(),
@@ -365,7 +345,7 @@ pub fn rule_option_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ("rule_executable_bit", executable_bit::options_schema()),
         (
             "rule_json_path_equals",
-            structured_path::equals_options_schema(),
+            structured_path::json_equals_options_schema(),
         ),
         (
             "rule_yaml_path_equals",
@@ -381,7 +361,7 @@ pub fn rule_option_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "rule_json_path_matches",
-            structured_path::matches_options_schema(),
+            structured_path::json_matches_options_schema(),
         ),
         (
             "rule_yaml_path_matches",
@@ -397,7 +377,7 @@ pub fn rule_option_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "rule_json_path_absent",
-            structured_path::absent_options_schema(),
+            structured_path::json_absent_options_schema(),
         ),
         (
             "rule_yaml_path_absent",
@@ -494,6 +474,10 @@ pub fn rule_option_schemas() -> Vec<(&'static str, serde_json::Value)> {
         (
             "rule_json_schema_passes",
             json_schema_passes::options_schema(),
+        ),
+        (
+            "rule_no_duplicate_keys",
+            no_duplicate_keys::options_schema(),
         ),
     ]
 }
@@ -681,6 +665,11 @@ pub fn register_builtin(registry: &mut RuleRegistry) {
         json_schema_passes::build,
     );
     registry.register(
+        "no_duplicate_keys",
+        &no_duplicate_keys::META,
+        no_duplicate_keys::build,
+    );
+    registry.register(
         "markdown_links_resolve",
         &markdown_links_resolve::META,
         markdown_links_resolve::build,
@@ -810,6 +799,8 @@ pub fn register_builtin(registry: &mut RuleRegistry) {
     // The unified cross-file value-relation kind; `cross_file_value_equals`
     // (v0.10) is a byte-compatible alias with `relation` defaulting to `equals`.
     registry.register("cross_file", &cross_file::META, cross_file::build);
+    // Version 2 only (`constraint::MIN_CONFIG_VERSION`), experimental as version 2 is.
+    registry.register_for_config_version("constraint", &constraint::META, constraint::build, 2);
     registry.register_alias("cross_file_value_equals", "cross_file");
     registry.register("file_graph", &file_graph::META, file_graph::build);
     registry.register("ordered_block", &ordered_block::META, ordered_block::build);
@@ -1012,7 +1003,7 @@ mod registry_tests {
             metadata, canonical,
             "every canonical builder must share its registration with one metadata record"
         );
-        assert_eq!(metadata.len(), 103, "the v0.19 inventory covers 103 kinds");
+        assert_eq!(metadata.len(), 105, "the v0.24 inventory covers 105 kinds");
 
         for (alias, canonical) in registry.aliases() {
             let alias_meta = registry.meta(alias).expect("registered alias has metadata");
@@ -1085,7 +1076,7 @@ mod registry_tests {
                 count(&|m| matches!(m.dispatch, DispatchClass::RuleMajorScoped)),
                 count(&|m| matches!(m.dispatch, DispatchClass::SingleShot)),
             ],
-            [56, 23, 14, 10],
+            [57, 24, 14, 10],
             "dispatch-class inventory drifted"
         );
         assert_eq!(
@@ -1094,7 +1085,7 @@ mod registry_tests {
                 count(&|m| m.paths == PathsSupport::Optional),
                 count(&|m| m.paths == PathsSupport::Forbidden),
             ],
-            [79, 0, 24],
+            [80, 0, 25],
             "paths support inventory drifted"
         );
         assert_eq!(
@@ -1103,7 +1094,7 @@ mod registry_tests {
                 count(&|m| matches!(m.scope_filter, ScopeFilterSupport::AncestorOnly)),
                 count(&|m| matches!(m.scope_filter, ScopeFilterSupport::Rejected { .. })),
             ],
-            [73, 1, 29],
+            [74, 1, 30],
             "scope-filter inventory drifted"
         );
         assert_eq!(
@@ -1112,7 +1103,7 @@ mod registry_tests {
                 count(&|m| m.git_tracked_only == GitTrackedSupport::FileOnly),
                 count(&|m| m.git_tracked_only == GitTrackedSupport::DirAware),
             ],
-            [99, 2, 2],
+            [101, 2, 2],
             "git-tracked support inventory drifted"
         );
         assert_eq!(
@@ -1121,10 +1112,10 @@ mod registry_tests {
                 count(&|m| m.since == SinceSupport::Optional),
                 count(&|m| m.since == SinceSupport::Required),
             ],
-            [94, 7, 2],
+            [96, 7, 2],
             "since support inventory drifted"
         );
-        assert_eq!(count(&|m| m.expect_matches), 75);
+        assert_eq!(count(&|m| m.expect_matches), 76);
         assert_eq!(count(&|m| m.nested_rules), 3);
         assert_eq!(
             [
@@ -1137,7 +1128,7 @@ mod registry_tests {
                 count(&|m| m.content == ContentAccess::Blame),
                 count(&|m| m.content == ContentAccess::Delegated),
             ],
-            [23, 5, 6, 1, 55, 6, 1, 6],
+            [23, 5, 6, 1, 56, 7, 1, 6],
             "content-access inventory drifted"
         );
 
@@ -1154,6 +1145,8 @@ mod registry_tests {
         assert_eq!(
             kinds_where(&|m| matches!(m.dispatch, DispatchClass::FullIndex { path_scope: true })),
             BTreeSet::from([
+                "constraint",
+                "editorconfig_conforms",
                 "file_absent",
                 "file_exists",
                 "key_parity",
@@ -1195,7 +1188,8 @@ mod registry_tests {
             kinds_where(&|m| m.formats.as_ref() == alint_core::Format::ALL),
             all_format_kinds
         );
-        let extract_format_kinds = BTreeSet::from(["key_parity"]);
+        let extract_format_kinds =
+            BTreeSet::from(["constraint", "key_parity", "no_duplicate_keys"]);
         assert_eq!(
             registry.meta("key_parity").unwrap().formats.as_ref(),
             &[
@@ -1205,6 +1199,18 @@ mod registry_tests {
                 alint_core::Format::Dotenv,
                 alint_core::Format::Properties,
                 alint_core::Format::Ini,
+            ]
+        );
+        assert_eq!(
+            registry.meta("no_duplicate_keys").unwrap().formats.as_ref(),
+            &[
+                alint_core::Format::Json,
+                alint_core::Format::Yaml,
+                alint_core::Format::Toml,
+                alint_core::Format::Dotenv,
+                alint_core::Format::Properties,
+                alint_core::Format::Ini,
+                alint_core::Format::Hcl,
             ]
         );
         let mut structured_format_kinds = BTreeSet::new();
@@ -1655,6 +1661,23 @@ mod registry_tests {
             declared, transition,
             "typed selector records and the one-release transition table must agree"
         );
+
+        // The renderer looks options up by the spelling a nested rule uses.
+        // The table maps every spelling to its canonical kind above, so a
+        // missing alias (`cross_file_value_equals`) would pass that check while
+        // a nested rule spelled that way rendered its globs unescaped.
+        for spelling in registry.known_kinds() {
+            let looked_up: BTreeSet<String> = alint_core::template::nested_glob_options(spelling)
+                .iter()
+                .map(|field| (*field).to_string())
+                .collect();
+            let canonical = registry.canonical_kind(spelling);
+            assert_eq!(
+                looked_up,
+                declared.get(canonical).cloned().unwrap_or_default(),
+                "nested glob options of `{spelling}` (canonical `{canonical}`)"
+            );
+        }
     }
 
     #[test]
@@ -1818,6 +1841,7 @@ mod registry_tests {
             "xml_path_equals",
             "xml_path_matches",
             "json_schema_passes",
+            "no_duplicate_keys",
             "git_no_denied_paths",
             "git_commit_message",
             "git_commit_signed_off",
@@ -1891,88 +1915,116 @@ mod registry_tests {
         }
     }
 
-    /// The v0.10 cross-file rule kinds must opt out of
-    /// `--changed` filtering (`requires_full_index() == true`)
-    /// and declare no `path_scope` (so the engine never
-    /// skip-by-intersects them). A refactor breaking this would
-    /// silently make them miss violations in PR mode - there was
-    /// no test guarding it before the v0.10 post-audit pass.
     #[test]
-    fn v010_cross_file_kinds_require_full_index_and_no_path_scope() {
-        use crate::test_support::spec_yaml;
-        use alint_core::Rule;
-
-        let cases: &[(&str, &str)] = &[
-            (
-                "registry_paths_resolve",
-                "id: t\nkind: registry_paths_resolve\nsource: Cargo.toml\n\
-                 extract:\n  toml: \"$.x\"\nlevel: error\n",
-            ),
-            (
-                "cross_file",
-                "id: t\nkind: cross_file\nsource:\n  file: a.json\n  \
-                 extract:\n    json: \"$.x[*]\"\ntargets:\n  files: \"b/*.json\"\n  \
-                 extract:\n    json: \"$.y[*]\"\nrelation: subset\nlevel: error\n",
-            ),
-            (
-                "cross_file_value_equals",
-                "id: t\nkind: cross_file_value_equals\nsource:\n  file: a.toml\n  \
-                 extract:\n    toml: \"$.x\"\ntargets:\n  files: \"b/*.toml\"\n  \
-                 extract:\n    toml: \"$.y\"\nlevel: error\n",
-            ),
-            (
-                "generated_file_fresh",
-                "id: t\nkind: generated_file_fresh\nfile: x\ncommand: [\"true\"]\n\
-                 level: error\n",
-            ),
-            (
-                "command_idempotent",
-                "id: t\nkind: command_idempotent\ncommand: [\"true\"]\nlevel: error\n",
-            ),
-            (
-                "pair_hash",
-                "id: t\nkind: pair_hash\nsource: a\ntarget: b\nlevel: error\n",
-            ),
-            (
-                "file_graph",
-                "id: t\nkind: file_graph\nnodes: \"src/**/*.ts\"\nedges:\n  \
-                 from_content:\n    extract:\n      lines: {}\nrequire: acyclic\nlevel: error\n",
-            ),
-            (
-                "for_each_dir",
-                "id: t\nkind: for_each_dir\nselect: \"src/*\"\nrequire:\n  \
-                 - kind: file_exists\n    paths: \"{dir}/mod.rs\"\nlevel: error\n",
-            ),
-            (
-                "for_each_file",
-                "id: t\nkind: for_each_file\nselect: \"**/*.c\"\nrequire:\n  \
-                 - kind: file_exists\n    paths: \"{dir}/{stem}.h\"\nlevel: error\n",
-            ),
-        ];
-
-        for (kind, yaml) in cases {
-            let spec = spec_yaml(yaml);
-            let built: alint_core::Result<Box<dyn Rule>> = match *kind {
-                "registry_paths_resolve" => crate::registry_paths_resolve::build(&spec),
-                "cross_file" | "cross_file_value_equals" => crate::cross_file::build(&spec),
-                "generated_file_fresh" => crate::generated_file_fresh::build(&spec),
-                "command_idempotent" => crate::command_idempotent::build(&spec),
-                "pair_hash" => crate::pair_hash::build(&spec),
-                "file_graph" => crate::file_graph::build(&spec),
-                "for_each_dir" => crate::for_each_dir::build(&spec),
-                "for_each_file" => crate::for_each_file::build(&spec),
-                _ => unreachable!(),
+    fn nested_option_syntax_tables_match_aliases_and_capabilities() {
+        use alint_core::template::{
+            nested_argv_options, nested_glob_options, nested_jsonpath_options,
+            nested_key_pattern_options, nested_keyword_path_options, nested_regex_options,
+            nested_replacement_options, nested_when_options,
+        };
+        let registry = builtin_registry();
+        for kind in registry.known_kinds() {
+            let canonical = registry.canonical_kind(kind);
+            assert_eq!(
+                nested_glob_options(kind),
+                nested_glob_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_regex_options(kind),
+                nested_regex_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_jsonpath_options(kind),
+                nested_jsonpath_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_when_options(kind),
+                nested_when_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_keyword_path_options(kind),
+                nested_keyword_path_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_argv_options(kind),
+                nested_argv_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_replacement_options(kind),
+                nested_replacement_options(canonical),
+                "{kind}"
+            );
+            assert_eq!(
+                nested_key_pattern_options(kind),
+                nested_key_pattern_options(canonical),
+                "{kind}"
+            );
+            let Some(meta) = registry.meta(kind) else {
+                continue;
             };
-            let rule = built.unwrap_or_else(|e| panic!("{kind} build failed: {e}"));
+            if meta.nested_rules {
+                assert!(
+                    nested_when_options(kind).contains(&"when_iter"),
+                    "{kind} has nested_rules=true but lacks `when_iter` in nested_when_options"
+                );
+            }
+            if meta
+                .capabilities
+                .iter()
+                .any(|c| matches!(c.capability, alint_core::Capability::SpawnUserCommand))
+            {
+                assert!(
+                    !nested_argv_options(kind).is_empty(),
+                    "{kind} spawns user commands but lacks an entry in nested_argv_options"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_option_syntax_tables_cover_every_structured_format() {
+        use alint_core::template::{nested_jsonpath_options, nested_regex_options};
+        for fmt in alint_core::Format::ALL {
+            let name = match fmt {
+                alint_core::Format::Json => "json",
+                alint_core::Format::Yaml => "yaml",
+                alint_core::Format::Toml => "toml",
+                alint_core::Format::Xml => "xml",
+                alint_core::Format::Dotenv => "dotenv",
+                alint_core::Format::Properties => "properties",
+                alint_core::Format::Ini => "ini",
+                alint_core::Format::Hcl => "hcl",
+            };
+            for suffix in ["path_equals", "path_matches", "path_absent"] {
+                let kind = format!("{name}_{suffix}");
+                assert!(
+                    nested_jsonpath_options(&kind).contains(&"path"),
+                    "{kind} missing `path` in nested_jsonpath_options"
+                );
+            }
+            let matches_kind = format!("{name}_path_matches");
             assert!(
-                rule.requires_full_index(),
-                "{kind}: requires_full_index() must be true (cross-file; \
-                 must not be --changed-filtered)"
+                nested_regex_options(&matches_kind).contains(&"matches"),
+                "{matches_kind} missing `matches` in nested_regex_options"
             );
-            assert!(
-                rule.path_scope().is_none(),
-                "{kind}: must declare no path_scope (cross-file dispatch)"
-            );
+            for (kind, prefix) in [
+                ("cross_file", "source.extract"),
+                ("cross_file", "targets.extract"),
+                ("file_graph", "edges.from_content.extract"),
+                ("registry_paths_resolve", "extract"),
+            ] {
+                let key = format!("{prefix}.{name}");
+                assert!(
+                    nested_jsonpath_options(kind).contains(&key.as_str()),
+                    "{kind} missing `{key}` in nested_jsonpath_options"
+                );
+            }
         }
     }
 }

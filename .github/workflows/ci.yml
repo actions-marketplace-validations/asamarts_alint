@@ -77,9 +77,10 @@ jobs:
                 contains(fromJSON('["11239806"]'), format('{0}', github.actor_id))
               )
             }}
-          # PR capacity switch, not an authorization boundary. Keep false while
-          # the fixed-label listener is held; a later change may replace this only
-          # after base-controlled disposable admission passes its canaries.
+          # PR capacity switch, not an authorization boundary. Keep false: no
+          # runner carries the self-hosted labels any more, so an admitted pull
+          # request would wait for one forever. A later change may replace this
+          # only after base-controlled disposable admission passes its canaries.
           LOCAL_PR_CAPACITY_ENABLED: "false"
         run: |
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -116,6 +117,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: bash ci/scripts/check-secrets-inventory.sh
 
+  # Drift gate (a few seconds of `git ls-remote`): each pinned Action commit is
+  # the release its `# vX.Y.Z` comment names, so a reviewer reading the comment
+  # reads what runs (#376 pinned an untagged commit under a tag comment).
+  # Unconditional on ubuntu-latest, like Secrets Inventory: no toolchain, and a
+  # moved or deleted upstream tag matters whatever the PR changed.
+  action-pins:
+    name: Action Pins
+    runs-on: ubuntu-latest
+    # Seconds normally; a hung transfer must not hold the job for hours (and a
+    # timeout's cancel fails Summary, like any non-success here).
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: bash ci/scripts/check-action-pins.sh
+
   # ── Rust pipeline ─────────────────────────────────────────────────
   fmt:
     name: Format
@@ -124,10 +140,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-fmt
       - run: ci/scripts/fmt.sh
@@ -151,10 +167,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: msrv
         run: echo "toolchain=$(ci/scripts/msrv.sh --print)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-msrv
       - run: ci/scripts/msrv.sh
@@ -170,10 +186,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-clippy
       - run: ci/scripts/clippy.sh
@@ -187,13 +203,34 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-test
       - run: ci/scripts/test.sh
+
+  # The workspace's tests with every YAML decode checked against libyaml and
+  # saphyr, the reference parsers behind alint-core's test-only
+  # `yaml-reference` feature, after the check that no release build holds one
+  # (ADR-0041, docs/design/yaml-parser.md "Parser facade").
+  yaml-compare:
+    name: YAML Compare
+    needs: [changes, fmt]
+    if: >-
+      !cancelled() && !failure()
+      && needs.changes.outputs.rust == 'true'
+    runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-yaml-compare
+      - run: ci/scripts/yaml-compare.sh
 
   # Blocking on RustSec vulnerabilities, like Deny's advisories pass. Also on
   # `supply_chain`: its waiver list is deny.toml [advisories].ignore, so a PR
@@ -207,10 +244,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-audit
       - run: ci/scripts/audit.sh
@@ -227,10 +264,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-deny
       - run: ci/scripts/deny.sh
@@ -250,10 +287,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-supply-chain
       - run: ci/scripts/supply-chain-artifacts.sh
@@ -267,14 +304,13 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-build
       - run: ci/scripts/build.sh
-      - run: ci/scripts/check-shadow-feature-tree.sh
 
   docs:
     name: Docs
@@ -294,12 +330,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # check-version-pins.sh proves the documented Action SHA is the
-          # commit behind its release tag, so the Docs job needs tags/history.
+          # commit behind its release tag, and check-docs-overlay-since.py
+          # diffs the overlaid docs against the latest release tag, so the Docs
+          # job needs tags/history.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-docs
       # Ephemeral hosted path: the box's runner image already ships Node 22,
@@ -318,6 +357,12 @@ jobs:
         # check additionally proves the recorded SHA and baked binary version
         # against the release tag fetched above.
         run: bash ci/scripts/check-version-pins.sh --verify-action-tag
+      - name: unreleased lines in main-overlaid docs sit in since-blocks
+        # docs-bundle.yml publishes the reference and concept pages (and the
+        # rule pages of released kinds) from main, stripping only
+        # `<!-- alint:since=X -->` blocks newer than the release. Every line
+        # added since the latest v* tag in those pages must sit in such a block.
+        run: python3 ci/scripts/check-docs-overlay-since.py
 
   dogfood:
     name: Dogfood
@@ -328,10 +373,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-dogfood
       - run: ci/scripts/dogfood.sh
@@ -354,10 +399,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-bench-smoke
       - run: ci/scripts/bench-smoke.sh
@@ -399,10 +444,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-perf-gate
       - name: det_engine + det_check
@@ -444,10 +489,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-perf-gate-reference
       - run: ci/scripts/reference-perf-gate.sh
@@ -466,10 +511,10 @@ jobs:
     runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-examples
       - run: ci/scripts/examples-validate.sh
@@ -492,6 +537,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: ci/scripts/shell-tests.sh
 
+  # ── Plugin contract (audit item W2-7) ───────────────────────────
+  # The only CI check of the plugin contract's WIT against the consumer crate
+  # generated from it: `witforge check` on the WIT, then `rust`, `proto`, and
+  # `glue` regenerating the committed output with --check, then the check's
+  # controls with witforge required (elsewhere they skip without it). Installs
+  # the release witforge-consumer.sh pins into a fresh directory, so nothing
+  # is cached. Gated on `rust`, which detect-changes.sh raises for wit/, the
+  # consumer crate, plugin_api, and ci/; summary.sh fails a skip or a cancel
+  # while `rust` is true, since then the WIT went unchecked.
+  witforge:
+    name: Plugin contract (witforge)
+    needs: changes
+    if: >-
+      !cancelled() && !failure()
+      && needs.changes.outputs.rust == 'true'
+    runs-on: ${{ fromJSON(needs.changes.outputs.runner) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - name: install the pinned witforge
+        run: |
+          ci/scripts/install-witforge.sh "$RUNNER_TEMP/witforge"
+          echo "WITFORGE_BIN=$RUNNER_TEMP/witforge/bin/witforge" >> "$GITHUB_ENV"
+      - name: check the WIT and regenerate the consumer with --check
+        run: ci/scripts/witforge-consumer.sh
+      - name: controls
+        env:
+          WITFORGE_REQUIRED: "1"
+        run: ci/scripts/test-witforge-consumer.sh
+
   # ── Distribution packaging ───────────────────────────────────────
   # install.sh, npm/**, Dockerfile (+ .dockerignore) and .pre-commit-hooks.yaml
   # trigger no Rust/docs pipeline, so they get their own cheap hosted job:
@@ -507,7 +585,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "22"
       - run: ci/scripts/packaging-check.sh
+      # Publish the npm packages to a local registry and install them with npm,
+      # pnpm, bun and yarn (cross-platform.yml runs it on macOS and Windows).
+      - name: npm packages install end to end
+        run: ci/scripts/test-npm-install.sh
 
   # ── Editor extensions ─────────────────────────────────────────────
   # Build the packaged extensions that otherwise only build at release
@@ -527,25 +612,30 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
-      - name: VS Code — install, typecheck, bundle
+      - name: VS Code — install, typecheck, unit tests, bundle, package
         working-directory: editors/vscode
+        # The release publishes with `vsce publish --no-dependencies`; packaging
+        # the same way here makes a vsce update or a manifest problem fail on
+        # the pull request instead of at release time.
         run: |
           npm ci
           npm run audit
           npm run check-types
+          npm run test:unit
           npm run build
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+          npx --no-install vsce package --no-dependencies --out "$RUNNER_TEMP/alint.vsix"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
           targets: wasm32-wasip1
       - name: Zed — wasm build
         working-directory: editors/zed
-        run: cargo build --release --target wasm32-wasip1
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        run: cargo build --release --locked --target wasm32-wasip1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: JetBrains — build + verify plugin
         working-directory: editors/jetbrains
         run: ./gradlew buildPlugin verifyPlugin --no-daemon
@@ -557,10 +647,12 @@ jobs:
     needs:
       - changes
       - secrets-inventory
+      - action-pins
       - fmt
       - msrv
       - clippy
       - test
+      - yaml-compare
       - audit
       - deny
       - supply-chain
@@ -573,6 +665,7 @@ jobs:
       - packaging
       - editors
       - perf-gate-reference
+      - witforge
     # Keep this bookkeeping job hosted even after local capacity returns. An
     # always-run summary must not remain queued on an unavailable local runner
     # and hold the workflow's concurrency slot indefinitely.
@@ -591,10 +684,12 @@ jobs:
           SHELL_CHANGED: ${{ needs.changes.outputs.shell }}
           RELATION_CHANGED: ${{ needs.changes.outputs.relation }}
           SECRETS_INVENTORY_RESULT: ${{ needs.secrets-inventory.result }}
+          ACTION_PINS_RESULT: ${{ needs.action-pins.result }}
           FMT_RESULT: ${{ needs.fmt.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
           CLIPPY_RESULT: ${{ needs.clippy.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          YAML_COMPARE_RESULT: ${{ needs.yaml-compare.result }}
           AUDIT_RESULT: ${{ needs.audit.result }}
           DENY_RESULT: ${{ needs.deny.result }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
@@ -607,4 +702,5 @@ jobs:
           EDITORS_RESULT: ${{ needs.editors.result }}
           PACKAGING_RESULT: ${{ needs.packaging.result }}
           PERF_REFERENCE_RESULT: ${{ needs.perf-gate-reference.result }}
+          WITFORGE_RESULT: ${{ needs.witforge.result }}
         run: ci/scripts/summary.sh

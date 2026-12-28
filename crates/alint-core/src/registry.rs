@@ -24,14 +24,52 @@ enum StoredBuilder {
     Optionless(RuleBuilder),
 }
 
+/// Pre-resolved builder handle returned by [`RuleRegistry::resolve_instantiated`]
+/// so nested iteration loops (`for_each_dir`, `for_each_file`, `every_matching_has`)
+/// resolve each nested kind once instead of hashing it on every entry (#620).
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct InstantiatedBuilder(StoredBuilder);
+
+impl std::fmt::Debug for InstantiatedBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstantiatedBuilder")
+            .finish_non_exhaustive()
+    }
+}
+
+impl InstantiatedBuilder {
+    /// Construct a nested rule instance using this pre-resolved builder,
+    /// applying error enrichment and sensitive-configuration redaction on
+    /// build failure (matching [`RuleRegistry::build`]).
+    pub fn build(self, spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+        self.0.build_checked(spec)
+    }
+}
+
 impl StoredBuilder {
-    fn build(self, spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+    fn build_raw(self, spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         match self {
             Self::Direct(builder) => builder(spec),
             Self::Optionless(builder) => {
                 spec.deny_unknown_options()?;
                 builder(spec)
             }
+        }
+    }
+
+    #[inline]
+    fn build_checked(self, spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+        match self.build_raw(spec) {
+            Ok(rule) => Ok(rule),
+            Err(error) => Err(spec.redact_unless_reproduced(
+                enrich_error(error, &spec.kind),
+                |masked| {
+                    self.build_raw(masked)
+                        .map_err(|err| enrich_error(err, &spec.kind))
+                        .map(drop)
+                },
+            )),
         }
     }
 }
@@ -55,6 +93,9 @@ impl StoredKindMeta {
 struct RegisteredKind {
     builder: StoredBuilder,
     metadata: StoredKindMeta,
+    /// The lowest configuration `version:` whose sources may use the kind
+    /// ([`RuleRegistry::min_config_version`]).
+    min_config_version: u32,
 }
 
 /// Canonical rule-kind registrations plus alias-to-canonical mappings.
@@ -114,6 +155,17 @@ impl<'registry> KindCatalog<'registry> {
     pub fn fix_op(self, name: &str) -> Option<&'static FixOpMeta> {
         fix_op_meta(name)
     }
+
+    /// The lowest configuration `version:` whose sources may use `kind` (a
+    /// canonical kind or an alias), or `None` for a kind the registry does
+    /// not hold ([`RuleRegistry::min_config_version`]).
+    #[must_use]
+    pub fn min_config_version(self, kind: &str) -> Option<u32> {
+        self.registry
+            .kinds
+            .get(self.registry.canonical_kind(kind))
+            .map(|registration| registration.min_config_version)
+    }
 }
 
 impl RuleRegistry {
@@ -134,6 +186,31 @@ impl RuleRegistry {
             RegisteredKind {
                 builder: StoredBuilder::Direct(builder),
                 metadata: StoredKindMeta::Static(meta),
+                min_config_version: 1,
+            },
+        );
+    }
+
+    /// [`Self::register`] for a kind only a config of `version:
+    /// min_config_version` or later may use: the `constraint` kind, which
+    /// needs version 2 (design `v0.23/selectors-and-constraints.md` section
+    /// 11). The DSL refuses the kind in an older source with an error that
+    /// names the version it needs, and the checks that cover every kind
+    /// (the schemas, the fixtures, `rules list` and the facts) treat it by
+    /// its version.
+    pub fn register_for_config_version(
+        &mut self,
+        kind: &str,
+        meta: &'static KindMeta,
+        builder: RuleBuilder,
+        min_config_version: u32,
+    ) {
+        self.insert_kind(
+            kind,
+            RegisteredKind {
+                builder: StoredBuilder::Direct(builder),
+                metadata: StoredKindMeta::Static(meta),
+                min_config_version,
             },
         );
     }
@@ -145,6 +222,7 @@ impl RuleRegistry {
             RegisteredKind {
                 builder: StoredBuilder::Direct(builder),
                 metadata: StoredKindMeta::Owned(meta),
+                min_config_version: 1,
             },
         );
     }
@@ -161,6 +239,7 @@ impl RuleRegistry {
             RegisteredKind {
                 builder: StoredBuilder::Optionless(builder),
                 metadata: StoredKindMeta::Static(meta),
+                min_config_version: 1,
             },
         );
     }
@@ -229,6 +308,17 @@ impl RuleRegistry {
         self.kinds.keys().map(String::as_str)
     }
 
+    /// The lowest configuration `version:` whose sources may use `kind` (a
+    /// canonical kind or an alias): 1 for every kind but those registered
+    /// with [`Self::register_for_config_version`], and for a kind the
+    /// registry does not hold.
+    #[must_use]
+    pub fn min_config_version(&self, kind: &str) -> u32 {
+        self.kinds
+            .get(self.canonical_kind(kind))
+            .map_or(1, |registration| registration.min_config_version)
+    }
+
     /// Validate the configured common fields against the canonical kind record,
     /// then construct the rule. Validation deliberately precedes the builder so
     /// every built-in, alias, nested rule, and plugin kind gets the same
@@ -239,18 +329,16 @@ impl RuleRegistry {
             .kinds
             .get(canonical)
             .ok_or_else(|| Error::UnknownRuleKind(spec.kind.clone()))?;
-        validate_configured_fields(
-            &ConfiguredFields::from_rule_spec(spec),
-            &spec.kind,
-            registration.metadata.as_ref(),
-        )
-        .map_err(|violation| Error::rule_config(&spec.id, violation.message))
-        .map_err(|error| spec.redact_configuration_error(error))?;
-        let rule = registration
-            .builder
-            .build(spec)
-            .map_err(|error| enrich_error(error, &spec.kind))
-            .map_err(|error| spec.redact_configuration_error(error))?;
+        let validate = |spec: &RuleSpec| {
+            validate_configured_fields(
+                &ConfiguredFields::from_rule_spec(spec),
+                &spec.kind,
+                registration.metadata.as_ref(),
+            )
+            .map_err(|violation| Error::rule_config(&spec.id, violation.message))
+        };
+        validate(spec).map_err(|error| spec.redact_unless_reproduced(error, validate))?;
+        let rule = build_rule(registration, spec)?;
         #[cfg(debug_assertions)]
         assert_instance_conformance(
             canonical,
@@ -259,6 +347,18 @@ impl RuleRegistry {
             rule.as_ref(),
         );
         Ok(rule)
+    }
+
+    /// Resolve the builder for a nested rule kind once before iterating so
+    /// per-entry instantiation skips alias and registry map lookups (#620).
+    #[doc(hidden)]
+    pub fn resolve_instantiated(&self, kind: &str) -> Result<InstantiatedBuilder> {
+        let canonical = self.canonical_kind(kind);
+        let registration = self
+            .kinds
+            .get(canonical)
+            .ok_or_else(|| Error::UnknownRuleKind(kind.to_owned()))?;
+        Ok(InstantiatedBuilder(registration.builder))
     }
 
     /// [`Self::build`] for a nested-rule instantiation whose field set was already
@@ -270,11 +370,15 @@ impl RuleRegistry {
             .kinds
             .get(canonical)
             .ok_or_else(|| Error::UnknownRuleKind(spec.kind.clone()))?;
-        registration
-            .builder
-            .build(spec)
-            .map_err(|error| enrich_error(error, &spec.kind))
-            .map_err(|error| spec.redact_configuration_error(error))
+        build_rule(registration, spec)
+    }
+
+    /// Validate `rule`'s nested `require:` rules (see [`Rule::validate_nested`]),
+    /// with the configuration-error redaction [`Self::build`] applies.
+    pub fn validate_nested(&self, spec: &RuleSpec, rule: &dyn Rule) -> Result<()> {
+        rule.validate_nested(self).map_err(|error| {
+            spec.redact_unless_reproduced(error, |masked| self.build(masked)?.validate_nested(self))
+        })
     }
 
     pub fn known_kinds(&self) -> impl Iterator<Item = &str> {
@@ -651,7 +755,9 @@ fn validate_metadata_options(
 fn assert_dispatch_and_content(kind: &str, meta: &KindMeta, rule: &dyn Rule) {
     let per_file = rule.as_per_file().is_some();
     let full_index = rule.requires_full_index();
-    let path_scope = rule.path_scope().is_some();
+    // A rule that reads relations declares its `--changed` skip predicate as
+    // a trigger scope instead.
+    let path_scope = rule.path_scope().is_some() || rule.trigger_scope().is_some();
     let dispatch_matches = match meta.dispatch {
         DispatchClass::PerFile {
             full_index: expected_full_index,
@@ -671,7 +777,7 @@ fn assert_dispatch_and_content(kind: &str, meta: &KindMeta, rule: &dyn Rule) {
     if let Some(per_file_rule) = rule.as_per_file() {
         let bounded_read = per_file_rule.max_bytes_needed();
         match meta.content {
-            ContentAccess::Prefix { max_bytes, .. } | ContentAccess::Suffix { max_bytes, .. } => {
+            ContentAccess::Prefix { max_bytes, .. } => {
                 assert!(
                     bounded_read.is_some(),
                     "{kind}: bounded content metadata disagrees with an unbounded per-file rule"
@@ -684,9 +790,9 @@ fn assert_dispatch_and_content(kind: &str, meta: &KindMeta, rule: &dyn Rule) {
                     );
                 }
             }
-            ContentAccess::WholeFile => assert!(
+            ContentAccess::WholeFile | ContentAccess::Suffix { .. } => assert!(
                 bounded_read.is_none(),
-                "{kind}: whole-file metadata disagrees with a bounded per-file rule"
+                "{kind}: non-prefix content metadata disagrees with a prefix-bounded per-file rule"
             ),
             other => panic!(
                 "{kind}: per-file dispatch cannot declare non-content access metadata {other:?}"
@@ -702,7 +808,7 @@ fn assert_instance_conformance(kind: &str, meta: &KindMeta, spec: &RuleSpec, rul
     let git_tracked_only = spec
         .extra
         .get("git_tracked_only")
-        .and_then(yaml_serde::Value::as_bool)
+        .and_then(crate::yaml::Value::as_bool)
         .unwrap_or(false);
     let expected_git_mode = match (meta.git_tracked_only, git_tracked_only) {
         (GitTrackedSupport::FileOnly, true) => GitTrackedMode::FileOnly,
@@ -772,6 +878,15 @@ fn assert_instance_conformance(kind: &str, meta: &KindMeta, spec: &RuleSpec, rul
     }
 }
 
+/// Run `registration`'s builder on `spec`, redacting an error that could quote
+/// a sensitive value (see [`RuleSpec::redact_unless_reproduced`]). A success
+/// returns straight from the builder: `for_each_dir` builds a nested rule per
+/// iterated entry through [`InstantiatedBuilder::build`].
+#[inline]
+fn build_rule(registration: &RegisteredKind, spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+    registration.builder.build_checked(spec)
+}
+
 /// Apply [`did_you_mean::enrich`] to the message of a `RuleConfig`
 /// error. Other error variants pass through unchanged.
 fn enrich_error(err: Error, kind: &str) -> Error {
@@ -831,14 +946,17 @@ mod tests {
             expect_matches: false,
             sensitive: false,
             sensitive_fields: std::collections::BTreeSet::new(),
+            extended_source: false,
+            rendered: false,
+            relation_plan: None,
             fix: None,
             scope_filter: None,
-            extra: yaml_serde::Mapping::new(),
+            extra: crate::yaml::Mapping::new(),
         }
     }
 
     fn parsed_spec(fields: &str) -> RuleSpec {
-        yaml_serde::from_str(&format!("id: t\nkind: test_kind\nlevel: error\n{fields}")).unwrap()
+        crate::yaml::from_str(&format!("id: t\nkind: test_kind\nlevel: error\n{fields}")).unwrap()
     }
 
     #[derive(Debug)]
@@ -866,6 +984,84 @@ mod tests {
         Ok(Box::new(FakeRule {
             id: spec.kind.clone(),
         }))
+    }
+
+    /// A rule whose nested rules fail validation with `message`.
+    #[derive(Debug)]
+    struct NestedFailure {
+        message: String,
+    }
+
+    impl Rule for NestedFailure {
+        fn id(&self) -> &'static str {
+            "t"
+        }
+
+        fn level(&self) -> Level {
+            Level::Error
+        }
+
+        fn evaluate(&self, _ctx: &crate::Context<'_>) -> Result<Vec<crate::Violation>> {
+            Ok(Vec::new())
+        }
+
+        fn validate_nested(&self, _registry: &RuleRegistry) -> Result<()> {
+            Err(Error::rule_config("t", self.message.clone()))
+        }
+    }
+
+    // The functions must match the public `RuleBuilder` signature.
+    #[allow(clippy::unnecessary_wraps)]
+    fn structural_nested_builder(_spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+        Ok(Box::new(NestedFailure {
+            message: "nested rule #0: unknown field `colour`".to_string(),
+        }))
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn quoting_nested_builder(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+        Ok(Box::new(NestedFailure {
+            message: format!(
+                "nested rule #0: invalid regex `{}`",
+                spec.extra["pattern"].as_str().unwrap_or_default()
+            ),
+        }))
+    }
+
+    #[test]
+    fn validate_nested_redacts_only_an_error_that_could_quote_a_secret() {
+        let mut registry = RuleRegistry::new();
+        registry.register("structural", &TEST_META, structural_nested_builder);
+        registry.register("quoting", &TEST_META, quoting_nested_builder);
+        let validate = |kind: &str, secret: bool| {
+            let mut spec: RuleSpec = crate::yaml::from_str(&format!(
+                "id: t\nkind: {kind}\nlevel: error\npattern: canary\n"
+            ))
+            .unwrap();
+            if secret {
+                spec.sensitive_fields.insert("pattern".to_string());
+            }
+            let rule = registry.build(&spec).unwrap();
+            registry
+                .validate_nested(&spec, rule.as_ref())
+                .unwrap_err()
+                .to_string()
+        };
+        // Nothing secret: each error is the nested rule's own.
+        assert!(validate("structural", false).contains("unknown field `colour`"));
+        assert!(validate("quoting", false).contains("invalid regex `canary`"));
+        // A secret pattern: an error the masked rerun reproduces stays
+        // readable, and one that quotes the pattern is redacted.
+        let structural = validate("structural", true);
+        assert!(
+            structural.contains("unknown field `colour`"),
+            "{structural}"
+        );
+        let quoting = validate("quoting", true);
+        assert!(
+            quoting.contains(crate::REDACTED_CONFIGURATION_ERROR) && !quoting.contains("canary"),
+            "{quoting}"
+        );
     }
 
     #[test]
@@ -971,6 +1167,20 @@ mod tests {
                 "{fields:?}: {error}"
             );
         }
+    }
+
+    /// A debug build checks a built rule against its kind's metadata, and
+    /// reads `git_tracked_only:` from the rule's options to do it.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "instance git-tracked mode disagrees with metadata")]
+    fn conformance_check_reads_git_tracked_only() {
+        let mut meta = TEST_META.clone();
+        meta.git_tracked_only = GitTrackedSupport::FileOnly;
+        let mut registry = RuleRegistry::new();
+        registry.register_owned("test_kind", Arc::new(meta), ok_builder);
+        registry.build(&parsed_spec("")).unwrap();
+        let _ = registry.build(&parsed_spec("git_tracked_only: true\n"));
     }
 
     #[test]
@@ -1100,12 +1310,12 @@ mod tests {
     /// an instantiation does not depend on the token values.
     #[test]
     fn nested_instantiation_field_set_is_token_independent() {
-        let nested: crate::config::NestedRuleSpec = yaml_serde::from_str(
+        let nested: crate::config::NestedRuleSpec = crate::yaml::from_str(
             "kind: file_exists\npaths: \"{path}/README.md\"\nmessage: \"{dir} needs a README\"\n\
              root_only: false\nscope_filter:\n  has_ancestor: Cargo.toml\n",
         )
         .unwrap();
-        let placeholder = crate::template::PathTokens::from_path(std::path::Path::new("_"));
+        let placeholder = crate::template::PathTokens::placeholder();
         for path in ["pkgs/a", "pkgs/[weird]{x}/*?", "a/b/c/d.e.f", "", "!neg"] {
             let tokens = crate::template::PathTokens::from_path(std::path::Path::new(path));
             let a = nested.instantiate("parent", 0, crate::Level::Error, &placeholder);
@@ -1118,5 +1328,37 @@ mod tests {
             let keys = |s: &crate::RuleSpec| s.extra.keys().cloned().collect::<Vec<_>>();
             assert_eq!(keys(&a), keys(&b), "{path:?}");
         }
+    }
+
+    #[test]
+    fn instantiated_builder_redacts_sensitive_errors_and_enriches_messages() {
+        fn secret_failing_builder(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
+            let val = spec
+                .extra
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Err(Error::rule_config(
+                &spec.id,
+                format!("bad regex `{val}`: unknown field `pathz`"),
+            ))
+        }
+
+        let mut r = RuleRegistry::new();
+        r.register("file_content_matches", &TEST_META, secret_failing_builder);
+        let builder = r.resolve_instantiated("file_content_matches").unwrap();
+
+        let mut spec: RuleSpec = crate::yaml::from_str(
+            "id: r\nkind: file_content_matches\nlevel: error\npattern: SUPER_SECRET_TOKEN\n",
+        )
+        .unwrap();
+        spec.sensitive = true;
+        spec.set_sensitive_fields(std::collections::BTreeSet::from(["pattern".to_string()]));
+
+        let err = builder.build(&spec).unwrap_err().to_string();
+        assert!(
+            !err.contains("SUPER_SECRET_TOKEN"),
+            "InstantiatedBuilder::build must redact sensitive config values, got: {err}"
+        );
     }
 }

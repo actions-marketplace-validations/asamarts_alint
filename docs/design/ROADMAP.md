@@ -7,10 +7,49 @@
 > **Source convention**: this file is the canonical roadmap. The generated
 > public version at alint.org is produced by `xtask gen-public-roadmap`,
 > which elides sections wrapped in paired `alint:internal-*` HTML-comment
-> markers. See [`v0.11/roadmap_generator.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/roadmap_generator.md)
+> markers. See [`v0.11/roadmap_generator.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.11/roadmap_generator.md)
 > for the marker syntax and the v0.9.22 migration plan.
 
-**Latest release: v0.20.1** (2026-10-23): a performance and diagnostics patch. Rule path checks,
+**Latest release: v0.24.0** (2026-12-02) completes general-linter phase 3 (`reference`, unified
+`count`, pairwise `compare`, multi-field `group_by`, `records:` array-of-objects extraction,
+offline `satisfies` SemVer range satisfaction, `no_duplicate_keys` across 8 formats, opt-in
+`strict: true` RFC 8259 JSON, and bundled `version: 2` rulesets shipping
+`alint://bundled/js/workspace-deps@v2`, with `version: 2` soaking one more release), finishes the
+pure-Rust YAML transition on `ayaml` 1.0.0 (`0.27x` to `0.72x` libyaml peak heap across all nine
+shapes, `saphyr` removed from default release builds, bounded shared structured-tree cache, and
+span-accurate YAML/LSP diagnostics), replaces `ignore`'s directory traversal with an owned parallel
+walker and `tower-lsp` with synchronous `lsp-server` (dropping 19 async crates), upgrades `hcl-rs`
+to `0.20` (4 MiB cap on normal worker stacks), and drains the v0.23 security, cross-platform
+parity, and supply-chain backlog (`roxmltree 0.21.2`, `url 2.5.9`, removing `directories`,
+`content_inspector`, `java-properties`/`encoding_rs`, and `node-tar`). The prior v0.23.0
+(2026-11-22) launches general-linter phase 3 with experimental opt-in
+`version: 2` configurations (named `selectors:`, `relations:`, aliased local `extends:` and the
+`constraint` rule kind covering `equal`, `unique` and `set`), switches YAML parsing to pure-Rust
+`ayaml` 0.2.2 (0.52x to 0.97x libyaml peak heap across all nine shapes, 22-25% lower peak RSS on
+large OpenAPI specs), ships `--untrusted` and `--no-spawn` modes alongside comprehensive
+trust-boundary and policy-test sandbox hardening (advisory GHSA-78jj-xfpm-g6px), disambiguates
+repeated fingerprints in SARIF and GitLab output, adds `related_locations` to JSON output, and
+completes the last planned library API break before 1.0 (`alint_core::yaml` owned types and
+`#[non_exhaustive]` option/spec structs). The prior v0.22.1 (2026-11-11) changed how alint installs,
+not what it checks: the npm package runs the binary from a per-platform optional dependency instead
+of downloading it at install time, and Windows on ARM gets a native binary on every channel. The prior v0.22.0
+(2026-11-07) completed general-linter phase 2. `cross_file` reads
+the values it compares through the relation layer and the old reader is gone, with findings
+unchanged on the case-study corpus; `FixContext`, `Config` and `CompiledNestedSpec` in
+`alint-core` are `#[non_exhaustive]` and gain constructors; a finding whose path is hidden gets a
+baseline fingerprint without the path (v0.21's form is accepted until v0.23); and `fix --dry-run`
+predicts a create through a dangling symlink. The prior v0.21.2 (2026-11-06) was a fix release:
+`fix --dry-run` and `fix --diff` agree with `fix` on creates in more layouts, and more paths read
+from the environment show as `<redacted>`. The prior v0.21.1 (2026-11-05) made ignore
+files stop at the repository boundary, as git's do, and configuration errors readable again
+without showing values read from the environment. The prior v0.21.0 (2026-11-01) was
+general-linter phase 2. `key_parity` keeps
+locale and environment files in step with a reference across JSON, YAML, TOML, dotenv, INI, Java
+properties, Android string resources, and `.resx`, on an internal relation layer that a shadow
+port of `cross_file`'s `equals` relation also runs on, matching the existing implementation on
+the case-study corpus; and the plugin contract has a first draft (internal traits plus a WIT file
+CI checks against witforge), though alint does not load plugins yet. The prior v0.20.1
+(2026-10-23) was a performance and diagnostics patch. Rule path checks,
 nested-rule kinds, `pair`, `unique_by`, terminal output, YAML guards and `extends:` loading are
 cheaper, so structured-query and cross-file checks run 3-5% faster end to end; alint warns when a
 content pattern's `^` or `$` anchors to the whole file where a line was almost certainly meant
@@ -166,8 +205,8 @@ prevention automation; v0.9.21 shipped commit-range mode for
 v0.9.12 - v0.9.20 brought the launch-readiness capstone (width-
 aware output, bundled-rule message audit, em-dash scrub, install-
 snippet pin sweep, polyglot demo). See
-[CHANGELOG.md](https://github.com/asamarts/alint/blob/main/CHANGELOG.md) for per-version detail and
-[`docs/development/launch-evidence.md`](https://github.com/asamarts/alint/blob/main/docs/development/launch-evidence.md)
+[CHANGELOG.md](https://github.com/zeropier/alint/blob/main/CHANGELOG.md) for per-version detail and
+[`docs/development/launch-evidence.md`](https://github.com/zeropier/alint/blob/main/docs/development/launch-evidence.md)
 for the case-study corpus + rule-kind demand aggregation.
 
 **Launch readiness: clean.** Pre-flight gates wired:
@@ -207,7 +246,7 @@ regression from slipping by again:
 - **v0.9.5.reorg**, `docs/benchmarks/{micro,macro,investigations,archive}/`
   layout + per-version results + `xtask publish-benches`
 
-Full v0.9.5 design: [`docs/design/v0.9/coverage-and-dogfood.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/coverage-and-dogfood.md).
+Full v0.9.5 design: [`docs/design/v0.9/coverage-and-dogfood.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/coverage-and-dogfood.md).
 
 **v0.9.6 (2026-05-02), `scope_filter:` primitive.** Closest-
 ancestor manifest scoping for per-file rules, plus the
@@ -221,13 +260,13 @@ they only fire on files inside their ecosystem's package
 subtree. New bench-scale S9 scenario (nested polyglot:
 rust + node + python over `crates/` + `packages/` + `apps/`)
 captures the dispatch shape this primitive was designed for.
-Full design: [`docs/design/v0.9/scope-filter.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/scope-filter.md).
+Full design: [`docs/design/v0.9/scope-filter.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/scope-filter.md).
 
 **Forward plan, ordered by user-facing payoff.** The next two
 versions split what was originally one v0.10 release into two
 focused cuts. Rule-kind coverage ships first because the
 case-study aggregation (30 repos under
-[`docs/development/launch-evidence.md`](https://github.com/asamarts/alint/blob/main/docs/development/launch-evidence.md))
+[`docs/development/launch-evidence.md`](https://github.com/zeropier/alint/blob/main/docs/development/launch-evidence.md))
 identified 8 primitives with 5-13 demand sources each. LSP +
 editor integration is the second cut because no user is blocked
 on it for adoption, they can lint without it.
@@ -279,27 +318,31 @@ on it for adoption, they can lint without it.
   fixes. See `v0.14/README.md`.
 
 - **v0.19 to v1.0, general-linter program (adopted 2026-10-14).** Phases
-  0 and 1a in v0.19 deliver the capability inventory, fail-loud analysis,
+  0 and 1a in v0.19 delivered the capability inventory, fail-loud analysis,
   complete notes, redaction, related locations, reproducible analysis time,
   and duplicate-aware spanned extraction, alongside seven gap-study kinds
-  and the versioning and toolchain consistency bundles. The accepted
-  [`v0.20` authoring-loop design](https://github.com/asamarts/alint/blob/main/docs/design/v0.20/README.md) shipped `alint test`,
-  selected-rule `explain --trace`, and per-source compatibility requirements;
-  the internal relation layer with the `key_parity` pilot and the plugin
-  contract follow in the accepted [`v0.21` design](https://github.com/asamarts/alint/blob/main/docs/design/v0.21/README.md), then `version: 2` selectors and constraints, with
-  plugin hosts as a parallel track. Staged in
-  [`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)
+  and the versioning and toolchain consistency bundles. v0.20 shipped
+  `alint test`, selected-rule `explain --trace`, and per-source compatibility
+  requirements; v0.21–v0.22 shipped the internal relation layer, `key_parity`,
+  migrated `cross_file` onto the IR (deleting the legacy reader), and added
+  the draft plugin contract; v0.23–v0.24 completed Phase 3 (`version: 2`
+  selectors, relations, and `constraint` rules with all core assertion
+  families, `no_duplicate_keys`, strict JSON, and bundled `@v2` rulesets).
+  v0.25 graduates `version: 2` to General Availability and closes the
+  remaining high-ROI DSL/stratum gaps ([ADR-0051](https://github.com/zeropier/alint/blob/main/docs/adr/0051-v025-owner-decisions.md)),
+  with Plugin Hosts Slice P2 following in v0.26. Staged in
+  [`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
   section 11, decided in
-  [ADR-0019](https://github.com/asamarts/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md),
+  [ADR-0019](https://github.com/zeropier/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md),
   with detection gaps in
-  [`rule-coverage-gaps.md`](https://github.com/asamarts/alint/blob/main/docs/design/rule-coverage-gaps.md).
+  [`rule-coverage-gaps.md`](https://github.com/zeropier/alint/blob/main/docs/design/rule-coverage-gaps.md).
 
 - **Plugins (parallel track).** Format adapters, checkers, and fixers
   as compiled-in Rust crates (`alint build`), out-of-process plugins in
   any language over protobuf frames on stdio, and sandboxed WASM
   components, all on one WIT-defined contract compiled by a separate
-  open-source project. See [`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)
-  section 9.4 and [`plugin-architecture.md`](https://github.com/asamarts/alint/blob/main/docs/design/plugin-architecture.md).
+  open-source project. See [`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
+  section 9.4 and [`plugin-architecture.md`](https://github.com/zeropier/alint/blob/main/docs/design/plugin-architecture.md).
 
 - **v1.0, Stability.** DSL committed, plugin ABI committed,
   `alint-core` public API frozen, docs site committed.
@@ -311,7 +354,7 @@ case-study aggregation but haven't hit a second demand source:
 `json_key_sort_order`, `column_alignment`, `line_spacing`,
 `not_executable`, `directory_hash`. Most won't survive
 demand-validation; they're tracked under "Emerging gaps" in
-[`examples/README.md`](https://github.com/asamarts/alint/blob/main/examples/README.md#emerging-gaps-surfaced-this-audit-not-yet-on-roadmap)
+[`examples/README.md`](https://github.com/zeropier/alint/blob/main/examples/README.md#emerging-gaps-surfaced-this-audit-not-yet-on-roadmap)
 so post-launch users can vote with their adoption.
 
 ## Positioning
@@ -319,7 +362,7 @@ so post-launch users can vote with their adoption.
 alint's scope is **the filesystem shape and contents of a
 repository**, not the semantics of the code inside it. Precisely, it
 is a general linter for finite, inspectable project state (see
-[`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md) section 1). Sweet
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md) section 1). Sweet
 spot: workspace-tier monorepos (Cargo, pnpm, yarn, Lerna) and
 OSS-style polyglot monorepos. Honest limits: dependency-graph
 problems (`cargo deny`, `bazel mod`, `buildifier`) and
@@ -348,8 +391,8 @@ The smallest scope that is usefully adoptable.
 - ✅ Output formats: `human`, `json`.
 - ✅ CLI subcommands: `check`, `list`, `explain`.
 - ✅ JSON Schema published for editor autocomplete (`schemas/v1/config.json`).
-- ✅ Benchmarks published with the release, criterion micro-benches under `crates/alint-bench/` and hyperfine macro-benches via `xtask bench-release`. Methodology at [`docs/benchmarks/METHODOLOGY.md`](https://github.com/asamarts/alint/blob/main/docs/benchmarks/METHODOLOGY.md); per-platform results under `docs/benchmarks/archive/v0.1/`.
-- ✅ Static binaries on GitHub Releases, install script, `cargo install alint`, release workflow at `.github/workflows/release.yml`, installer at [`install.sh`](https://github.com/asamarts/alint/blob/main/install.sh).
+- ✅ Benchmarks published with the release, criterion micro-benches under `crates/alint-bench/` and hyperfine macro-benches via `xtask bench-release`. Methodology at [`docs/benchmarks/METHODOLOGY.md`](https://github.com/zeropier/alint/blob/main/docs/benchmarks/METHODOLOGY.md); per-platform results under `docs/benchmarks/archive/v0.1/`.
+- ✅ Static binaries on GitHub Releases, install script, `cargo install alint`, release workflow at `.github/workflows/release.yml`, installer at [`install.sh`](https://github.com/zeropier/alint/blob/main/install.sh).
 - ✅ Pre-publish hygiene: binary package renamed `alint-cli` → `alint`; internal crates flagged `publish = false` (only `alint` + `alint-core` publish); crates.io metadata populated on the public crates; `LICENSE-APACHE` + `LICENSE-MIT` + root `README.md` added.
 - ✅ Dogfood `.alint.yml` exercising the tool against its own repo.
 
@@ -357,7 +400,7 @@ The smallest scope that is usefully adoptable.
 <!-- roadmap-public: blurb="Cross-file primitives like pair and for_each_dir, the facts system, the when expression language, extends with SRI, and the fix subcommand." -->
 
 - Cross-file primitives: ✅ `pair`, ✅ `for_each_dir`, ✅ `for_each_file`, ✅ `every_matching_has`, ✅ `dir_contains`, ✅ `dir_only_contains`, ✅ `unique_by`. **(complete)**
-- Facts system: ✅ `any_file_exists`, ✅ `all_files_exist`, ✅ `count_files`, ✅ `file_content_matches`, ✅ `git_branch`, ✅ `custom` (security-gated; only allowed in the top-level config, never in `extends:`); `detect: linguist` and `detect: askalono` never shipped (an offline license heuristic is now gap F1 in [`rule-coverage-gaps.md`](https://github.com/asamarts/alint/blob/main/docs/design/rule-coverage-gaps.md)).
+- Facts system: ✅ `any_file_exists`, ✅ `all_files_exist`, ✅ `count_files`, ✅ `file_content_matches`, ✅ `git_branch`, ✅ `custom` (security-gated; only allowed in the top-level config, never in `extends:`); `detect: linguist` and `detect: askalono` never shipped (an offline license heuristic is now gap F1 in [`rule-coverage-gaps.md`](https://github.com/zeropier/alint/blob/main/docs/design/rule-coverage-gaps.md)).
 - ✅ `when` expression language, bounded grammar with `and`/`or`/`not`, comparison ops (`==` `!=` `<` `<=` `>` `>=`), `in` (list/substring), `matches` (regex), literal types (bool/int/string/list/null), and `facts.X` / `vars.X` identifiers. Parsed at rule-build time; gates rules in Engine + nested rules in `for_each_*`.
 - ✅ `extends`: local files (recursive resolution, cycle detection, child-overrides-parent merge) + HTTPS URLs with SHA-256 SRI and caching under the platform user cache dir (`~/.cache/alint/rulesets/` on Linux). Nested remote extends deferred to v0.3, a relative path inside a fetched config has no principled base.
 - ✅ `fix` subcommand with `file_create`, `file_remove`, `file_prepend`, `file_append`, `file_rename` (the latter wired to `filename_case`, target name derived from the rule's `case:` setting; extension preserved).
@@ -545,7 +588,7 @@ Ranked by leverage.
   (2026-04-26) as `xtask bench-scale`. Publishes
   hyperfine timings across (size × scenario × mode)
   matrix with hardware fingerprint; numbers under
-  [`docs/benchmarks/macro/results/linux-x86_64-ryzen-3900x/v0.5.7/`](https://github.com/asamarts/alint/tree/main/docs/benchmarks/macro/results/linux-x86_64-ryzen-3900x/v0.5.7).
+  [`docs/benchmarks/macro/results/linux-x86_64-ryzen-3900x/v0.5.7/`](https://github.com/zeropier/alint/tree/main/docs/benchmarks/macro/results/linux-x86_64-ryzen-3900x/v0.5.7).
   1M-file size opt-in via `--include-1m`.
 - ✅ **Competitive comparisons**, shipped in v0.5.7
   (2026-04-26). Same harness now drives ls-lint,
@@ -644,7 +687,7 @@ because heuristic detection has a real false-positive surface
 that bundled rulesets don't.
 
 Per-feature design drafts live under
-[`docs/design/v0.7/`](https://github.com/asamarts/alint/tree/main/docs/design/v0.7), each settled schema,
+[`docs/design/v0.7/`](https://github.com/zeropier/alint/tree/main/docs/design/v0.7), each settled schema,
 semantics, false-positive surface, implementation notes, and
 open questions before code started, then was flipped to
 `Status: Implemented` on the matching feature commit.
@@ -819,8 +862,10 @@ impossible to ship.
   (dev tooling, structurally low coverage). Codecov
   upload opt-in via `CODECOV_TOKEN`.
 - ✅ **`cargo mutants` nightly**:
-  `.github/workflows/mutants.yml` rotates one crate per
-  night.
+  `.github/workflows/mutants.yml` rotated one crate per
+  night. Since 2026-11-04 (#432, after v0.21.0) it
+  runs on pull requests instead, on the lines each one
+  changes (`--in-diff`), as an advisory job.
 - ✅ **Cross-platform CI**:
   `.github/workflows/cross-platform.yml` runs
   `cargo test --workspace --locked` on macOS-arm64 +
@@ -848,7 +893,7 @@ behaviour.
 (Was v0.8 sub-themes 2-4 in the pre-2026-04-28 plan;
 displaced by the v0.8 test/bench foundation. Per-feature
 design drafts live under
-[`docs/design/v0.9/`](https://github.com/asamarts/alint/tree/main/docs/design/v0.9), same shape as the v0.7
+[`docs/design/v0.9/`](https://github.com/zeropier/alint/tree/main/docs/design/v0.9), same shape as the v0.7
 design pass.)
 
 - ✅ **Parallel walker** (v0.9.1, 2026-04-30), replaces
@@ -948,7 +993,7 @@ that hit ~5 B glob-match ops at 1M with 5,000 packages.
   New bench-scale S9 scenario (nested polyglot:
   rust + node + python over `crates/` + `packages/` +
   `apps/`) at K100 = 688 ms ± 13 ms. Full design:
-  [`docs/design/v0.9/scope-filter.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/scope-filter.md).
+  [`docs/design/v0.9/scope-filter.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/scope-filter.md).
 - ✅ **`scope_filter:` runtime no-op fix + audit cleanup +
   v0.10 LSP design pass** (v0.9.7, released 2026-05-02).
   v0.9.6 shipped the field, the runtime types, and the
@@ -1013,7 +1058,7 @@ that hit ~5 B glob-match ops at 1M with 5,000 packages.
   v0.9.7-v0.9.10 columns. Full design:
   [`docs/design/v0.9/scope-owns-scope-filter.md`](./v0.9/scope-owns-scope-filter.md).
 
-Full v0.9.5 design: [`docs/design/v0.9/coverage-and-dogfood.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.9/coverage-and-dogfood.md).
+Full v0.9.5 design: [`docs/design/v0.9/coverage-and-dogfood.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.9/coverage-and-dogfood.md).
 <!-- alint:internal-end -->
 
 ## v0.9.11: `git_tracked_only` structural fix + held v0.9 follow-ups
@@ -1074,7 +1119,7 @@ expected):
 
 Nine patch releases between the v0.9.11 structural fix and
 the launch-ready cut. Headline contents (full per-version
-detail in [CHANGELOG.md](https://github.com/asamarts/alint/blob/main/CHANGELOG.md)):
+detail in [CHANGELOG.md](https://github.com/zeropier/alint/blob/main/CHANGELOG.md)):
 
 - **v0.9.12** (2026-05-03), backlog cleanup of the explicitly-
   held v0.9 follow-up items.
@@ -1147,8 +1192,8 @@ resolves pitfall #17), `pair_inverse` (2 sources), `command_per_repo`
 pitfall #21).
 
 Per-repo coverage tables + per-primitive demand citations live
-in [`examples/README.md`](https://github.com/asamarts/alint/blob/main/examples/README.md#primitive-demand-tracker)
-and [`docs/development/launch-evidence.md`](https://github.com/asamarts/alint/blob/main/docs/development/launch-evidence.md).
+in [`examples/README.md`](https://github.com/zeropier/alint/blob/main/examples/README.md#primitive-demand-tracker)
+and [`docs/development/launch-evidence.md`](https://github.com/zeropier/alint/blob/main/docs/development/launch-evidence.md).
 
 ## v0.11: LSP + DSL polish
 <!-- roadmap-public: blurb="The alint lsp language server with in-editor diagnostics and quick-fixes, scope generalisation, the commit-validation family, and env interpolation." -->
@@ -1178,17 +1223,17 @@ feature without the hover demo.
 
 - LSP server (`alint lsp`), shipped as the `alint-lsp` crate built
   on `tower-lsp`. Design pass:
-  [`docs/design/v0.11/lsp_server.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/lsp_server.md).
+  [`docs/design/v0.11/lsp_server.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.11/lsp_server.md).
 - VS Code extension bundling the LSP, shipped alongside the JetBrains
   and Zed extensions. Design:
-  [`docs/design/v0.11/vscode_extension.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/vscode_extension.md).
+  [`docs/design/v0.11/vscode_extension.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.11/vscode_extension.md).
 - Tier-2 editor configs (Neovim, Sublime, Emacs) plus Helix and Eclipse,
   config-only LSP-client integrations, also shipped in v0.11.0. Neovim is
   upstreamed to nvim-lspconfig; the rest are documented snippets.
 
 ### Scope generalisation (v0.9.21 #26 follow-up)
 
-Design pass: [`docs/design/v0.11/scope_filter_changed_since.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/scope_filter_changed_since.md).
+Design pass: [`docs/design/v0.11/scope_filter_changed_since.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.11/scope_filter_changed_since.md).
 
 - **[shipped v0.11.0]** `ScopeFilter.changed_since:` predicate. Restricts a per-file
   rule to files modified in `<since>..HEAD`. Composable with the
@@ -1214,7 +1259,7 @@ Design pass: [`docs/design/v0.11/scope_filter_changed_since.md`](https://github.
 
 ### Commit-validation rule family (v0.9.21 #26 follow-up)
 
-Design pass: [`docs/design/v0.11/commit_validation_rules.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/commit_validation_rules.md).
+Design pass: [`docs/design/v0.11/commit_validation_rules.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.11/commit_validation_rules.md).
 
 Four new rule kinds that share v0.9.21's `git_commit_message`
 shape (`since:`, `include_merges:`, env-var interpolation,
@@ -1243,7 +1288,7 @@ cheap to reuse.
 
 ### Variable expansion across the DSL (v0.9.21 #26 follow-up)
 
-Design pass: [`docs/design/v0.11/variable_interpolation.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.11/variable_interpolation.md).
+Design pass: [`docs/design/v0.11/variable_interpolation.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.11/variable_interpolation.md).
 
 - **[shipped v0.11.0]** `{{env.X}}` interpolation at config-load time across every
   string-typed value field: `extends:` URLs, `paths:`, `pattern:`,
@@ -1293,7 +1338,7 @@ carried into the v0.12 cut (per-item status below).**
 
 The v0.10 case-study coverage push and the post-v0.11 30-repo
 re-analysis (see
-[`docs/development/case-study-v011-reanalysis-log.md`](https://github.com/asamarts/alint/blob/main/docs/development/case-study-v011-reanalysis-log.md))
+[`docs/development/case-study-v011-reanalysis-log.md`](https://github.com/zeropier/alint/blob/main/docs/development/case-study-v011-reanalysis-log.md))
 proved a method: clone a real repo, catalogue its bespoke
 manual/script/CI validation, express as much as alint can, and record
 the residual as either a concrete new-kind candidate or a deliberate
@@ -1303,11 +1348,11 @@ surfaced a ranked backlog of additive gaps. v0.12 scales the study
 rule-kind gaps the 30-repo pass already identified, folding any
 further gaps the wider study turns up into the same cut.
 
-Design index: [`docs/design/v0.12/`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/README.md).
+Design index: [`docs/design/v0.12/`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/README.md).
 
 ### The 100+ repo case study
 
-Design pass: [`docs/design/v0.12/case_study_100_repos.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/case_study_100_repos.md).
+Design pass: [`docs/design/v0.12/case_study_100_repos.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/case_study_100_repos.md).
 
 - **[done in v0.12.0: 111 repos]** the corpus the v0.12.0 rule kinds were derived from. As planned: expand from 30 to 100+ OSS repos. The 30-repo corpus skewed toward
   big-tech monorepos + Rust/Go/JS; the expansion deliberately broadens
@@ -1336,14 +1381,14 @@ name the corpus repos that independently needed the capability.
   commit-validation family's missing subject-shape rule. Reuses the
   v0.11 `git_commit_*` plumbing (`since:`, per-commit violations with
   abbreviated SHAs); the cheapest, clearest single win. Design:
-  [`git_commit_subject_matches.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/git_commit_subject_matches.md).
+  [`git_commit_subject_matches.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/git_commit_subject_matches.md).
 - **[both shipped v0.12.0]** the diff-aware "must-add" family, `changeset_requires_path` ("the
   diff must add a file matching glob X": prettier changelog_unreleased,
   cpython Misc/NEWS.d, pnpm `.changeset/`) and `pair_changed_together`
   (two files must change in one commit: rust rustdoc_json
   FORMAT_VERSION, turbo/rust release guards). Both build on v0.11's
   `scope_filter.changed_since` machinery. Design:
-  [`changeset_requires_path.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/changeset_requires_path.md).
+  [`changeset_requires_path.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/changeset_requires_path.md).
 - **[shipped v0.12.0, unified into `cross_file` as `subset` / `superset` / `set_equals`]** the value-set membership family, originally proposed as `registry_value_used` (every TS
   diagnostic / react error code referenced ≥1×), `cross_file_keys_cover`
   (pnpm catalog ⊆ keys), `cross_file_set_equals` (rust features ↔
@@ -1351,13 +1396,13 @@ name the corpus repos that independently needed the capability.
   and `pair_hash` is digest-only; N-in-1 / set relations are the gap.
   First verify how far `registry_paths_resolve`'s existing
   `orphans` / `must_contain` / `exclude_query` already reaches. Design:
-  [`value_set_membership.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/value_set_membership.md).
+  [`value_set_membership.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/value_set_membership.md).
 - **[shipped v0.12.0 on `cross_file`, as `semver-minor` plus composable lists]** `normalize:` value-transform
   (protobuf `4.36-dev` ↔ `4.36.0`, pnpm `pnpm@11.3.0` ↔ `11.3.0`):
   strip-prefix / semver-floor transforms so "same value, two forms"
   stops forcing dual regex pins. Extends the existing trim/lower
   `normalize:`. Design:
-  [`cross_file_normalize.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/cross_file_normalize.md).
+  [`cross_file_normalize.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/cross_file_normalize.md).
 - **[partly shipped]** richer `import_gate`: a default-deny / table-driven allowlist
   mode (vscode `code-import-patterns`) and glob-discovered
   per-directory rule files (k8s's 66 `.import-restrictions` = 66
@@ -1365,7 +1410,7 @@ name the corpus repos that independently needed the capability.
   shipped instead as `file_graph` `forbidden_edges` in v0.12.0; the
   `import_gate` default-deny / glob-discovery enrichment itself is still open.
   Design:
-  [`import_gate_enrichment.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/import_gate_enrichment.md).
+  [`import_gate_enrichment.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/import_gate_enrichment.md).
 - **[still open]** dependency-graph allowlist kind (distinct from `import_gate`):
   a `cargo metadata` / lockfile-aware permitted-dependency firewall for
   rust `PERMITTED_DEPENDENCIES` and go's transitive `deps_test.go`
@@ -1373,7 +1418,7 @@ name the corpus repos that independently needed the capability.
   this is genuinely separate. v0.12.0's `file_graph` covers the file-reference
   graph but stays path-based (the resolved package graph is its declared
   non-goal), so this lockfile-aware dependency firewall is still unbuilt. Design:
-  [`dependency_graph_allowlist.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/dependency_graph_allowlist.md).
+  [`dependency_graph_allowlist.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/dependency_graph_allowlist.md).
 - **[partly shipped]** niche kinds (1-2 sources each, one design doc):
   `embedded_checksum` (cpython Argument Clinic self-digests), full-file
   `lines:{}` equality with diff-on-mismatch (tokio README mirror:
@@ -1387,7 +1432,7 @@ name the corpus repos that independently needed the capability.
   as `unique_by` `case_insensitive:`, and cross-language parity as `cross_file`
   `set_equals` over a glob-union source; `embedded_checksum`,
   `dir_name_equals_field`, and the Bazel-licensing kind are still open. Design:
-  [`niche_rule_kinds.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/niche_rule_kinds.md).
+  [`niche_rule_kinds.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/niche_rule_kinds.md).
 - **[not shipped; `php@v1` shipped instead]** `nix@v1` ecosystem bundle (nixpkgs).
   v0.12.0 shipped `php@v1` (the higher-demand ecosystem that lacked a bundle),
   taking the bundled count to 22, and gave Nix an `import_gate` preset; a
@@ -1395,7 +1440,7 @@ name the corpus repos that independently needed the capability.
 
 ### Deferred from v0.11
 
-Design pass: [`deferred_from_v011.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/deferred_from_v011.md).
+Design pass: [`deferred_from_v011.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/deferred_from_v011.md).
 
 v0.11-plan items not picked up before the cut, with no home in the
 case-study gap backlog, collected here so they don't slip untracked.
@@ -1416,7 +1461,7 @@ None gated v0.11; all are additive and slip-tolerant. All three remain open afte
 
 ### Bundled-ruleset + engine tuning
 
-Design pass: [`asf_bundle_overfire.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.12/asf_bundle_overfire.md).
+Design pass: [`asf_bundle_overfire.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.12/asf_bundle_overfire.md).
 
 - **[shipped v0.12.0]** fix the ASF compliance-bundle over-fire.
   `compliance/apache-2@v1` and `apache/governance@v1` over-fire on
@@ -1447,8 +1492,8 @@ Design pass: [`asf_bundle_overfire.md`](https://github.com/asamarts/alint/blob/m
 A drift-elimination program run on `main` after v0.12. Conceived as a foundations
 track interleaved with the release cadence, it grew substantial enough to be cut
 as the v0.13.0 release, so it owns that slot on the timeline. The premise an
-anti-drift linter has to honour itself — *alint's
-own claims can't drift from the tool* — now holds end to end. Six workstreams
+anti-drift linter has to honour itself, that *alint's
+own claims can't drift from the tool*, now holds end to end. Six workstreams
 shipped, each artifact regenerate-and-diff gated:
 
 - **Schema from types.** `schemas/v1/config.json` is generated from the Rust
@@ -1457,9 +1502,9 @@ shipped, each artifact regenerate-and-diff gated:
 - **Generated rule reference.** Every rule page's `## Options` table is rendered
   from the type-derived schema (name / type / required / default / constraints), so
   the published options can't drift from the engine.
-- **`facts.json` contract.** A committed surface-area manifest — version, the six
-  headline counts (rule kinds, families, rulesets, fix ops, output formats,
-  subcommands), and catalogue lists — gated by `gen-facts --check`. It is the single
+- **`facts.json` contract.** A committed surface-area manifest (version, the six
+  headline counts of rule kinds, families, rulesets, fix ops, output formats and
+  subcommands, and catalogue lists), gated by `gen-facts --check`. It is the single
   contract the public site consumes (next).
 - **Architecture as code.** The crate dependency graph is extracted from
   `cargo metadata` into a committed Mermaid diagram (runtime vs dev/build edges) and
@@ -1472,18 +1517,18 @@ shipped, each artifact regenerate-and-diff gated:
   covered by integration tests, not the proof).
 - **Contract-consuming site.** alint.org reads `facts.json` through a typed loader,
   cross-checks at sync time that the bundled contract agrees with the site's own
-  manifest, and renders its headline counts and roadmap claims from it — so the
+  manifest, and renders its headline counts and roadmap claims from it, so the
   public site can't lag a release either. The site also dogfoods alint's own
   house-style rules on its prose, closing the loop from the consuming end.
 
-Recorded in [`spec-driven-development.md`](https://github.com/asamarts/alint/blob/main/docs/design/spec-driven-development.md),
-[ADR-0001](https://github.com/asamarts/alint/blob/main/docs/adr/0001-adopt-spec-driven-development.md),
+Recorded in [`spec-driven-development.md`](https://github.com/zeropier/alint/blob/main/docs/design/spec-driven-development.md),
+[ADR-0001](https://github.com/zeropier/alint/blob/main/docs/adr/0001-adopt-spec-driven-development.md),
 and the per-workstream design docs. An adversarial multi-reviewer pass after the cut
 found and fixed a CI gate bypass, a too-weak Kani proof, and a crate graph that
-conflated dev and runtime edges — the value of reviewing your own anti-drift work
+conflated dev and runtime edges: the value of reviewing your own anti-drift work
 adversarially. Wiring the site to the contract then proved the thesis in miniature:
-two of the project's own drift gates — the site's version-pin consistency check and
-alint's `prose-no-em-dash` rule, dogfooded on the site's prose — caught drift that
+two of the project's own drift gates, the site's version-pin consistency check and
+alint's `prose-no-em-dash` rule (dogfooded on the site's prose), caught drift that
 very change introduced, and it was fixed before the next release.
 
 ## v0.14: Security and correctness hardening
@@ -1602,9 +1647,9 @@ decisions, and the known limits.
 ## v0.19: Fail-loud findings and the capability inventory
 <!-- roadmap-public: blurb="The first phase of the general-linter program: a generated per-kind capability inventory that drives trust gates, fail-loud analysis outcomes, secret-bearing evidence redaction, related finding locations, reproducible analysis time, duplicate-aware spanned extraction, seven standalone policy kinds, and version and toolchain consistency bundles." -->
 
-Phases 0 and 1a of [`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md) (section 11),
-broken into work items W1-W10 in [`v0.19/README.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.19/README.md),
-decided in [ADR-0019](https://github.com/asamarts/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md). Each item graduates to a
+Phases 0 and 1a of [`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md) (section 11),
+broken into work items W1-W10 in [`v0.19/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.19/README.md),
+decided in [ADR-0019](https://github.com/zeropier/alint/blob/main/docs/adr/0019-general-linter-program-and-plugin-architecture.md). Each item graduates to a
 `docs/design/v0.19/` design doc before its code lands.
 Current status and the ordered next steps are kept in that file's
 "Status and next steps" section.
@@ -1645,10 +1690,10 @@ Current status and the ordered next steps are kept in that file's
 <!-- roadmap-public: blurb="The policy authoring loop: a published, versioned alint test runner for isolated fixture repositories; selected-rule explain traces with bounded redaction-safe previews; and per-source config version and minimum-alint requirement checks." -->
 
 Phase 1b of
-[`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
 is specified by the accepted
-[`v0.20/README.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.20/README.md)
-and [ADR-0022](https://github.com/asamarts/alint/blob/main/docs/adr/0022-policy-authoring-loop-contracts.md),
+[`v0.20/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.20/README.md)
+and [ADR-0022](https://github.com/zeropier/alint/blob/main/docs/adr/0022-policy-authoring-loop-contracts.md),
 with detailed policy-test, rule-trace, and config-requirement contracts.
 
 - **Public policy tests and bundle ownership.** The versioned model, schema, published runner
@@ -1667,10 +1712,18 @@ with detailed policy-test, rule-trace, and config-requirement contracts.
 <!-- roadmap-public: blurb="The groundwork for cross-file constraints: an internal relation layer with typed values and source locations, a new key_parity rule that keeps locale and environment files in step across JSON, YAML, TOML, dotenv, INI, Java properties, Android string resources, and .resx, a second implementation of one existing check that must match it exactly, and a first draft of the plugin contract." -->
 
 Phase 2 of
-[`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
 is specified by the accepted
-[`v0.21/README.md`](https://github.com/asamarts/alint/blob/main/docs/design/v0.21/README.md)
-and [ADR-0023](https://github.com/asamarts/alint/blob/main/docs/adr/0023-relation-ir-key-parity-and-plugin-contract-0x.md).
+[`v0.21/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.21/README.md)
+and [ADR-0023](https://github.com/zeropier/alint/blob/main/docs/adr/0023-relation-ir-key-parity-and-plugin-contract-0x.md),
+as corrected by [ADR-0024](https://github.com/zeropier/alint/blob/main/docs/adr/0024-relation-ir-decisions-after-review.md), which supersedes it.
+The pre-release decisions are in
+[ADR-0025](https://github.com/zeropier/alint/blob/main/docs/adr/0025-v021-pre-release-decisions.md)
+(among them the go/no-go verdict and the v0.22 gates),
+[ADR-0026](https://github.com/zeropier/alint/blob/main/docs/adr/0026-measuring-the-v022-simplicity-gate.md)
+(how the v0.22 line bound is counted), and
+[ADR-0027](https://github.com/zeropier/alint/blob/main/docs/adr/0027-plugin-contract-0-1-stays-a-draft.md)
+(plugin contract 0.1 stays a draft until plugins load).
 The only new user-facing surface is one rule kind.
 
 - **Measurement first.** Compare relation-layer changes with v0.18.2 on the deterministic
@@ -1690,16 +1743,218 @@ The only new user-facing surface is one rule kind.
 - **Plugin contract 0.x.** Internal adapter and analyzer traits that the built-in row adapters
   and `key_parity` implement, an injectable rule registry, and a draft WIT contract.
 
+## v0.22: Completing the relation-layer port
+<!-- roadmap-public: blurb="The relation layer becomes the only implementation of the equals relation in cross_file and the old code is deleted, with zero differences on the end-to-end suite and the case-study corpus, the performance budgets held, and the code that only the new equals runs kept within a fixed line budget. The next general-linter phase starts only if this release meets those gates." -->
+
+Closes Phase 2 of
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
+(section 11.1, "Phase 2 outcome"). v0.21 was a GO on consistency only; these are the three gates of
+[ADR-0025](https://github.com/zeropier/alint/blob/main/docs/adr/0025-v021-pre-release-decisions.md)
+decision 3, with the second counted as
+[ADR-0026](https://github.com/zeropier/alint/blob/main/docs/adr/0026-measuring-the-v022-simplicity-gate.md)
+defines. Phase 3 (`version: 2` selectors and report-only constraints) starts only if v0.22 meets
+all three; otherwise the program's stop rule applies.
+The plan, its phases and the owner decisions for the rest of the release are in
+[`v0.22/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.22/README.md) and
+[ADR-0030](https://github.com/zeropier/alint/blob/main/docs/adr/0030-v022-owner-decisions.md).
+
+- **One `equals` implementation.** The relation layer becomes the authoritative `cross_file`
+  `equals` (including the `cross_file_value_equals` alias), and the old `equals` code is deleted.
+- **Simplicity bound.** The code only the new `equals` executes is at most 134 non-comment lines,
+  counted on both sides as ADR-0026 defines, and calls nothing in `cross_file::eval`.
+- **Zero differences, budgets held.** The e2e suite and the case-study corpus replay show zero
+  differences against v0.21, and the performance budgets of `general-linter.md` section 9.6 hold
+  as ADR-0024 decision 6 measures them.
+
+After the port, in this order ([ADR-0030](https://github.com/zeropier/alint/blob/main/docs/adr/0030-v022-owner-decisions.md)):
+
+- **Sealed structs.** `FixContext`, `Config` and `CompiledNestedSpec` in `alint-core` become
+  `#[non_exhaustive]`, so a later field is additive; `FixContext` and `Config` gain constructors
+  and setters.
+- **Path-free hidden-path fingerprints.** The baseline, SARIF and GitLab fingerprint of a finding
+  whose path is hidden no longer depends on the path. v0.22 still matches a v0.21 baseline's
+  fingerprint for such a finding; v0.23 drops that.
+- **Dry-run follow-ups.** `fix --dry-run` predicts a create through a dangling symlink whose
+  target the create's own directories make, and the landing checks of a run's predicted creates
+  share their lookups.
+
+## v0.23: Selectors and a first constraint slice
+<!-- roadmap-public: blurb="The first part of version 2 of the config format, as an experimental opt-in: named file selections and a report-only constraint rule, enough to check that locale files, dependency versions and toolchain pins agree across a repository without a dedicated rule. Also ships --untrusted and --no-spawn modes, extensive trust-boundary hardening, the qualified ayaml 0.2.2 pure-Rust YAML parser, and the last planned library API break before 1.0." -->
+
+Starts Phase 3 of
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
+(section 11.6) with its design and a first slice. The plan is
+[`v0.23/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.23/README.md) and
+the owner decisions are
+[ADR-0032](https://github.com/zeropier/alint/blob/main/docs/adr/0032-v023-owner-decisions.md),
+[ADR-0033](https://github.com/zeropier/alint/blob/main/docs/adr/0033-v023-slice-after-the-corpus-stratum.md),
+[ADR-0034](https://github.com/zeropier/alint/blob/main/docs/adr/0034-v2-version-boundary-and-phase-3-design.md),
+[ADR-0044](https://github.com/zeropier/alint/blob/main/docs/adr/0044-untrusted-runs-git-as-a-process-and-a-wider-memory-gate.md),
+[ADR-0046](https://github.com/zeropier/alint/blob/main/docs/adr/0046-a-linear-extends-merge-sealed-options-and-the-rounds-open-questions.md)
+and
+[ADR-0047](https://github.com/zeropier/alint/blob/main/docs/adr/0047-sarif-tells-apart-a-fingerprint-repeated-within-a-run.md).
+
+- **Measured demand first.** An i18n stratum and a JavaScript-monorepo stratum join the pinned
+  corpus and are scored before the design commits to operators.
+- **Design and version boundary.**
+  [`v0.23/selectors-and-constraints.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.23/selectors-and-constraints.md)
+  and ADR-0034: `version: 2` is a superset of v1, read before decoding; selectors and relations
+  are named or inline, referenced across local sources by an `extends:` alias; a `constraint`
+  rule's selectors decide whether it runs under `--changed`.
+- **Named selectors and relations,** with (key path, value) rows from JSON, YAML and TOML,
+  membership filters and equality joins, and a report-only **`constraint`** rule with equality,
+  unique/key and set assertions, in `version: 2` only.
+- **Three conformance policies** expressed as `version: 2` configuration with `alint test` cases:
+  locale key parity, dependency version consistency, and toolchain-pin consistency.
+- **`version: 2` is experimental** in v0.23: opt-in, with a draft schema, and it may change before
+  it is declared stable. `version: 1` configurations keep working apart from the security-hardening
+  boundaries, the `git_tracked_only` fix below, and the documented YAML 1.2 differences.
+- **A `git_tracked_only` fix (#503).** A rule with `git_tracked_only: true` sees a file that git
+  tracks but an ignore file excludes, as documented, so a configuration that uses it can gain or
+  lose findings.
+- **Security fixes, `--untrusted` / `--no-spawn`, and their advisory.** v0.23.0 closes the ways
+  around the policy-test sandbox that #515, #519, #522 and #527 fixed, among them a spawning rule
+  nested in `require:` that ran without the spawn capability and a test's `given.env` that reached
+  the runner's own Git commands. It also closes the holes found in the post-v0.22.1 and pre-v0.23
+  audits: a fix from an `extends:` ruleset that wrote alint's configuration or `.git`, baseline
+  writes into `.git`, nested-config confinement bypasses, rules that read a Git directory,
+  configuration discovery above the repository, and a language server that ran a repository's
+  commands before the editor trusted the workspace. Global `--untrusted` and `--no-spawn` flags
+  bring the language server's untrusted mode to the CLI
+  ([ADR-0044](https://github.com/zeropier/alint/blob/main/docs/adr/0044-untrusted-runs-git-as-a-process-and-a-wider-memory-gate.md)).
+  They ship in v0.23.0 only, with security advisory GHSA-78jj-xfpm-g6px
+  ([ADR-0040](https://github.com/zeropier/alint/blob/main/docs/adr/0040-the-v023-advisory-and-the-allowlist-approval.md),
+  [ADR-0043](https://github.com/zeropier/alint/blob/main/docs/adr/0043-trust-and-disclosure-decisions-from-the-post-v0221-audit.md)).
+- **Library API breaks.** YAML parser types leave the public API of `alint-core`, `alint-dsl`
+  and `alint-testkit` for alint's own (#484,
+  [ADR-0038](https://github.com/zeropier/alint/blob/main/docs/adr/0038-owned-yaml-types-and-the-api-gate.md)).
+  `Violation`, `Context`, `RuleSpec`, `NestedRuleSpec`, `WalkOptions`, `LspOptions` and
+  `LoadOptions` become `#[non_exhaustive]` with constructors and setters, and `alint_core::Error`
+  becomes `#[non_exhaustive]` too
+  ([ADR-0046](https://github.com/zeropier/alint/blob/main/docs/adr/0046-a-linear-extends-merge-sealed-options-and-the-rounds-open-questions.md)).
+  `baseline::Fingerprints` and `baseline::fingerprints`, which matched the v0.21 fingerprint,
+  are removed.
+- **A pure-Rust YAML parser.** alint parses YAML with `ayaml` 0.2.2 (#510, #605). A differential
+  harness compares it with the parser v0.22 used (#482), and the checks that refuse YAML bombs
+  before a parse read YAML as ayaml does (#483). `ayaml` 0.2.2 fixed every upstream defect alint
+  filed and beats libyaml's peak heap across all nine memory shapes (0.52x to 0.97x). The owner
+  approved the documented allowlist differences
+  ([ADR-0035](https://github.com/zeropier/alint/blob/main/docs/adr/0035-keep-the-early-ayaml-cutover.md),
+  [ADR-0040](https://github.com/zeropier/alint/blob/main/docs/adr/0040-the-v023-advisory-and-the-allowlist-approval.md),
+  [ADR-0043](https://github.com/zeropier/alint/blob/main/docs/adr/0043-trust-and-disclosure-decisions-from-the-post-v0221-audit.md)).
+- **Baselines and SARIF.** The v0.21 fingerprint of a hidden-path finding is no longer matched;
+  re-run `alint baseline` before upgrading. SARIF and GitLab output disambiguate repeated
+  fingerprints within a run
+  ([ADR-0047](https://github.com/zeropier/alint/blob/main/docs/adr/0047-sarif-tells-apart-a-fingerprint-repeated-within-a-run.md)).
+
+Later: Phase 3 completion and the saphyr exit land in v0.24
+([ADR-0048](https://github.com/zeropier/alint/blob/main/docs/adr/0048-v024-owner-decisions.md));
+plugin hosts and a stable `version: 2` follow in v0.25 at the earliest.
+
+## v0.24: saphyr exit, Phase 3 completion, owned walker, and LSP rewrite
+<!-- roadmap-public: blurb="Completes general-linter phase 3 (reference, count, compare, multi-field group_by, array-of-objects extraction, semver range satisfaction, duplicate-key detection, strict JSON, and bundled v2 rulesets, with version: 2 soaking one more release), removes saphyr from default release builds and upgrades to ayaml 1.0.0 with a bounded shared parse cache, replaces tower-lsp with lsp-server and ignore's walker with an owned parallel walker, and drains the v0.23 backlog across security, cross-platform parity, and supply-chain diet." -->
+
+Completes Phase 3 of
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
+(section 11.6), finishes the pure-Rust YAML transition, modernizes the walker and language server,
+and drains the 41 open backlog issues (#545 to #621). The plan is
+[`v0.24/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.24/README.md) and
+the owner decisions are
+[ADR-0048](https://github.com/zeropier/alint/blob/main/docs/adr/0048-v024-owner-decisions.md).
+
+- **saphyr exit and unified YAML track (#614, #548, #582, #549, #550).** Upgrades `ayaml` through
+  0.2.3 to 1.0.0 (SemVer caret), migrates structured YAML fixes, spanned entry extraction,
+  literal-subtree checks, and `pinned_references` onto `ayaml`'s spanned event stream and
+  `LineIndex`, and removes `saphyr` and `saphyr-parser` from default release builds (staying
+  test-only behind `yaml-reference`, ADR-0036 and ADR-0041). Adds a memory-budgeted per-run
+  structured-tree cache, bounds retained memory of alias-expanded YAML trees, wires corpus replay
+  YAML compare mode, adds a mid-size YAML `bench-scale` scenario, and unlocks span-accurate config
+  diagnostics (#572, #566, #571).
+- **Phase 3 completion (`version: 2`, soaking one more release).** Adds `reference`, unified
+  `count` / `bounded-count`, orthogonal multi-field `group_by`, unified `compare` (including
+  negated equality and ordered comparisons), inline literal
+  `set` targets, multi-field array-of-objects extraction and split transforms (#592), optional
+  `bound:` (#593), `{{value}}` placeholders (#594), target-file `set` placement (#595), stub
+  locale roots (#598), general duplicate-key detection (gap B1), semver range satisfaction (gap
+  C4), strict-JSON parsing, and bundled `version: 2` rulesets (DEC-8). Remote and nested v2
+  sources wait until `version: 2` stabilizes in v0.25.
+- **Owned parallel walker and nested-dispatch performance (#573, #568, #620, #565, #584).** Owns
+  the parallel directory walker in `alint-core` on top of `ignore::gitignore::Gitignore` so
+  bounded ignore-file checks cost zero per-directory `stat` probes (retiring ADR-0045's allowance),
+  skips bad ignore files above the checked root with a warning, and hoists/narrows remaining
+  nested-rule per-iteration work.
+- **LSP rewrite and supply-chain diet (#607, #609 to #613, #615, #608).** Migrates `alint-lsp`
+  from unmaintained `tower-lsp 0.20` to `lsp-server` (dropping 19 async crates, net `-17`
+  `Cargo.lock` entries), upgrades `roxmltree` past CVE-2026-92987 (`0.21.2+`), replaces
+  `directories` (removing the sole MPL-2.0 exception), `content_inspector`, `java-properties`
+  (plus `encoding_rs`), and `node-tar` (VS Code extension), adopts `adotenv 1.6.0` APIs, and
+  upgrades `hcl-rs` from `0.18` to `0.20` (`hcl-edit 0.10.0`), retiring the 512 MiB parse
+  thread, 64 KiB cap, and recursion pre-scanner (#608; no `ahcl` crate needed).
+- **Security, trust, and cross-platform fixes.** JetBrains workspace trust pass-through (#545),
+  per-rule 10,000-finding cap on `constraint`, `key_parity`, and `no_duplicate_keys` (#596), JUnit and agent
+  bidi/zero-width escaping (#600), `key_parity` pointer cap (#569), nested-rule option escaping
+  (#583), linear structural env redaction (#585), POSIX-normalized `{path}`/`{dir}` tokens on
+  Windows with cross-platform baseline fingerprint parity (#579), `java-no-tracked-build`
+  false-positive fix (#546), and repeat-fingerprint baseline stability (#601).
+
+Later: `version: 2` GA and remaining high-ROI general-linting DSL gaps move into v0.25, and
+Plugin Hosts Slice P2 (native Rust plugins, `alint build`, and freezing `alint:plugin@0.1.0`)
+moves to v0.26 ([ADR-0051](https://github.com/zeropier/alint/blob/main/docs/adr/0051-v025-owner-decisions.md), #688).
+
+## v0.25: `version: 2` GA, DSL completion, pre-P2 API cleanup, and CI/Windows hardening
+<!-- roadmap-public: blurb="Graduates version: 2 configurations to General Availability (opening remote, nested, and inline v2 sources, full constraint tracing and previews, all nine relation limits, embedded and published v2 schema, and offline schema export), closes the remaining Tier 1 and Tier 2 general-linting DSL and corpus-stratum gaps (key/array order, Markdown frontmatter, anti/left joins, v2 reader parity across all eight config formats, and satisfies broadcast/semver.subset), completes pre-P2 alint-core API cleanup, brings dogfooding to zero warnings with an enforcing Callgrind perf gate, and adds Windows support to the official GitHub Action." -->
+
+Graduates `version: 2` from experimental to General Availability and finishes the remaining
+high-ROI general-linting DSL gaps before Plugin Hosts Slice P2 lands in v0.26. The plan is
+[`v0.25/README.md`](https://github.com/zeropier/alint/blob/main/docs/design/v0.25/README.md) and
+the owner decisions are
+[ADR-0051](https://github.com/zeropier/alint/blob/main/docs/adr/0051-v025-owner-decisions.md).
+
+- **Tier 1 and Tier 2 DSL and stratum completion (design + ADR gate before code).** Adds
+  `where:` null/missing predicates (`is_missing`, `is_null`, `not_null`) and numeric literals,
+  singleton-broadcast `satisfies`, `semver.subset`, and Dart pubspec ranges, polymorphic and
+  parent-key-scoped `entries:`/`records:`, `join: { kind: anti | left }`, `union:` over named
+  relations, v2 reader parity for `xml`, `dotenv`, `properties`, `ini`, and `hcl`, key/array
+  `order` assertions (gap B3, 20 stratum units), and Markdown frontmatter extraction (gap E6, 10
+  stratum units). Re-scores the 20-repo corpus stratum (targeting ~70%+ pooled coverage).
+- **`version: 2` GA, source opening, tracing, and CLI ergonomics.** Opens remote (`https://`,
+  after a dedicated remote-v2 trust review), nested (`nested_configs: true` with subtree
+  confinement), and inline (`alint_dsl::parse`) v2 sources; implements full `Selection`,
+  `Extraction`, `Cardinality`, and `--preview` tracing for `constraint` and stabilizes trace JSON;
+  exposes all nine relation `LimitKind`s under `limits:`; embeds and publishes
+  `schemas/v2/config.json`; ships 3-5 `@v2` bundled rulesets, v2 `examples/`, and automated v2
+  benchmarks; adds `alint init --v2`, `suggest` `@v2` awareness, and offline `alint schema`.
+- **Pre-P2 API cleanup, code hygiene, CI enforcement, and Windows Action.** Removes dead
+  `Error::Walk(ignore::Error)` and completes the `alint-core` open-struct audit ahead of v0.26
+  plugin authors; splits the 20 files over 2,000 lines for 0 dogfood warnings with
+  `--fail-on-warning`; fixes `det-perf-gate.sh` gungraun-bump handling and flips
+  `DET_PERF_ADVISORY=0` (retiring dead `bench-smoke`); and adds Windows support plus a PowerShell
+  installer to the official GitHub Action (`MP-H2`).
+
+Later: Plugin Hosts Slice P2 (native Rust plugins, `alint-plugin-api`, `fixer` world,
+`alint build`, and freezing `alint:plugin@0.1.0`; #688) targets v0.26, followed by Phase 5
+snapshot views, Plugin Slices P3-P5, Phase 4 (if reuse warrants), generic multi-resource fixes,
+and opportunistic `ajson` (#622) integration.
+
 ## v1.0: Stability
 <!-- roadmap-public: blurb="A committed DSL and plugin ABI, a frozen alint-core public API, and a versioned documentation site." -->
 
 - DSL schema committed; semver on both `version: 1` and `version: 2`
   (`version: 2` ships before this milestone, per decision DEC-9 in
-  [`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)).
+  [`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)).
 - Plugin contract 1.0 committed (the WIT contract and its generated Rust
-  and protobuf bindings; see [`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md)
+  and protobuf bindings; see [`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md)
   section 9.4).
-- `alint-core` public API frozen; breaking changes follow semver-major.
+- `alint-core` public API frozen; breaking changes follow semver-major. v0.23 seals `Violation`,
+  `Context`, `RuleSpec`, `NestedRuleSpec`, `WalkOptions` and `alint_core::Error`
+  ([ADR-0032](https://github.com/zeropier/alint/blob/main/docs/adr/0032-v023-owner-decisions.md)
+  decision 3,
+  [ADR-0038](https://github.com/zeropier/alint/blob/main/docs/adr/0038-owned-yaml-types-and-the-api-gate.md)),
+  so the frozen API does not commit to their literals.
+- **An audit of the other open public structs** of the published crates, before the freeze.
+  For each struct whose fields are all public, it decides whether to seal it, keep it open as
+  plain data, or make it private, and a gate lists the structs that stay open. The audit also
+  reviews `Error::Walk` and `Error::Glob`, which wrap `ignore` and `globset` errors.
 - Documentation site.
 - **Remove the deprecated `${VAR}` interpolation path** in
   `git_commit_message.since:` (replaced by `{{env.X}}` in v0.11).
@@ -1719,7 +1974,7 @@ against demand rather than a date.
 Held the v0.14 slot until the security + correctness hardening pass took it;
 now scheduled as a parallel track of the general-linter program. **Superseded:**
 the sketch below predates the 2026-10 audit and the general-linter decisions;
-[`general-linter.md`](https://github.com/asamarts/alint/blob/main/docs/design/general-linter.md) section 9.4 is the plan of record
+[`general-linter.md`](https://github.com/zeropier/alint/blob/main/docs/design/general-linter.md) section 9.4 is the plan of record
 (DEC-14): three hosts on one WIT contract (compiled-in Rust, out-of-process
 over protobuf on stdio, sandboxed WASM), no environment-derived values for
 plugins inherited through `extends:`, grants through `trusted_extends:`, an
@@ -1762,9 +2017,9 @@ similarity threshold, in the spirit of jscpd or PMD CPD but language-agnostic.
 Contributor-loop costs that change nothing alint ships: each one makes the
 edit, build, and test cycle recompile or relink work it does not need to.
 Evidence, fix directions, and acceptance criteria are in
-[`build-dev-loop.md`](https://github.com/asamarts/alint/blob/main/docs/design/build-dev-loop.md).
+[`build-dev-loop.md`](https://github.com/zeropier/alint/blob/main/docs/design/build-dev-loop.md).
 
-- **Build-script rerun in git worktrees.** Fixed in #356 (unreleased).
+- **Build-script rerun in git worktrees.** Fixed in #356 (released in v0.21.0).
   `crates/alint/build.rs` emitted `cargo:rerun-if-changed=../../.git/HEAD`.
   In a git worktree `.git` is a file, so the path was missing and cargo
   treated the build script as stale on every build: the `alint` crate
@@ -1772,7 +2027,7 @@ Evidence, fix directions, and acceptance criteria are in
   script now resolves the real git dir and watches only paths that exist,
   as aplan did (A1-629); `ci/scripts/test-build-script-freshness.sh` gates
   it with real cargo builds.
-- **One integration-test binary per crate.** Done in #360 (unreleased).
+- **One integration-test binary per crate.** Done in #360 (released in v0.21.0).
   The 87 top-level `tests/*.rs` binaries (alint 39, alint-e2e 33, rules 6,
   core 2, dsl 2, output 2, xtask 2, testkit 1) now build as one `it`
   binary per crate, rooted at `tests/main.rs`, and xtask's `test_layout`

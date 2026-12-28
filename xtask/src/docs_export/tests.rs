@@ -3,7 +3,7 @@ use super::cli::{
     strip_global_options, top_level_only,
 };
 use super::exported_pages::set_frontmatter_description;
-use super::rulesets::rule_sources;
+use super::rulesets::{render_ruleset_page, rule_sources};
 use super::*;
 
 /// Release-gating of rule-body prose: `<!-- alint:since=X -->` blocks are
@@ -42,6 +42,71 @@ Trailer line, always shown.
     assert_eq!(strip_unreleased_prose(plain, Some((0, 13, 0))), plain);
 }
 
+/// A rule's opening paragraph wrapped in a since-block (a correction to
+/// released prose, which the overlay gate requires) must not put the marker
+/// comment into the summary that the rule index, the meta description and
+/// `alint rules` read.
+#[test]
+fn first_sentence_skips_since_markers() {
+    let body =
+        "<!-- alint:since=0.22.1 -->\nValidate links. More text.\n<!-- /alint:since -->\n\nNext.\n";
+    assert_eq!(first_sentence(body), "Validate links.");
+    let after = "Lead in\n<!-- alint:since=0.23.0 -->\ncontinued.\n<!-- /alint:since -->\n";
+    assert_eq!(first_sentence(after), "Lead in continued.");
+}
+
+/// The rule indexes lead a kind's summary with the config version it needs when
+/// that is not version 1, as `rules list` marks it: `constraint` reads
+/// `Version 2 only, experimental.`, and every kind of version 1 reads as it is.
+#[test]
+fn rule_indexes_mark_the_kinds_a_later_version_needs() {
+    let registry = alint_rules::builtin_registry();
+    assert_eq!(
+        rule_pages::index_summary(&registry, "constraint", "An assertion."),
+        "_Version 2 only, experimental._ An assertion."
+    );
+    assert_eq!(
+        rule_pages::index_summary(&registry, "file_exists", "A file exists."),
+        "A file exists."
+    );
+    let marked: Vec<&str> = registry
+        .canonical_kinds()
+        .filter(|kind| rule_pages::version_note(&registry, kind).is_some())
+        .collect();
+    let later: Vec<&str> = registry
+        .canonical_kinds()
+        .filter(|kind| registry.min_config_version(kind) > 1)
+        .collect();
+    assert_eq!(marked, later);
+    assert!(marked.contains(&"constraint"), "{marked:?}");
+    // In the generated master index and the family table.
+    let workspace = crate::bench_release::workspace_root().expect("workspace_root");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_rules_pages(&workspace, tmp.path(), None, false).expect("generate rules pages");
+    let rules = tmp.path().join("rules");
+    let master = fs::read_to_string(rules.join("index.md")).unwrap();
+    assert!(
+        master.contains(
+            "- [`constraint`](/docs/rules/cross-file/constraint/) — _Version 2 only, \
+             experimental._ An assertion"
+        ),
+        "{master}"
+    );
+    let family = fs::read_to_string(rules.join("cross-file").join("index.md")).unwrap();
+    assert!(
+        family.contains(
+            "| [`constraint`](/docs/rules/cross-file/constraint/) | _Version 2 only, \
+             experimental._ An assertion"
+        ),
+        "{family}"
+    );
+    assert_eq!(
+        master.matches("_Version ").count(),
+        marked.len(),
+        "{master}"
+    );
+}
+
 /// P-REF: `copy_site_tree` release-gates the hand-written docs the same way the
 /// rule pages are gated, so a `<!-- alint:since=X -->` block in a main-overlaid
 /// reference page can't ship ahead of the release. Revert-sensitive.
@@ -71,6 +136,62 @@ fn copy_site_tree_release_gates_reference_prose() {
     copy_site_tree(ws.path(), out2.path(), Some((0, 14, 0))).unwrap();
     let shipped = fs::read_to_string(out2.path().join("reference/formats.md")).unwrap();
     assert!(shipped.contains("Unreleased baseline note") && !shipped.contains("alint:since"));
+}
+
+#[test]
+fn render_ruleset_page_emits_v2_selectors_relations_and_customize() {
+    let workspace = crate::bench_release::workspace_root().expect("workspace_root");
+    let yaml_path = workspace.join("crates/alint-dsl/rulesets/v2/js/workspace-deps.yml");
+    let yaml_text = fs::read_to_string(&yaml_path).expect("read js/workspace-deps@v2");
+    let yaml: ayaml::Value = alint_core::yaml::from_str(&yaml_text).expect("parse v2 ruleset");
+    let mut kind_to_family = std::collections::HashMap::new();
+    kind_to_family.insert("constraint".to_string(), "cross-file".to_string());
+
+    let page = render_ruleset_page(
+        "js/workspace-deps",
+        "v2",
+        "Dependency version consistency.",
+        &yaml_text,
+        "crates/alint-dsl/rulesets/v2/js/workspace-deps.yml",
+        &yaml,
+        &kind_to_family,
+    );
+    assert!(page.contains("## Rules\n"), "{page}");
+    assert!(page.contains("## Selectors\n"), "{page}");
+    assert!(page.contains("workspace-manifests:"), "{page}");
+    assert!(page.contains("## Relations\n"), "{page}");
+    assert!(page.contains("dependency-ranges:"), "{page}");
+    assert!(
+        page.contains("version: 2\nextends:\n  - alint://bundled/js/workspace-deps@v2\n"),
+        "expected version: 2 in Customize snippet:\n{page}"
+    );
+    assert!(!page.contains("placeholder"), "{page}");
+
+    // A v2 library-only ruleset (`rules: []` with selectors/relations) must
+    // render its selectors/relations and must NOT be labeled a placeholder.
+    let lib_yaml_text = "\
+# alint://bundled/js/shared-selectors@v2
+#
+# Shared workspace selectors.
+
+version: 2
+selectors:
+  manifests:
+    paths: 'packages/*/package.json'
+rules: []
+";
+    let lib_yaml: ayaml::Value = alint_core::yaml::from_str(lib_yaml_text).unwrap();
+    let lib_page = render_ruleset_page(
+        "js/shared-selectors",
+        "v2",
+        "Shared workspace selectors.",
+        lib_yaml_text,
+        "crates/alint-dsl/rulesets/v2/js/shared-selectors.yml",
+        &lib_yaml,
+        &kind_to_family,
+    );
+    assert!(lib_page.contains("## Selectors\n"), "{lib_page}");
+    assert!(!lib_page.contains("placeholder"), "{lib_page}");
 }
 
 /// `lead_example_with_kind` brings the matching-kind rule to the
@@ -638,31 +759,35 @@ fn ruleset_meta_descriptions_are_well_formed() {
         let rel = entry
             .strip_prefix(&rulesets_root)
             .expect("ruleset relative path");
-        let name = rel.with_extension("").to_string_lossy().replace('\\', "/");
+        let rel_no_ext = rel.with_extension("").to_string_lossy().replace('\\', "/");
+        let (rev, name) = rulesets::split_ruleset_rev_name(&rel_no_ext).expect("rev/name");
         let source = std::fs::read_to_string(&entry).expect("read bundled ruleset");
         let overview = render_overview_from_comments(&source);
-        let desc = ruleset_meta_description(&name, &overview);
+        let desc = ruleset_meta_description(name, rev, &overview);
 
-        assert!(desc.contains(&format!("{name}@v1")), "{name}: {desc:?}");
-        assert!(desc.chars().count() <= 158, "{name}: {desc:?}");
+        assert!(
+            desc.contains(&format!("{name}@{rev}")),
+            "{name}@{rev}: {desc:?}"
+        );
+        assert!(desc.chars().count() <= 158, "{name}@{rev}: {desc:?}");
         assert!(
             desc.ends_with('.') || desc.ends_with('!') || desc.ends_with('?'),
-            "{name}: unterminated description: {desc:?}"
+            "{name}@{rev}: unterminated description: {desc:?}"
         );
         assert!(
             !desc.contains(['`', '—', '–']),
-            "{name}: non-plain-text description: {desc:?}"
+            "{name}@{rev}: non-plain-text description: {desc:?}"
         );
         assert_eq!(
             desc.matches('(').count(),
             desc.matches(')').count(),
-            "{name}: unbalanced description: {desc:?}"
+            "{name}@{rev}: unbalanced description: {desc:?}"
         );
-        if let Some(previous) = descriptions.insert(desc.clone(), name.clone()) {
-            panic!("duplicate ruleset descriptions for {previous} and {name}: {desc:?}");
+        if let Some(previous) = descriptions.insert(desc.clone(), format!("{name}@{rev}")) {
+            panic!("duplicate ruleset descriptions for {previous} and {name}@{rev}: {desc:?}");
         }
 
-        let lead = format!("{name}@v1 bundled alint ruleset");
+        let lead = format!("{name}@{rev} bundled alint ruleset");
         let opening = meta_desc_clean(
             &strip_markup(&first_overview_sentence(&overview)),
             usize::MAX,
@@ -1206,7 +1331,7 @@ fn rule_sources_cover_every_bundled_rule() {
             continue;
         }
         let source = std::fs::read_to_string(&entry).expect("read bundled ruleset");
-        let yaml: yaml_serde::Value = yaml_serde::from_str(&source).expect("parse");
+        let yaml: ayaml::Value = alint_core::yaml::from_str(&source).expect("parse");
         let rules = yaml
             .get("rules")
             .and_then(|r| r.as_sequence())
@@ -1220,7 +1345,7 @@ fn rule_sources_cover_every_bundled_rule() {
         let split_ids: Vec<&str> = split.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, split_ids, "{}", entry.display());
         for (rule, s) in rules.iter().zip(&split) {
-            let parsed: Vec<yaml_serde::Value> = yaml_serde::from_str(&s.definition)
+            let parsed: Vec<ayaml::Value> = alint_core::yaml::from_str(&s.definition)
                 .unwrap_or_else(|e| panic!("{} {}: {e}\n{}", entry.display(), s.id, s.definition));
             assert_eq!(parsed.first(), Some(rule), "{} {}", entry.display(), s.id);
             assert!(

@@ -20,30 +20,41 @@
 use serde::Serialize;
 use serde_json::Value;
 
+mod hcl;
 mod xml_scan;
 mod yaml_value;
 
+use hcl::hcl_to_value;
+pub(crate) use hcl::{body_to_value as hcl_body_to_value, parse_edit_body as parse_hcl_edit_body};
 #[cfg(test)]
 use xml_scan::MAX_XML_ATTRS_PER_ELEMENT;
 pub use xml_scan::MAX_XML_DEPTH;
-use xml_scan::xml_within_parse_limits;
+pub(crate) use xml_scan::xml_within_parse_limits;
+pub(crate) use yaml_value::json_seed;
 
 /// Maximum INPUT size any structured format will parse into a value tree. The read
-/// cap [`crate::walker::MAX_ANALYZE_BYTES`] (256 MiB) bounds bytes, but a parsed tree
-/// costs far more RSS: measured up to ~30x the input for attribute-heavy XML
-/// (roxmltree builds its own arena alongside the `serde_json::Value` tree), ~6-10x
-/// for JSON. Lossless dotenv keeps tighter byte and physical-line budgets because
-/// retained items and decoded escape maps amplify input. A
-/// near-read-cap structured file would peak at multiple GB --
-/// and the per-file rule dispatch is parallel, so several parse at once. Capping the
-/// structured-parse INPUT at 32 MiB bounds a single file's tree to ~1 GB worst case
-/// (XML), far above any real config / manifest (they are KB-MB; even a large
-/// `OpenAPI` spec or SBOM is well under 32 MiB) yet 8x tighter than the read cap. An
-/// oversize structured file is one per-file parse-error violation. HCL keeps its own
-/// tighter `MAX_HCL_BYTES` (64 KiB), and dotenv has a 4 MiB cap plus a physical-line
-/// budget; this is the ceiling for the rest. (Aggregate
-/// concurrent parse memory -- this cap times the `par_iter` fan-out -- is a separate,
-/// coarser bound tracked in `docs/design/format-coverage.md`.)
+/// cap [`crate::walker::MAX_ANALYZE_BYTES`] (256 MiB) bounds bytes, but a parse
+/// costs far more RSS than its input: measured up to ~30x the input for
+/// attribute-heavy XML (roxmltree builds its own arena alongside the
+/// `serde_json::Value` tree), ~6-10x for JSON, and ~24-48x for YAML with
+/// ayaml 0.2.2's streaming reader. At this cap one YAML parse peaked at 1.54 GiB
+/// for a `[1,1,...]` flow sequence, 764 MiB for `kN: 1` lines and 401 MiB for a
+/// 16 MiB flow mapping (down from 6.2 GB, 4.5 GB and 5.0 GB on ayaml 0.1.2,
+/// ADR-0042). Lossless dotenv keeps
+/// tighter byte and physical-line budgets because retained items and decoded
+/// escape maps amplify input. Capping the structured-parse INPUT at 32 MiB, far
+/// above any real config / manifest (they are KB-MB; even a large `OpenAPI` spec
+/// or SBOM is well under 32 MiB) yet 8x tighter than the read cap, bounds one
+/// parse to under ~1.6 GiB. An oversize structured file is one per-file
+/// parse-error violation. Both HCL (`MAX_HCL_BYTES`) and dotenv keep a 4 MiB
+/// lossless-CST cap (plus dotenv's physical-line budget and HCL's per-scope
+/// width and block-label bounds); this is the ceiling for the rest. The
+/// per-file rule dispatch is parallel, so several files parse at
+/// once: YAML inputs over 1 MiB therefore share a process-wide budget of this
+/// many in-flight input bytes, so at most one maximal YAML file parses at a time
+/// (`yaml_budget`). For the other formats, aggregate concurrent parse
+/// memory (this cap times the `par_iter` fan-out) is a coarser bound tracked in
+/// `docs/design/format-coverage.md`.
 pub const MAX_STRUCTURED_BYTES: usize = 32 * 1024 * 1024;
 
 /// The structured-parse cap must stay meaningfully below the read cap, or it does
@@ -51,7 +62,7 @@ pub const MAX_STRUCTURED_BYTES: usize = 32 * 1024 * 1024;
 const _: () = assert!((MAX_STRUCTURED_BYTES as u64) < crate::walker::MAX_ANALYZE_BYTES / 2);
 
 /// Which config format the target file is parsed as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
     Json,
@@ -62,6 +73,151 @@ pub enum Format {
     Properties,
     Ini,
     Hcl,
+}
+
+/// A parsed structured document shared across rules via `Arc`.
+///
+/// For alias-amplified YAML documents whose alias-replayed expansion exceeds
+/// the YAML parse budget threshold, `SharedValue` also retains the tree's share
+/// of the YAML parse budget until the last clone drops so parallel workers
+/// cannot hold unbounded alias-expanded trees simultaneously. Sharing across
+/// threads via `Clone` on the receiving thread or [`crate::Context::parse_structured`]
+/// tracks each receiving thread's handle affinity; moving a `SharedValue` to
+/// another thread without cloning retains its affinity on the creating thread
+/// until dropped, so a receiver should drop a moved handle before starting
+/// another budget-sized YAML parse.
+pub struct SharedValue {
+    // Field order matters: drop `inner` (deallocating the `Value` heap and, on
+    // the final handle, releasing `RetainedLease` bytes) before releasing the
+    // per-handle thread affinity token.
+    inner: std::sync::Arc<SharedValueInner>,
+    _holder: Option<crate::yaml_budget::LeaseHolder>,
+}
+
+impl Clone for SharedValue {
+    fn clone(&self) -> Self {
+        let holder = self
+            .inner
+            .lease
+            .as_ref()
+            .map(crate::yaml_budget::RetainedLease::register_holder);
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+            _holder: holder,
+        }
+    }
+}
+
+pub(crate) struct SharedValueInner {
+    value: Value,
+    lease: Option<crate::yaml_budget::RetainedLease>,
+}
+
+impl std::fmt::Debug for SharedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedValue")
+            .field("value", &self.inner.value)
+            .field("retained_lease", &self.inner.lease.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for SharedValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner.value
+    }
+}
+
+impl AsRef<Value> for SharedValue {
+    fn as_ref(&self) -> &Value {
+        &self.inner.value
+    }
+}
+
+impl SharedValue {
+    /// Wrap an already-parsed value with no retained budget lease.
+    #[must_use]
+    pub fn new(value: Value) -> Self {
+        Self::with_lease(value, None)
+    }
+
+    pub(crate) fn with_lease(
+        value: Value,
+        lease: Option<crate::yaml_budget::RetainedLease>,
+    ) -> Self {
+        let holder = lease
+            .as_ref()
+            .map(crate::yaml_budget::RetainedLease::register_holder);
+        Self {
+            inner: std::sync::Arc::new(SharedValueInner { value, lease }),
+            _holder: holder,
+        }
+    }
+
+    pub(crate) fn from_inner(inner: std::sync::Arc<SharedValueInner>) -> Self {
+        let holder = inner
+            .lease
+            .as_ref()
+            .map(crate::yaml_budget::RetainedLease::register_holder);
+        Self {
+            inner,
+            _holder: holder,
+        }
+    }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<SharedValueInner> {
+        std::sync::Arc::downgrade(&self.inner)
+    }
+
+    /// Whether this tree retains a YAML alias-expansion budget lease.
+    pub(crate) fn has_retained_lease(&self) -> bool {
+        self.inner.lease.is_some()
+    }
+
+    /// Whether two handles point to the exact same shared allocation.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+/// Iterative upper-bound estimate of heap bytes retained by a `serde_json::Value`
+/// tree, used to bound the per-run structured-tree cache.
+pub(crate) fn estimate_value_bytes(root: &Value) -> usize {
+    let mut total = std::mem::size_of::<SharedValueInner>();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => {
+                total = total.saturating_add(text.capacity());
+            }
+            Value::Array(items) => {
+                total = total.saturating_add(
+                    items
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                );
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(entries) => {
+                // Account for the map's BTree/IndexMap node overhead plus each
+                // owned key string and value slot.
+                const PER_ENTRY_OVERHEAD: usize =
+                    std::mem::size_of::<String>() + std::mem::size_of::<Value>() + 48;
+                total = total.saturating_add(entries.len().saturating_mul(PER_ENTRY_OVERHEAD));
+                for (key, value) in entries {
+                    total = total.saturating_add(key.capacity());
+                    stack.push(value);
+                }
+            }
+        }
+    }
+    total
 }
 
 impl Format {
@@ -93,7 +249,98 @@ impl Format {
     }
 
     pub fn parse(self, text: &str) -> std::result::Result<Value, String> {
+        self.parse_with_strict_json(text, false)
+    }
+
+    /// Like [`Format::parse`], enforcing strict RFC 8259 JSON semantics when
+    /// `self == Format::Json && strict_json` (rejecting comments, trailing
+    /// commas, leading UTF-8 BOMs, and empty/whitespace-only documents).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format-specific parse or limit error message as
+    /// [`Format::parse`].
+    pub fn parse_with_strict_json(
+        self,
+        text: &str,
+        strict_json: bool,
+    ) -> std::result::Result<Value, String> {
+        self.parse_holding(text, &mut 0, false, strict_json)
+            .map(|(value, _)| value)
+    }
+
+    /// Parse `text` into a [`SharedValue`] that can be shared across rules via
+    /// `Arc` and retains the YAML alias-expansion budget lease for as long as
+    /// an alias-amplified tree stays alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format-specific parse or limit error message as
+    /// [`Format::parse`].
+    pub fn parse_shared(self, text: &str) -> std::result::Result<SharedValue, String> {
+        self.parse_shared_with_strict_json(text, false)
+    }
+
+    /// Like [`Format::parse_shared`], enforcing strict RFC 8259 JSON semantics
+    /// when `self == Format::Json && strict_json` (ADR-0050 D7).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same format-specific parse or limit error message as
+    /// [`Format::parse_with_strict_json`].
+    pub fn parse_shared_with_strict_json(
+        self,
+        text: &str,
+        strict_json: bool,
+    ) -> std::result::Result<SharedValue, String> {
+        let (value, lease) = self.parse_holding(text, &mut 0, true, strict_json)?;
+        Ok(SharedValue::with_lease(value, lease))
+    }
+
+    /// [`Format::parse_shared`] with optional strict RFC 8259 JSON mode, and
+    /// roughly the most the parse held at once besides `text` and the tree it
+    /// returns: a JSONC text's copy with its comments and trailing commas
+    /// dropped (none for strict JSON), and the tokens the TOML lexer reserves
+    /// room for. Retains the YAML alias-tree lease until the returned
+    /// [`SharedValue`] drops.
+    pub(crate) fn parse_held_with_strict_json(
+        self,
+        text: &str,
+        strict_json: bool,
+    ) -> std::result::Result<(SharedValue, usize), String> {
+        let mut held = 0;
+        let (value, lease) = self.parse_holding(text, &mut held, true, strict_json)?;
+        Ok((SharedValue::with_lease(value, lease), held))
+    }
+
+    fn parse_holding(
+        self,
+        text: &str,
+        held: &mut usize,
+        retain_lease: bool,
+        strict_json: bool,
+    ) -> std::result::Result<(Value, Option<crate::yaml_budget::RetainedLease>), String> {
         let raw_text = text;
+        if self == Self::Json && strict_json {
+            // Bound input size BEFORE scanning/parsing so oversize inputs hit
+            // the size cap immediately.
+            if text.len() > MAX_STRUCTURED_BYTES {
+                return Err(format!(
+                    "input exceeds the maximum supported size for a structured document ({MAX_STRUCTURED_BYTES} bytes)"
+                ));
+            }
+            // RFC 8259 section 8.1 and Node.js `JSON.parse` reject a leading
+            // UTF-8 BOM; strict mode does not strip it and does not short-
+            // circuit empty/whitespace files to `{}` or fall back to JSONC.
+            if text.starts_with('\u{feff}') {
+                return Err(
+                    "strict JSON rejects a leading UTF-8 BOM (RFC 8259 section 8.1)".to_string(),
+                );
+            }
+            return serde_json::from_str(text)
+                .map(|v| (v, None))
+                .map_err(|e| e.to_string());
+        }
         // Strip any leading UTF-8 BOM(s) uniformly. Some libraries (serde_json,
         // hcl-rs) reject a `\u{feff}` prefix as a syntax error, so a BOM-prefixed
         // `package.json` / `config.hcl` (common from Windows editors) would
@@ -102,11 +349,13 @@ impl Format {
         // consecutive leading BOMs are all removed. Flagging a BOM is the `no_bom`
         // rule's job.
         let text = text.trim_start_matches('\u{feff}');
-        // Bound the parsed-tree memory FIRST: a structured tree costs up to ~30x the
-        // input in RSS (XML), so a large file balloons to multiple GB. Reject before
+        // Bound the parsed-tree memory FIRST: a parse costs up to ~30x the input in
+        // RSS for XML and ~24-48x for YAML (0.75-1.54 GiB at the 32 MiB cap,
+        // ADR-0042), so an unbounded file would balloon to multiple GB (see
+        // `MAX_STRUCTURED_BYTES`). Reject before
         // building it -- and before the whitespace-emptiness scan below, so an oversize
         // all-whitespace file is a fast size rejection rather than an O(n) trim.
-        // (HCL's own 64 KiB cap in `hcl_to_value` fires first for HCL.)
+        // (HCL and dotenv enforce their tighter 4 MiB lossless-CST caps below.)
         if text.len() > MAX_STRUCTURED_BYTES {
             return Err(format!(
                 "input exceeds the maximum supported size for a structured document ({MAX_STRUCTURED_BYTES} bytes)"
@@ -133,7 +382,7 @@ impl Format {
             .trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
             .is_empty()
         {
-            return Ok(Value::Object(serde_json::Map::new()));
+            return Ok((Value::Object(serde_json::Map::new()), None));
         }
         match self {
             // Try strict JSON first (the common, fast path — plain
@@ -143,12 +392,21 @@ impl Format {
             // `.json` files (tsconfig.json, `.vscode/*.json`). If the
             // tolerant retry also fails, surface the *original* strict
             // error so genuinely-broken JSON reports accurately.
-            Self::Json => serde_json::from_str(text).or_else(|strict_err| {
-                serde_json::from_str(&strip_jsonc(text)).map_err(|_| strict_err.to_string())
-            }),
+            Self::Json => serde_json::from_str(text)
+                .or_else(|strict_err| {
+                    let stripped = strip_jsonc(text).map_err(|_| strict_err.to_string())?;
+                    *held = stripped.capacity();
+                    serde_json::from_str(&stripped).map_err(|_| strict_err.to_string())
+                })
+                .map(|v| (v, None)),
             Self::Yaml => {
-                // Bound flow-nesting before libyaml parses it super-linearly (a
-                // crafted `[[[…` file otherwise hangs the run) — the YAML analogue
+                // Wait for this input's share of the YAML parse budget, held
+                // until the parse below ends, the guards' passes included
+                // (`yaml_budget`, ADR-0042).
+                let budget = crate::yaml_budget::reserve(text.len());
+                // Bound flow-nesting before any parser reads it (the parser v0.22
+                // used hung on a crafted `[[[…` file; ayaml stops at the same 128
+                // levels itself, counting block levels too) -- the YAML analogue
                 // of the `xml_within_parse_limits` guard below. JSON (serde_json,
                 // 128-deep) and TOML (toml, 80-deep) carry their own limits.
                 let yaml_guards = crate::yaml_depth::scan_guards(text);
@@ -158,23 +416,59 @@ impl Format {
                         crate::yaml_depth::MAX_YAML_FLOW_DEPTH
                     ));
                 }
-                // Bound ALIAS expansion: yaml_serde's own limits miss a single
-                // anchor referenced many times (`*a` x N -> N x anchor-size nodes),
-                // which balloons a small file into millions of nodes. Cheap
-                // discard-only pre-count; alias-free text short-circuits for free.
-                if !yaml_guards.expansion_within_limit(text) {
+                // Bound ALIAS expansion: a single anchor referenced many times
+                // (`*a` x N -> N x anchor-size nodes) balloons a small file into
+                // millions of nodes. Written for the parser v0.22 used, whose
+                // limits missed it; ayaml charges an alias budget itself, which
+                // this guard's is stricter than, and this guard stays as defense
+                // in depth (`yaml_depth`). Cheap discard-only pre-count;
+                // alias-free text short-circuits for free.
+                let (expansion, expanded, alias_replayed) =
+                    yaml_guards.expansion_and_alias_sizes(text);
+                if !expansion.within_limit_for_ayaml() {
                     return Err(
                         "YAML alias expansion exceeds the maximum supported size".to_string()
                     );
                 }
-                yaml_value::yaml_to_value(text)
+                let retained = if retain_lease {
+                    crate::yaml_budget::retained_alias_cost(alias_replayed)
+                } else {
+                    0
+                };
+                // The value copies what each alias names, so a small file of
+                // many aliases costs what its expanded tree does: its share of
+                // the budget grows to that before the parse.
+                let budget = crate::yaml_budget::reserve_at_least(
+                    budget,
+                    crate::yaml_budget::parse_cost(text.len(), expanded).max(retained),
+                );
+                let value = yaml_value::yaml_to_value(text)?;
+                // An alias-amplified tree stays roughly as big as its parse
+                // peak, so transition the reservation atomically into a
+                // `Send + Sync` lease held with the returned tree (#582). If a
+                // re-entrant parse ran without an in-flight reservation, still
+                // charge the retained lease so the tree never escapes the
+                // budget or enters an idle LRU cache.
+                let lease = if retained == 0 {
+                    None
+                } else if let Some(res) = budget {
+                    res.into_retained(retained)
+                } else {
+                    crate::yaml_budget::retain_unreserved(retained)
+                };
+                Ok((value, lease))
             }
-            Self::Toml => toml::from_str(text).map_err(|e| e.to_string()),
-            Self::Xml => xml_to_value(text),
-            Self::Dotenv => crate::dotenv::parse(raw_text),
-            Self::Properties => properties_to_value(text),
-            Self::Ini => crate::ini::parse(text),
-            Self::Hcl => hcl_to_value(text),
+            Self::Toml => {
+                *held = toml_tokens(text);
+                toml::from_str(text)
+                    .map(|v| (v, None))
+                    .map_err(|e| e.to_string())
+            }
+            Self::Xml => xml_to_value(text).map(|v| (v, None)),
+            Self::Dotenv => crate::dotenv::parse(raw_text).map(|v| (v, None)),
+            Self::Properties => properties_to_value(raw_text).map(|v| (v, None)),
+            Self::Ini => crate::ini::parse(text).map(|v| (v, None)),
+            Self::Hcl => hcl_to_value(text).map(|v| (v, None)),
         }
     }
 
@@ -248,91 +542,119 @@ impl Format {
 /// are preserved, so a `"https://…"` URL or a `","` literal is
 /// untouched. Only invoked when strict parsing already failed, so
 /// plain JSON never pays for it.
-fn strip_jsonc(src: &str) -> String {
-    // Pass 1: remove comments.
-    let mut decommented = String::with_capacity(src.len());
+///
+/// One pass into one copy of the text: a trailing comma after a value waits
+/// while only whitespace or comments follow it, and a `]` or `}` next drops it,
+/// keeping the whitespace.
+///
+/// Matches `jsonc-parser` on the four JSONC sharp edges:
+/// - `//` line comments end on `\r` as well as `\n` (lone CR is a line break);
+/// - `/* ... */` block comments emit a single space separator (preventing token
+///   pasting such as `1/*c*/2` -> `12` or `tr/*c*/ue` -> `true`);
+/// - unterminated `/*` block comments return `Err`;
+/// - a leading or consecutive comma (`[,]`, `{,}`, `[1,,]`) is NOT treated as a
+///   trailing comma so `serde_json` rejects it.
+fn strip_jsonc(src: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(src.len());
+    // Where a candidate trailing comma (after a value/closing delim) sits in `out`.
+    let mut comma: Option<usize> = None;
+    // Whether the last significant (non-whitespace, non-comment) token could
+    // legitimately be followed by a trailing comma (i.e. not start-of-input,
+    // `[`, `{`, `,`, or `:`).
+    let mut can_trail_comma = false;
     let mut chars = src.chars().peekable();
     let mut in_string = false;
     while let Some(c) = chars.next() {
         if in_string {
-            decommented.push(c);
+            out.push(c);
             if c == '\\' {
                 if let Some(n) = chars.next() {
-                    decommented.push(n);
+                    out.push(n);
                 }
             } else if c == '"' {
                 in_string = false;
+                can_trail_comma = true;
             }
             continue;
         }
         match c {
-            '"' => {
-                in_string = true;
-                decommented.push(c);
-            }
             '/' if chars.peek() == Some(&'/') => {
+                chars.next();
                 for n in chars.by_ref() {
                     if n == '\n' {
-                        decommented.push('\n');
+                        out.push('\n');
+                        break;
+                    }
+                    if n == '\r' {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                            out.push('\r');
+                            out.push('\n');
+                        } else {
+                            out.push('\n');
+                        }
                         break;
                     }
                 }
+                continue;
             }
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
                 let mut prev = '\0';
+                let mut closed = false;
                 for n in chars.by_ref() {
                     if prev == '*' && n == '/' {
+                        closed = true;
                         break;
                     }
                     prev = n;
                 }
-            }
-            _ => decommented.push(c),
-        }
-    }
-    // Pass 2: drop trailing commas (`,` then whitespace then `]`/`}`).
-    let cs: Vec<char> = decommented.chars().collect();
-    let mut out = String::with_capacity(cs.len());
-    let mut in_string = false;
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if in_string {
-            out.push(c);
-            if c == '\\' {
-                i += 1;
-                if i < cs.len() {
-                    out.push(cs[i]);
+                if !closed {
+                    return Err("unterminated block comment");
                 }
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == ',' {
-            let mut j = i + 1;
-            while j < cs.len() && cs[j].is_whitespace() {
-                j += 1;
-            }
-            if j < cs.len() && (cs[j] == ']' || cs[j] == '}') {
-                // Drop the comma; keep the intervening whitespace.
-                out.extend(&cs[i + 1..j]);
-                i = j;
+                out.push(' ');
                 continue;
+            }
+            ',' => {
+                comma = can_trail_comma.then_some(out.len());
+                can_trail_comma = false;
+                out.push(c);
+                continue;
+            }
+            ']' | '}' => {
+                if let Some(at) = comma.take() {
+                    out.remove(at);
+                }
+                can_trail_comma = true;
+            }
+            '[' | '{' | ':' => {
+                comma = None;
+                can_trail_comma = false;
+            }
+            c if c.is_whitespace() => {
+                out.push(c);
+                continue;
+            }
+            '"' => {
+                in_string = true;
+                comma = None;
+                can_trail_comma = false;
+            }
+            _ => {
+                comma = None;
+                can_trail_comma = true;
             }
         }
         out.push(c);
-        i += 1;
     }
-    out
+    Ok(out)
+}
+
+/// Roughly what the TOML lexer holds while a document of `text` is parsed:
+/// room for two tokens per seven bytes of text, which it reserves up front,
+/// each token a kind and a byte span (three words).
+pub(crate) fn toml_tokens(text: &str) -> usize {
+    (text.len() / 7) * 2 * 3 * std::mem::size_of::<usize>()
 }
 
 // ---------------------------------------------------------------
@@ -343,14 +665,39 @@ fn strip_jsonc(src: &str) -> String {
 // `docs/design/v0.10/xml_path.md`.
 // ---------------------------------------------------------------
 
+/// Compute the exact quote-delimited byte range of `attr`'s value inside
+/// `text`, without relying on `roxmltree::Attribute::range_value()`'s
+/// saturating `u16` qname length and `u8` `=`-padding length.
+pub(crate) fn xml_attr_value_span(
+    text: &str,
+    attr: roxmltree::Attribute<'_, '_>,
+) -> Option<std::ops::Range<usize>> {
+    let full = attr.range();
+    let slice = text.get(full.clone())?;
+    let eq = slice.find('=')?;
+    let after_eq = &slice[eq + 1..];
+    let q_rel = after_eq.find(['"', '\''])?;
+    let quote = after_eq.as_bytes()[q_rel];
+    let start = full.start + eq + 1 + q_rel + 1;
+    let end = full.end.checked_sub(1)?;
+    if slice.as_bytes().last() != Some(&quote)
+        || start > end
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
+        return None;
+    }
+    Some(start..end)
+}
+
 /// Parse XML into the same `serde_json::Value` tree the rest of
 /// the family queries. The document maps to
 /// `{ <root-element-name>: <root value> }` so the root element is
 /// the first `JSONPath` segment (`$.Project…`, `$.project…`).
 fn xml_to_value(text: &str) -> std::result::Result<Value, String> {
-    // Reject over-deep, over-wide or namespace-heavy XML before `Document::parse`
-    // can overflow the stack (depth) or hang in O(n^2) attribute validation
-    // (width) or namespace resolution.
+    // Reject over-deep, over-wide or namespace-heavy XML upfront before
+    // `Document::parse` builds a large DOM (depth) or hits O(n^2) attribute
+    // validation (width) or O(P^2) namespace resolution.
     xml_within_parse_limits(text)?;
     let doc = roxmltree::Document::parse(text).map_err(|e| {
         let msg = e.to_string();
@@ -433,410 +780,14 @@ fn element_to_value(node: roxmltree::Node, depth: usize) -> std::result::Result<
 }
 
 /// Java `.properties` -> a flat `{ key: "value" }` object of literal strings
-/// (via `java-properties`, decoded as UTF-8; it handles `=`/`:`/space separators,
-/// `#`/`!` comments, backslash line-continuations, and `\uXXXX` escapes). Dotted
-/// keys (`a.b.c`) stay ONE opaque key, faithful to Java -- query with `$['a.b.c']`.
+/// (via [`crate::properties`], decoded as UTF-8; handles `=`/`:`/space
+/// separators, `#`/`!` comments, backslash line-continuations including EOF,
+/// and `\uXXXX` escapes including UTF-16 surrogate pairs). Dotted keys
+/// (`a.b.c`) stay ONE opaque key, faithful to Java -- query with `$['a.b.c']`.
 /// Values are literal: `${...}` placeholders are resolved by the application,
-/// not the file, so they are kept verbatim. Duplicate keys: last wins. Two
-/// upstream quirks vs Java's `Properties`: a `\uXXXX` surrogate PAIR (an emoji,
-/// say) is rejected as a parse error, and a trailing backslash at EOF drops that
-/// line.
+/// not the file, so they are kept verbatim. Duplicate keys: last wins.
 fn properties_to_value(text: &str) -> std::result::Result<Value, String> {
-    // Decode as UTF-8: alint holds the file as UTF-8 (the caller lossy-decodes its
-    // bytes), but `java_properties::read` defaults to WINDOWS_1252, which would
-    // mojibake any non-ASCII value (`café` -> `cafÃ©`). A leading BOM is stripped
-    // so it cannot land on the first key.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut map = serde_json::Map::new();
-    java_properties::PropertiesIter::new_with_encoding(text.as_bytes(), encoding_rs::UTF_8)
-        .read_into(|k, v| {
-            map.insert(k, Value::String(v));
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(Value::Object(map))
-}
-
-/// Maximum HCL structural (`{` / `[`) nesting depth `hcl_to_value` will parse.
-/// `hcl-rs` is a recursive-descent parser with very large per-level stack frames
-/// (tens of KB for a block / object / tuple), so deeply-nested structure OVERFLOWS
-/// THE STACK and ABORTS THE PROCESS (SIGABRT) -- the same hazard as
-/// [`MAX_XML_DEPTH`], but far shallower per level (the default 1-2 MB thread stack
-/// overflows below ~30 levels). 256 is far beyond any real HCL yet well below the
-/// parse-thread ceiling. A deeper document is one per-file parse-error violation.
-pub const MAX_HCL_DEPTH: usize = 256;
-
-/// Maximum HCL input size `hcl_to_value` will parse. The [`MAX_HCL_DEPTH`] guard
-/// bounds `{` / `[` / `(` and unary nesting, but `hcl-rs` ALSO recurses on
-/// EXPRESSION-OPERATOR nesting that carries no such delimiter -- long binary /
-/// ternary chains (`1 + 1 + …`, `a == a == …`, `1 ? … : …`), including inside
-/// `${…}` string / heredoc interpolation. A lexical scan cannot cleanly bound
-/// those (operators interleave with operands and span lines), and they too
-/// overflow the stack (SIGABRT). The DENSEST such chain is ~2 bytes per recursion
-/// level (`+1`), so the byte cap bounds them: on the 512 MB parse thread an
-/// operator chain overflows around ~75 000 levels (~150 KB), so 64 KiB admits at
-/// most ~32 000 levels -- a >2x stack margin that tolerates per-level frame drift
-/// across `hcl-rs` versions. Real HCL is far smaller (Terraform best practice
-/// splits into modules); an oversize file is one per-file parse-error violation.
-/// MUST be kept below (parse-thread `stack_size` / operator frame / 2 bytes).
-pub const MAX_HCL_BYTES: usize = 64 * 1024;
-
-/// The analytically-derived ceiling for [`MAX_HCL_BYTES`], enforced at compile
-/// time below. The 512 MB parse thread overflows a densest (~2 bytes/level)
-/// operator chain around ~75 000 levels (~150 KiB); half of that (a >=2x stack
-/// margin) is the largest cap that stays safe against per-level frame drift.
-/// Widening `MAX_HCL_BYTES` past this re-opens the operator-chain stack-overflow
-/// `DoS` that the 256 KiB cap let through (PR #223) -- and the bomb regression test
-/// only fails by CRASHING, which is fragile, so pin the bound statically too.
-// Rust 1.88's dead-code analysis does not count this use from an unnamed const;
-// keep the MSRV build warning-free without widening the internal API.
-#[allow(dead_code)]
-const SAFE_MAX_HCL_BYTES: usize = 75 * 1024;
-const _: () = assert!(
-    MAX_HCL_BYTES <= SAFE_MAX_HCL_BYTES,
-    "MAX_HCL_BYTES exceeds its analytically-safe ceiling -- a crafted operator \
-     chain could again overflow the HCL parse thread (SIGABRT). See PR #223."
-);
-
-/// Conservatively bound the HCL constructs `hcl-rs` recurses on, BEFORE
-/// `hcl::from_str` overflows the stack. Every one of these aborts the process on
-/// deep input, and none is caught by a naive `{`/`[` scan:
-/// - `{` / `[` / `(` nesting -- blocks, objects, tuples, index, **and
-///   parentheses / function-call args** (parens have a big frame: ~5 K levels
-///   abort).
-/// - A run of prefix unary `-` / `!` (`----1`, `!!!!true`, and the SPACED /
-///   multi-line `- - - 1` -- `hcl-rs` recurses on those too) -- no delimiter to
-///   count; whitespace does not break the run.
-///
-/// These are counted only in EXPRESSION context. Inside a string literal, a
-/// heredoc, or a comment the bytes are CONTENT (a `-----` banner / separator is not
-/// a unary chain, a `((((` in a `description` is not a paren group), so those spans
-/// are SKIPPED -- counting them false-rejected legit `.tf` files with a misleading
-/// "nesting depth" error. The one exception is a `${…}` / `%{…}` template
-/// interpolation, which carries a real (parsed, recursing) sub-expression and IS
-/// counted ([`count_interp`]); skipping THAT was a stack-abort bypass. Binary /
-/// ternary chains (`1 + 1 + …`) cost >= 2 bytes per level, so [`MAX_HCL_BYTES`]
-/// bounds them instead. Returns false for an over-deep document.
-fn hcl_depth_within_limit(text: &str) -> bool {
-    let b = text.as_bytes();
-    let n = b.len();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut unary_run = 0usize;
-    while i < n {
-        match b[i] {
-            // Comments: `#` / `//` to end of line, `/* … */` block. Content, skipped.
-            b'#' => {
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-                unary_run = 0;
-            }
-            // Double-quoted string: skip content, count `${…}` / `%{…}` interpolations.
-            b'"' => {
-                unary_run = 0;
-                i += 1;
-                while i < n && b[i] != b'"' {
-                    match b[i] {
-                        b'\\' => i += 2,
-                        b'$' | b'%' => match b.get(i + 1) {
-                            Some(&b'{') => {
-                                if !count_interp(b, &mut i, n, &mut depth, &mut unary_run) {
-                                    return false;
-                                }
-                            }
-                            Some(&next) if next == b[i] => i += 2, // literal $${ / %%{
-                            _ => i += 1,
-                        },
-                        _ => i += 1,
-                    }
-                }
-                i += 1;
-            }
-            // Heredoc: `<<TAG` / `<<-TAG` … TAG. Body is content (interps counted).
-            b'<' if b.get(i + 1) == Some(&b'<') => {
-                unary_run = 0;
-                if !skip_heredoc(b, &mut i, n, &mut depth, &mut unary_run) {
-                    return false;
-                }
-            }
-            b'{' | b'[' | b'(' => {
-                depth += 1;
-                if depth > MAX_HCL_DEPTH {
-                    return false;
-                }
-                unary_run = 0;
-                i += 1;
-            }
-            b'}' | b']' | b')' => {
-                depth = depth.saturating_sub(1);
-                unary_run = 0;
-                i += 1;
-            }
-            b'-' | b'!' => {
-                unary_run += 1;
-                if unary_run > MAX_HCL_DEPTH {
-                    return false;
-                }
-                i += 1;
-            }
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            _ => {
-                unary_run = 0;
-                i += 1;
-            }
-        }
-    }
-    true
-}
-
-/// Count structure / unary inside one `${…}` / `%{…}` template interpolation, whose
-/// opener `b[*i..]` is `${` or `%{`. Advances `*i` past the matching `}`. The
-/// interpolation carries a real recursing sub-expression, so its `{`/`[`/`(` and
-/// unary runs count toward the depth guard exactly as top-level ones do; a nested
-/// string inside it has its own content skipped but its own deeper `${…}` counted
-/// (via recursion). Comments inside the expression (`#` / `//` line, `/* … */` block,
-/// all honored by `hcl-rs` here) are skipped as content, so a `}` in a comment does
-/// not close the interpolation early and hide a bomb after it. Self-bounded: every
-/// `{`/`${` increments `depth`, so recursion and the loop both stop at
-/// `MAX_HCL_DEPTH` -- this scanner cannot itself overflow.
-fn count_interp(
-    b: &[u8],
-    i: &mut usize,
-    n: usize,
-    depth: &mut usize,
-    unary_run: &mut usize,
-) -> bool {
-    *i += 2; // past `${` / `%{`
-    *depth += 1;
-    if *depth > MAX_HCL_DEPTH {
-        return false;
-    }
-    *unary_run = 0;
-    let mut brace = 1usize; // matches the interpolation's own `{`
-    while *i < n && brace > 0 {
-        match b[*i] {
-            b'{' => {
-                brace += 1;
-                *depth += 1;
-                if *depth > MAX_HCL_DEPTH {
-                    return false;
-                }
-                *unary_run = 0;
-                *i += 1;
-            }
-            b'}' => {
-                brace -= 1;
-                *depth = depth.saturating_sub(1);
-                *unary_run = 0;
-                *i += 1;
-            }
-            b'[' | b'(' => {
-                *depth += 1;
-                if *depth > MAX_HCL_DEPTH {
-                    return false;
-                }
-                *unary_run = 0;
-                *i += 1;
-            }
-            b']' | b')' => {
-                *depth = depth.saturating_sub(1);
-                *unary_run = 0;
-                *i += 1;
-            }
-            // Comments inside the interpolation's expression (hcl-rs honors `#` / `//`
-            // line comments and `/* … */` blocks here). Their bytes are CONTENT: a `}`
-            // in a comment must NOT close the interpolation, else a bomb after the
-            // comment would go uncounted (`${1 # }` ... deep-bomb `}`).
-            b'#' => {
-                while *i < n && b[*i] != b'\n' {
-                    *i += 1;
-                }
-            }
-            b'/' if b.get(*i + 1) == Some(&b'/') => {
-                while *i < n && b[*i] != b'\n' {
-                    *i += 1;
-                }
-            }
-            b'/' if b.get(*i + 1) == Some(&b'*') => {
-                *i += 2;
-                while *i + 1 < n && !(b[*i] == b'*' && b[*i + 1] == b'/') {
-                    *i += 1;
-                }
-                *i += 2;
-                *unary_run = 0;
-            }
-            b'-' | b'!' => {
-                *unary_run += 1;
-                if *unary_run > MAX_HCL_DEPTH {
-                    return false;
-                }
-                *i += 1;
-            }
-            // A nested string inside the interpolation: skip its content (so a
-            // `}` in the string doesn't close the interpolation early), but count
-            // any deeper `${…}` it carries.
-            b'"' => {
-                *unary_run = 0;
-                *i += 1;
-                while *i < n && b[*i] != b'"' {
-                    match b[*i] {
-                        b'\\' => *i += 2,
-                        b'$' | b'%' => match b.get(*i + 1) {
-                            Some(&b'{') => {
-                                if !count_interp(b, i, n, depth, unary_run) {
-                                    return false;
-                                }
-                            }
-                            Some(&next) if next == b[*i] => *i += 2,
-                            _ => *i += 1,
-                        },
-                        _ => *i += 1,
-                    }
-                }
-                *i += 1;
-            }
-            b' ' | b'\t' | b'\r' | b'\n' => *i += 1,
-            _ => {
-                *unary_run = 0;
-                *i += 1;
-            }
-        }
-    }
-    true
-}
-
-/// Skip an HCL heredoc (`b[*i..]` is `<<`), advancing `*i` past its terminator line.
-/// The body is literal CONTENT (dashes there are not a unary chain), so it is
-/// skipped -- except `${…}` / `%{…}` interpolations in it, which are counted.
-fn skip_heredoc(
-    b: &[u8],
-    i: &mut usize,
-    n: usize,
-    depth: &mut usize,
-    unary_run: &mut usize,
-) -> bool {
-    *i += 2; // past `<<`
-    // Consume an optional `-` (`<<-TAG`); it affects body-indent stripping in HCL,
-    // not terminator recognition (hcl-rs accepts an indented terminator either way).
-    if b.get(*i) == Some(&b'-') {
-        *i += 1;
-    }
-    let tag_start = *i;
-    while *i < n && (b[*i].is_ascii_alphanumeric() || b[*i] == b'_') {
-        *i += 1;
-    }
-    let tag = &b[tag_start..*i];
-    if tag.is_empty() {
-        return true; // `<<` not opening a heredoc; let hcl-rs surface the error
-    }
-    while *i < n && b[*i] != b'\n' {
-        *i += 1; // skip the rest of the opening line
-    }
-    while *i < n {
-        *i += 1; // past the `\n`, to the start of the next line
-        let line_start = *i;
-        let mut ws = line_start;
-        while ws < n && (b[ws] == b' ' || b[ws] == b'\t') {
-            ws += 1;
-        }
-        // A terminator is the tag as a WHOLE TOKEN with any leading whitespace: the
-        // byte after the tag must not be a tag-continuation char (`[A-Za-z0-9_]`). That
-        // matches hcl-rs, which ends a heredoc on the tag followed by trailing
-        // whitespace, a trailing `#` / `//` comment, a newline, or EOF -- and also on
-        // an INDENTED terminator, for both `<<` and `<<-`. Matching that leniency is a
-        // SAFETY requirement: a terminator we fail to recognize (a trailing-space `TAG `,
-        // a `TAG # c`, or an indented `  TAG`) would leave us skipping the real
-        // expression AFTER it as "body", hiding a nesting bomb from the depth count.
-        // Whatever follows the tag (whitespace / comment / newline) is then scanned by
-        // the caller's main loop as ordinary expression-context bytes; a longer token
-        // (`TAGx`, `TAG_`) is a different tag, not the terminator (and `TAG foo` is an
-        // hcl-rs parse error either way, so ending the heredoc there stays safe).
-        if b[ws..].starts_with(tag) {
-            let after = ws + tag.len();
-            if after >= n || !(b[after].is_ascii_alphanumeric() || b[after] == b'_') {
-                *i = after;
-                return true;
-            }
-        }
-        // Body line: skip content, count interpolations.
-        let mut j = line_start;
-        while j < n && b[j] != b'\n' {
-            match b[j] {
-                b'$' | b'%' => match b.get(j + 1) {
-                    Some(&b'{') => {
-                        if !count_interp(b, &mut j, n, depth, unary_run) {
-                            return false;
-                        }
-                    }
-                    Some(&next) if next == b[j] => j += 2,
-                    _ => j += 1,
-                },
-                _ => j += 1,
-            }
-        }
-        *i = j;
-    }
-    true
-}
-
-/// Parse HCL (Terraform / Nomad / Packer) into the same `serde_json::Value` tree
-/// the family queries. `hcl::Value` is JSON-native, so `hcl::from_str` maps
-/// directly: a block is nested by its type then labels (`resource "t" "n" {…}` ->
-/// `$.resource.t.n`), values keep their HCL type (a number stays a number, unlike
-/// assigned dotenv/INI values), and an unevaluated expression (`var.x`, `${…}`,
-/// a function call) arrives as an opaque string. A block type appearing
-/// once is an object but REPEATED is an array (the XML cardinality footgun);
-/// duplicate attributes and malformed input are parse errors.
-///
-/// Three layers keep `hcl-rs`'s unbounded recursion from ABORTING the process on a
-/// crafted file: the [`MAX_HCL_BYTES`] size cap (bounds delimiter-less expression
-/// nesting), the [`hcl_depth_within_limit`] `{` / `[` depth guard (bounds
-/// big-frame structural nesting), and parsing on a large explicit-stack thread so
-/// a file at those limits still has headroom on every platform (the 1 MB Windows /
-/// ~2 MB rayon-worker default would crash on a tens-deep file). The returned
-/// `Value` is safe to drop on the caller's ordinary stack: expressions flatten to
-/// strings and structural nesting is bounded by the depth guard.
-fn hcl_to_value(text: &str) -> std::result::Result<Value, String> {
-    if text.len() > MAX_HCL_BYTES {
-        return Err(format!(
-            "HCL input exceeds the maximum supported size ({MAX_HCL_BYTES} bytes)"
-        ));
-    }
-    if !hcl_depth_within_limit(text) {
-        return Err(format!(
-            "HCL nesting exceeds the maximum supported depth ({MAX_HCL_DEPTH})"
-        ));
-    }
-    std::thread::scope(|scope| {
-        match std::thread::Builder::new()
-            .stack_size(512 * 1024 * 1024)
-            .spawn_scoped(scope, || {
-                hcl::from_str::<Value>(text).map_err(|e| e.to_string())
-            }) {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|_| Err("HCL parser panicked".to_string())),
-            // A linter must never abort the run -- not on untrusted input, and not
-            // on resource pressure. If the OS refuses the large-stack parse thread
-            // (an `RLIMIT_AS` / `RLIMIT_NPROC` / `vm.max_map_count` ceiling, common
-            // in hardened CI / containers, against which the 512 MB reservation
-            // counts), surface it as one ordinary per-file parse-error violation
-            // rather than `.expect`-panicking with the "alint crashed" banner.
-            Err(e) => Err(format!("could not allocate HCL parse thread: {e}")),
-        }
-    })
+    crate::properties::parse(text)
 }
 
 #[cfg(test)]
@@ -875,7 +826,7 @@ mod tests {
 
     #[test]
     fn xml_scan_bounds_attribute_width_to_prevent_quadratic_parse() {
-        // roxmltree 0.20 validates per-element attribute uniqueness in O(n^2), so
+        // `roxmltree` 0.21.2 validates per-element attribute uniqueness in O(n^2), so
         // one element with tens of thousands of attributes is a wall-clock DoS the
         // depth guard can't see. The pre-scan must reject an over-wide element as
         // an ordinary parse error -- NOT hand it to roxmltree to grind on.
@@ -1138,8 +1089,17 @@ mod tests {
 
     #[test]
     fn properties_malformed_unicode_escape_is_an_error() {
-        // The parse-error path: java-properties rejects a bad `\u` escape.
         assert!(Format::Properties.parse("k=\\uZZZZ\n").is_err());
+        assert!(Format::Properties.parse("k=\\uD83D\n").is_err());
+    }
+
+    #[test]
+    fn properties_surrogate_pairs_and_trailing_eof_backslash() {
+        let v = Format::Properties
+            .parse("emoji=\\uD83D\\uDE00\neof=kept\\")
+            .expect("parse surrogate pair and EOF trailing backslash");
+        assert_eq!(v["emoji"], json!("😀"));
+        assert_eq!(v["eof"], json!("kept"));
     }
 
     #[test]
@@ -1242,274 +1202,55 @@ mod tests {
     }
 
     #[test]
-    fn hcl_comment_inside_interpolation_does_not_hide_a_bomb() {
-        // hcl-rs honors `#` / `//` / `/* */` comments inside a `${…}` interpolation, so
-        // a `}` that sits inside such a comment does NOT close the interpolation. The
-        // depth scanner (`count_interp`) must treat those comment bytes as content too:
-        // otherwise it closes the interpolation at the comment's `}` and never counts a
-        // deep bomb after it, which then reaches hcl-rs and stack-aborts. Heredocs let
-        // an interpolation span lines, so the comment + bomb is reachable.
-        let paren = format!(
-            "{}1{}",
-            "(".repeat(MAX_HCL_DEPTH + 50),
-            ")".repeat(MAX_HCL_DEPTH + 50)
-        );
-        for lead in ["#", "//", "/*"] {
-            let close = if lead == "/*" { "*/" } else { "" };
-            let bomb = format!("x = <<EOT\n${{1 {lead} }} {close}\n+ {paren} }}\nEOT\n");
-            assert!(
-                Format::Hcl.parse(&bomb).is_err(),
-                "a bomb after a `{lead}` comment inside an interpolation must be rejected"
-            );
-        }
-        // Legit comments inside an interpolation still parse (no false reject).
-        for src in [
-            "x = <<EOT\n${1 # c\n+ 1}\nEOT\n",
-            "x = <<EOT\n${1 // c\n+ 1}\nEOT\n",
-            "x = <<EOT\n${1 /* c */ + 1}\nEOT\n",
-        ] {
-            assert!(
-                Format::Hcl.parse(src).is_ok(),
-                "a legit comment inside an interpolation must still parse: {src:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn hcl_heredoc_terminator_leniency_matches_hcl_rs() {
-        // hcl-rs terminates a heredoc on the tag with leading AND/OR trailing
-        // whitespace, for both `<<` and `<<-`. The depth guard MUST recognize the same
-        // terminators: a terminator it fails to see (a trailing-space `EOT ` or an
-        // indented `  EOT`) leaves it skipping the real expression AFTER the terminator
-        // as "heredoc body", so a deep bomb there is never counted and slips past the
-        // guard into an `hcl-rs` stack-abort. (Regression: the guard previously required
-        // a column-0 tag followed immediately by a newline.)
-        let deep = format!(
-            "{}1{}",
-            "[".repeat(MAX_HCL_DEPTH + 50),
-            "]".repeat(MAX_HCL_DEPTH + 50)
-        );
-        // hcl-rs also ends a heredoc on the tag + a trailing `#` / `//` comment, and on
-        // an indented terminator; the guard must recognize every one of those.
-        for term in [
-            "EOT",
-            "EOT ",
-            "EOT\t",
-            "EOT   ",
-            "  EOT",
-            "  EOT  ",
-            "EOT # c",
-            "EOT#c",
-            "EOT//c",
-            "  EOT\t// c",
-        ] {
-            let bomb = format!("x = <<EOT\nbody\n{term}\nz = {deep}\n");
-            // `Format::Hcl.parse` runs the guard first, so an unrecognized terminator
-            // would let the bomb reach the parse thread; the guard must reject it here.
-            assert!(
-                Format::Hcl.parse(&bomb).is_err(),
-                "a bomb after heredoc terminator {term:?} must be rejected, not skipped"
-            );
-        }
-        // A legit heredoc whose terminator carries leading / trailing whitespace or a
-        // trailing comment still parses (no false reject): exactly what hcl-rs accepts.
-        for term in [
-            "EOT",
-            "EOT ",
-            "  EOT",
-            "  EOT  ",
-            "EOT # done",
-            "EOT // done",
-        ] {
-            let ok = format!("x = <<-EOT\n  hello\n{term}\ny = 1\n");
-            assert!(
-                Format::Hcl.parse(&ok).is_ok(),
-                "a legit heredoc with terminator {term:?} must still parse"
-            );
-        }
-    }
-
-    #[test]
-    fn hcl_over_deep_nesting_is_rejected_not_a_stack_abort() {
-        // hcl-rs overflows the stack (process ABORT) on deep input; the guard must
-        // reject an over-limit file as an error, while a realistically-deep one still
-        // parses (on the large-stack thread). If this ever aborts instead of failing,
-        // the guard or the parse-thread stack regressed.
-        let over = format!(
-            "{}x=1\n{}",
-            "a {\n".repeat(MAX_HCL_DEPTH + 5),
-            "}\n".repeat(MAX_HCL_DEPTH + 5)
-        );
-        assert!(
-            Format::Hcl.parse(&over).is_err(),
-            "an over-deep HCL file must be a parse error, not a crash"
-        );
-        let ok = format!("{}x=1\n{}", "a {\n".repeat(40), "}\n".repeat(40));
-        assert!(Format::Hcl.parse(&ok).is_ok(), "a 40-deep file parses");
-    }
-
-    #[test]
-    fn hcl_depth_guard_counts_expressions_not_string_content() {
-        let over = MAX_HCL_DEPTH + 1;
-        // EXPRESSION-position structure / unary IS counted (real recursion in hcl-rs):
-        assert!(!hcl_depth_within_limit(&"(".repeat(over)), "parens count");
-        assert!(
-            !hcl_depth_within_limit(&"-".repeat(over)),
-            "a contiguous `-` run is bounded"
-        );
-        assert!(
-            !hcl_depth_within_limit(&format!("x = {}1\n", "- ".repeat(over))),
-            "a SPACED unary chain (hcl-rs recurses on it too) is bounded"
-        );
-        assert!(
-            !hcl_depth_within_limit(&format!("x = {}true\n", "!".repeat(over))),
-            "a `!` run is bounded"
-        );
-        // Plain string / heredoc / comment CONTENT is NOT counted -- a `-----` banner
-        // or a `((((` separator is literal text, not a nesting chain. These
-        // false-rejected legit `.tf` (with a misleading "nesting depth" error) before
-        // the fix; they must now PASS.
-        assert!(
-            hcl_depth_within_limit(&format!("banner = \"{}\"\n", "-".repeat(over))),
-            "dashes in a double-quoted string are content"
-        );
-        assert!(
-            hcl_depth_within_limit(&format!("x = \"{}\"\n", "[".repeat(over))),
-            "delimiters in a string are content"
-        );
-        assert!(
-            hcl_depth_within_limit(&format!(
-                "d = <<EOT\n{}\nEOT\n",
-                vec!["-".repeat(40); over / 20 + 2].join("\n")
-            )),
-            "multi-line dashes in a heredoc are content"
-        );
-        assert!(
-            hcl_depth_within_limit(&format!("# {}\n", "-".repeat(over))),
-            "dashes in a comment are content"
-        );
-        // A `${...}` / `%{...}` interpolation carries a real sub-expression, so its
-        // structure / unary IS counted (skipping it was a stack-abort bypass):
-        assert!(
-            !hcl_depth_within_limit(&format!("x = \"${{{}1}}\"\n", "-".repeat(over))),
-            "unary inside an interpolation counts"
-        );
-        assert!(
-            !hcl_depth_within_limit(&format!(
-                "x = \"${{{}1{}}}\"\n",
-                "(".repeat(over),
-                ")".repeat(over)
-            )),
-            "parens inside an interpolation count"
-        );
-        assert!(
-            !hcl_depth_within_limit(&format!("d = <<EOT\n${{{}1}}\nEOT\n", "-".repeat(over))),
-            "unary inside a heredoc interpolation counts"
-        );
-        // An escaped `$${` is a LITERAL `${`, not an interpolation -> not counted.
-        assert!(
-            hcl_depth_within_limit(&format!("x = \"$${{{}1}}\"\n", "-".repeat(over))),
-            "an escaped literal interpolation is not counted"
-        );
-        // A realistically shallow file passes (balanced parens, a unary `-`, a
-        // normal heredoc with a small JSON body, an interpolation).
-        assert!(hcl_depth_within_limit(
-            "x = max(1, -2)\ny = \"${var.z}\"\npolicy = <<EOT\n{ \"a\": [1, 2] }\nEOT\n"
-        ));
-    }
-
-    #[test]
-    fn hcl_expression_bombs_are_rejected_not_a_stack_abort() {
-        // THE safety regression. Every construct hcl-rs recurses on -- deep parens /
-        // function calls / unary chains / interpolation-embedded nesting (caught by
-        // the depth guard), and oversize operator chains (caught by the size cap) --
-        // must yield an `Err`, NEVER a SIGABRT that takes down the whole run. Each
-        // input below aborts an unguarded hcl-rs; if this test ABORTS instead of
-        // failing, the guard / size cap / parse-thread stack regressed.
-        let d = 60_000; // past every measured crash threshold
-        let bombs = [
-            // Delimiter / unary nesting -- caught by the depth guard (small inputs).
-            format!("x = {}1{}", "(".repeat(d), ")".repeat(d)), // parens
-            format!("x = {}1{}", "f(".repeat(d), ")".repeat(d)), // function calls
-            format!("x = {}1", "-".repeat(d)),                  // unary minus
-            format!("x = {}true", "!".repeat(d)),               // unary not
-            format!("x = \"${{{}1{}}}\"", "(".repeat(d), ")".repeat(d)), // interp parens
-            format!("x = \"${{{}1{}}}\"", "[".repeat(d), "]".repeat(d)), // interp tuple
-            format!("x = <<EOT\n${{{}1{}}}\nEOT\n", "[".repeat(d), "]".repeat(d)), // heredoc interp
-            // Delimiter-less OPERATOR chains -- these carry no `{`/`[`/`(` and no
-            // unary run, so ONLY the byte cap stops them. Each is in the ~150 KB+
-            // overflow band that a naive cap (256 KB) let crash (audit finding);
-            // 64 KB rejects them. Regression guards against re-widening the cap.
-            format!("x = 1{}", "+1".repeat(80_000)), // binary chain (~160 KB)
-            format!("x = {}1", "1?1:".repeat(65_000)), // ternary chain
-            format!("x = \"${{1{}}}\"", "+1".repeat(131_000)), // binary inside interpolation
-            format!("x = <<EOT\n${{1{}}}\nEOT\n", "+1".repeat(131_000)), // binary inside heredoc interp
-        ];
-        for b in &bombs {
-            assert!(
-                Format::Hcl.parse(b).is_err(),
-                "an expression bomb must be a parse error, not a crash"
-            );
-        }
-        // A bounded operator chain UNDER the cap still parses (no over-reject of a
-        // normal file), at a depth well inside the parse-thread stack ceiling.
-        assert!(
-            Format::Hcl
-                .parse(&format!("x = 1{}", "+1".repeat(10_000)))
-                .is_ok(),
-            "a bounded binary chain parses"
-        );
-    }
-
-    #[test]
-    fn hcl_at_cap_operator_chain_parses_on_the_stack_thread() {
-        // CAP-RELATIVE companion to the bomb battery: a densest (~2 B/level)
-        // operator chain sized right up to `MAX_HCL_BYTES` is NOT size-rejected, so
-        // it reaches the parser and MUST parse without overflowing the 512 MB parse
-        // thread. This ties the margin to the CONSTANT itself: if `MAX_HCL_BYTES`
-        // is ever widened past the empirical overflow point, this builds a crashing
-        // chain and ABORTS the test binary loudly -- catching an unsafe re-widening
-        // even if the compile-time `SAFE_MAX_HCL_BYTES` ceiling were miscalibrated
-        // by hcl-rs frame-size drift. (The fixed-size bombs above all sit ABOVE the
-        // cap, so they can't catch a re-widening on their own -- the audit gap.)
-        let n = (MAX_HCL_BYTES - "x = 1".len()) / 2; // "+1" is 2 bytes per level
-        let at_cap = format!("x = 1{}", "+1".repeat(n));
-        assert!(
-            at_cap.len() <= MAX_HCL_BYTES,
-            "the chain must be within the cap so it reaches the parser"
-        );
-        assert!(
-            Format::Hcl.parse(&at_cap).is_ok(),
-            "a cap-sized operator chain must parse, not overflow the stack"
-        );
-    }
-
-    #[test]
     fn xml_at_max_depth_parses_on_a_worker_sized_stack() {
         // The depth REJECTION path is tested elsewhere; this gates the other half
         // -- that a document AT `MAX_XML_DEPTH` actually PARSES without overflowing
-        // on the stack alint really parses XML on (a ~2 MiB rayon worker), not just
-        // on the test harness's larger stack. roxmltree recurses ~1 frame/element.
-        // NOTE this proves at-limit safety for the CURRENT value; it does NOT by
-        // itself catch a re-widening: a 2 MiB debug stack survives to ~350 deep, so
-        // a regression to e.g. 256 would still PASS here. The compile-time
-        // `SAFE_MAX_XML_DEPTH = 160` assert is what blocks such a raise (`256 > 160`
-        // = build error); this runtime test is the empirical at-limit backstop that
-        // the ceiling isn't fantasy.
+        // on both a constrained 1 MiB stack and a ~2 MiB rayon worker stack, not
+        // just on the test harness's larger stack. `roxmltree` 0.21.2 parses
+        // element nesting iteratively, while `element_to_value` and
+        // `serde_json::Value::drop` still recurse ~1 frame/element.
         let deep = format!(
             "{}x{}",
             "<a>".repeat(MAX_XML_DEPTH),
             "</a>".repeat(MAX_XML_DEPTH)
         );
-        let ok = std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || Format::Xml.parse(&deep).is_ok())
-            .expect("spawn worker-sized thread")
+        for stack_bytes in [1024 * 1024, 2 * 1024 * 1024] {
+            let input = deep.clone();
+            let ok = std::thread::Builder::new()
+                .stack_size(stack_bytes)
+                .spawn(move || Format::Xml.parse(&input).is_ok())
+                .expect("spawn worker-sized thread")
+                .join()
+                .expect("the parse thread must return, not abort the process");
+            assert!(
+                ok,
+                "an at-limit XML document must parse on a {stack_bytes}-byte stack"
+            );
+        }
+    }
+
+    #[test]
+    fn roxmltree_parses_deep_xml_iteratively_on_1mib_stack() {
+        // Guard the `roxmltree` 0.21.2 iterative-parsing fix: even a 10,000-deep
+        // document parsed directly by `roxmltree` must not stack-overflow on a
+        // constrained 1 MiB stack, and `Format::Xml.parse` still rejects it
+        // cleanly via the pre-scan depth limit.
+        let deep = format!("{}x{}", "<a>".repeat(10_000), "</a>".repeat(10_000));
+        let input = deep.clone();
+        let raw_ok = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || roxmltree::Document::parse(&input).is_ok())
+            .expect("spawn 1 MiB thread")
             .join()
-            .expect("the parse thread must return, not abort the process");
+            .expect("roxmltree 0.21.2 must not stack-overflow");
         assert!(
-            ok,
-            "an at-limit XML document must parse on a 2 MiB worker stack"
+            raw_ok,
+            "roxmltree 0.21.2 parses 10,000-deep XML iteratively"
+        );
+        let err = Format::Xml.parse(&deep).unwrap_err();
+        assert!(
+            err.contains("depth"),
+            "Format::Xml rejects over-deep XML: {err}"
         );
     }
 
@@ -1641,8 +1382,8 @@ mod tests {
         // GATE for the "Duplicate keys differ" caveat in docs/rules.md: a key
         // repeated within one scope resolves three incompatible ways, and a rule
         // author needs to know which. Pinning it here keeps the doc honest and
-        // catches a parser swap that changes the behavior (e.g. a serde_yaml that
-        // starts rejecting dup keys would move YAML from keep-last to reject).
+        // catches a parser change that changes the behavior (e.g. a YAML parser
+        // that starts rejecting dup keys would move YAML from keep-last to reject).
         //
         // Keep-LAST (earlier value invisible):
         assert_eq!(
@@ -1653,7 +1394,7 @@ mod tests {
         assert_eq!(
             Format::Yaml.parse("a: 1\na: 2\n").unwrap()["a"],
             serde_json::json!(2),
-            "YAML (yaml_serde) keeps the last duplicate key"
+            "YAML keeps the last duplicate key"
         );
         assert_eq!(
             Format::Dotenv.parse("a=1\na=2\n").unwrap()["a"],
@@ -1765,11 +1506,11 @@ mod tests {
             json!("42")
         );
 
-        // Big integer beyond i64: lossy float in JSON, parse error in YAML/TOML/HCL.
+        // Big integer beyond i64: lossy float in JSON/HCL (hcl-edit 0.10), parse error in YAML/TOML.
         assert!(Format::Json.parse("{\"a\":100000000000000000000}").unwrap()["a"].is_f64());
+        assert!(Format::Hcl.parse("a = 100000000000000000000").unwrap()["a"].is_f64());
         assert!(Format::Yaml.parse("a: 100000000000000000000").is_err());
         assert!(Format::Toml.parse("a = 100000000000000000000").is_err());
-        assert!(Format::Hcl.parse("a = 100000000000000000000").is_err());
     }
 
     #[test]
@@ -1839,3 +1580,11 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "structured_format_hcl_tests.rs"]
+mod hcl_tests;
+
+#[cfg(test)]
+#[path = "structured_format_jsonc_tests.rs"]
+mod jsonc_tests;

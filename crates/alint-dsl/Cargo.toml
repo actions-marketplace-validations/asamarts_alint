@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/asamarts/alint"
 readme = "../../README.md"
 authors.workspace = true
 autotests = false
@@ -28,9 +27,9 @@ path = "tests/main.rs"
 
 [dependencies]
 alint-core.workspace = true
-directories.workspace = true
 serde.workspace = true
-yaml_serde.workspace = true
+ayaml.workspace = true
+regex.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -39,6 +38,7 @@ ureq.workspace = true
 [dev-dependencies]
 alint-rules.workspace = true
 jsonschema.workspace = true
+proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

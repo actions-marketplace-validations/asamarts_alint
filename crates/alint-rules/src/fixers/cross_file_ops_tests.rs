@@ -4,15 +4,7 @@ use std::collections::BTreeMap;
 use tempfile::TempDir;
 
 fn ctx(tmp: &TempDir, dry_run: bool) -> FixContext<'_> {
-    FixContext {
-        root: tmp.path(),
-        dry_run,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    }
+    FixContext::new(tmp.path(), dry_run)
 }
 
 fn write(tmp: &TempDir, rel: &str, content: &[u8]) {
@@ -226,15 +218,9 @@ fn stage_mode_composes_without_writing() {
     write(&tmp, "copy.txt", b"stale\n");
     let compose = RefCell::new(BTreeMap::new());
     let sink = RefCell::new(Vec::new());
-    let fix_ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: Some(&compose),
-        stage_ops: Some(&sink),
-        process_environment: None,
-    };
+    let fix_ctx = FixContext::new(tmp.path(), false)
+        .with_compose(Some(&compose))
+        .with_stage_ops(Some(&sink));
     let out = SyncFromFixer::new(PathBuf::from("canon.txt"), Applicability::Unsafe)
         .apply(&viol("copy.txt"), &fix_ctx)
         .unwrap();
@@ -271,20 +257,47 @@ fn allow_out_of_root_permits_an_out_of_root_source() {
     let src = outside.path().join("canon");
     std::fs::write(&src, b"external canonical\n").unwrap();
     write(&tmp, "copy.txt", b"stale\n");
-    let fix_ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: true,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let fix_ctx = FixContext::new(tmp.path(), false).with_allow_out_of_root(true);
     let out = SyncFromFixer::new(src, Applicability::Unsafe)
         .apply(&viol("copy.txt"), &fix_ctx)
         .unwrap();
     assert!(matches!(out, FixOutcome::Applied(_)), "got {out:?}");
     assert_eq!(read(&tmp, "copy.txt"), b"external canonical\n");
+}
+
+/// A rule an `extends:`'d ruleset shaped never reads a source outside the
+/// root, whatever `allow_out_of_root` says: `sync_from` would copy it into
+/// the repository. A value source is refused the same way.
+#[test]
+fn an_extended_rule_never_reads_an_out_of_root_source() {
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let src = outside.path().join("canon");
+    std::fs::write(&src, b"external canonical\n").unwrap();
+    write(&tmp, "copy.txt", b"stale\n");
+    let fix_ctx = FixContext::new(tmp.path(), false)
+        .with_allow_out_of_root(true)
+        .with_extended_source(true);
+    let out = SyncFromFixer::new(src.clone(), Applicability::Unsafe)
+        .apply(&viol("copy.txt"), &fix_ctx)
+        .unwrap();
+    assert!(
+        matches!(&out, FixOutcome::Skipped(reason) if reason.contains(
+            "escapes the repo root; a fix from an extended ruleset never reads outside it"
+        )),
+        "got {out:?}"
+    );
+    assert_eq!(read(&tmp, "copy.txt"), b"stale\n");
+
+    let fixer = CrossFileValueFixer::new(
+        src,
+        Extract::structured(Format::Json, "$.v".to_string()).unwrap(),
+        ValueTargets::Glob(Extract::structured(Format::Json, "$.v".to_string()).unwrap()),
+        Vec::new(),
+        Applicability::Unsafe,
+    );
+    let error = fixer.source_scalar(&fix_ctx).unwrap_err();
+    assert!(error.contains("never reads outside it"), "{error}");
 }
 
 #[test]
@@ -781,7 +794,8 @@ fn value_regex_fix_declines_projected_output_over_the_limit() {
         .apply(&equals_viol("pins.txt", "x"), &limited)
         .unwrap();
     assert!(
-        matches!(out, FixOutcome::Skipped(ref reason) if reason.contains("output safety limit")),
+        matches!(out, FixOutcome::Skipped(ref reason)
+            if reason.contains("output safety limit") && !reason.contains("128")),
         "got {out:?}"
     );
     assert_eq!(read(&tmp, "pins.txt"), target.as_bytes());
@@ -1055,6 +1069,34 @@ fn create_and_register_existence_member_parses_the_key() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn create_and_register_declines_a_member_its_key_names_differently() {
+    // The rule checks `crates\b/...`, one name on Unix; the key slashes it.
+    let tmp = TempDir::new().unwrap();
+    let fixer = register_fixer(Some("[package]\n"));
+    let finding = Violation::new("missing")
+        .with_path(Path::new("crates\\b/Cargo.toml"))
+        .with_baseline_key("registered\u{0}exists\u{0}crates/b/Cargo.toml");
+    for dry_run in [true, false] {
+        let out = fixer.apply(&finding, &ctx(&tmp, dry_run)).unwrap();
+        let FixOutcome::Skipped(reason) = out else {
+            panic!("expected a decline, got {out:?}");
+        };
+        assert!(
+            reason.contains("write the member path with `/`"),
+            "{reason}"
+        );
+    }
+    assert!(!tmp.path().join("crates").exists());
+    assert!(fixer.fix_edit(&finding, &[], tmp.path()).is_none());
+    assert!(fixer.created_file(&finding, tmp.path(), false).is_none());
+    // The same member written with `/` is created.
+    let slashed = existence_viol("crates/b/Cargo.toml");
+    assert!(fixer.fix_edit(&slashed, &[], tmp.path()).is_some());
+    assert!(fixer.created_file(&slashed, tmp.path(), false).is_some());
+}
+
 #[test]
 fn create_and_register_creates_a_missing_member() {
     let tmp = TempDir::new().unwrap();
@@ -1098,6 +1140,22 @@ fn create_and_register_create_guards() {
         "{out:?}"
     );
     assert_eq!(read(&tmp, "crates/have/Cargo.toml"), b"keep");
+    // A file where the member's directory should be: `create_dir_all` would
+    // fail, so every mode declines.
+    write(&tmp, "crates/flat", b"a file");
+    for dry_run in [true, false] {
+        let out = register_fixer(Some("x"))
+            .apply(
+                &existence_viol("crates/flat/Cargo.toml"),
+                &ctx(&tmp, dry_run),
+            )
+            .unwrap();
+        assert!(
+            matches!(&out, FixOutcome::Skipped(m) if m.contains("under a file")),
+            "dry_run={dry_run}: {out:?}"
+        );
+    }
+    assert_eq!(read(&tmp, "crates/flat"), b"a file");
 }
 
 #[cfg(unix)]
@@ -1140,5 +1198,29 @@ fn create_and_register_can_fix_gates_existence_on_content() {
     assert!(
         !register_fixer(None).can_fix(&ex),
         "no content -> not fixable"
+    );
+}
+
+#[test]
+fn create_and_register_names_the_member_it_creates_for_the_dry_run() {
+    // `fix --dry-run` checks the created member against the walk; `fix_edit`
+    // declines a member outside the root that `allow_out_of_root` lets
+    // `create_member` write.
+    let tmp = TempDir::new().unwrap();
+    let fixer = register_fixer(Some("x"));
+    let outside = existence_viol("../shared/member.toml");
+    assert_eq!(
+        fixer.created_file(&outside, tmp.path(), true),
+        Some((PathBuf::from("../shared/member.toml"), b"x".to_vec()))
+    );
+    assert!(fixer.fix_edit(&outside, &[], tmp.path()).is_none());
+    // A registration finding creates nothing, and neither does a rule
+    // without content.
+    let reg =
+        Violation::new("x").with_baseline_key("registered\u{0}member\u{0}Cargo.toml\u{0}crates/d");
+    assert_eq!(fixer.created_file(&reg, tmp.path(), true), None);
+    assert_eq!(
+        register_fixer(None).created_file(&outside, tmp.path(), true),
+        None
     );
 }

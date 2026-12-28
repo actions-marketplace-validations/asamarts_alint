@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use alint_core::template::{PathTokens, TokenSet, render_message, render_path};
+use alint_core::template::{PathTemplate, PathTokens, render_message};
 use alint_core::{
     Context, Error, Level, RelatedLocation, Result, Rule, RuleSpec, Scope, Violation,
 };
@@ -43,7 +43,7 @@ pub struct PairRule {
     policy_url: Option<String>,
     message: Option<String>,
     primary_scope: Scope,
-    partner_template: String,
+    partner_template: PathTemplate,
 }
 
 impl Rule for PairRule {
@@ -59,21 +59,54 @@ impl Rule for PairRule {
         true
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        let manifest_sensitive = self
+            .primary_scope
+            .sensitive_manifest_sources()
+            .next()
+            .is_some();
+        for path in self.primary_scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        let needed = self.partner_template.tokens();
+        for entry in self.primary_scope.candidate_files(ctx.index) {
+            if !self.primary_scope.matches(&entry.path, ctx.index) {
+                continue;
+            }
+            visit(&entry.path);
+            let tokens = PathTokens::from_path_with(&entry.path, needed);
+            let partner_rel = self.partner_template.render(&tokens).into_owned();
+            if !partner_rel.is_empty()
+                && let Ok(partner_path) = normalize_rel_owned(partner_rel)
+            {
+                visit(&partner_path);
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        let needed = TokenSet::of(&self.partner_template);
-        for entry in ctx.index.files() {
+        let needed = self.partner_template.tokens();
+        for entry in self.primary_scope.candidate_files(ctx.index) {
             if !self.primary_scope.matches(&entry.path, ctx.index) {
                 continue;
             }
             let tokens = PathTokens::from_path_with(&entry.path, needed);
-            let partner_rel = render_path(&self.partner_template, &tokens);
+            let partner_rel = self.partner_template.render(&tokens).into_owned();
             if partner_rel.is_empty() {
                 violations.push(
                     Violation::new(format!(
                         "partner template {:?} resolved to an empty path for {}",
-                        self.partner_template,
-                        entry.path.display(),
+                        self.partner_template.as_str(),
+                        crate::slash(&entry.path),
                     ))
                     .with_path(entry.path.clone()),
                 );
@@ -89,8 +122,8 @@ impl Rule for PairRule {
                         Violation::new(format!(
                             "partner template {:?} resolves outside the repository root for {} \
                          ({partner_rel})",
-                            self.partner_template,
-                            entry.path.display(),
+                            self.partner_template.as_str(),
+                            crate::slash(&entry.path),
                         ))
                         .with_path(entry.path.clone()),
                     );
@@ -102,8 +135,8 @@ impl Rule for PairRule {
                     Violation::new(format!(
                         "partner template {:?} resolves to the primary file itself ({}) - \
                          check that the template differs from the primary",
-                        self.partner_template,
-                        entry.path.display(),
+                        self.partner_template.as_str(),
+                        crate::slash(&entry.path),
                     ))
                     .with_path(entry.path.clone()),
                 );
@@ -174,8 +207,8 @@ fn resolves_to_self(partner: &Path, primary: &Path) -> bool {
 
 impl PairRule {
     fn format_message(&self, primary: &Path, partner: &Path) -> String {
-        let primary_str = primary.display().to_string();
-        let partner_str = partner.display().to_string();
+        let primary_str = crate::slash(primary);
+        let partner_str = crate::slash(partner);
         if let Some(user_msg) = self.message.as_deref() {
             return render_message(user_msg, |ns, key| match (ns, key) {
                 ("ctx", "primary") => Some(primary_str.clone()),
@@ -241,7 +274,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         policy_url: spec.policy_url.clone(),
         message: spec.message.clone(),
         primary_scope,
-        partner_template: opts.partner,
+        partner_template: PathTemplate::new(opts.partner, spec),
     }))
 }
 
@@ -277,18 +310,7 @@ mod tests {
 
     fn eval(rule: &PairRule, files: &[&str]) -> Vec<Violation> {
         let index = idx(files);
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &index,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &index);
         rule.evaluate(&ctx).unwrap()
     }
 

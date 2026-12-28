@@ -4,16 +4,26 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use alint_core::yaml::{LineIndex, SpannedEvents, StreamEvent, parse_spanned_events};
+use alint_core::yaml_depth::Expansion;
 use alint_core::{
-    AnalysisFailureKind, Context, Error, Level, PerFileRule, Result, Rule, RuleSpec, Scope,
-    SourceRange, Violation, eval_per_file,
+    AnalysisFailureKind, ByteSpan, Context, Error, Level, PerFileRule, Result, Rule, RuleSpec,
+    Scope, SourceRange, Violation, eval_per_file,
 };
-use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span, StrInput, Tag};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 const MAX_YAML_NESTING: usize = 128;
+/// Mapping entries and merge sources the merge-key lookups of one document may
+/// inspect while they follow `<<` sources, across all its lookups. A file of
+/// 2,000 jobs that each merge a 10-key template inspects about 130,000; merge
+/// sources reused at every level would otherwise cost `sources^depth`.
+const MAX_MERGE_WORK: usize = 1 << 22;
 const MAX_GITLAB_EXTENDS_DEPTH: usize = 11;
+/// Maximum number of `extends:` edges resolved across one GitLab CI document.
+/// Memoization keeps normal DAGs linear, and this budget bounds pathological
+/// high-fan-out shapes.
+const MAX_GITLAB_EXTENDS_WORK: usize = 1 << 16;
 const MAX_PINNED_REFERENCES_BYTES: usize = alint_core::MAX_STRUCTURED_BYTES;
 const LEGACY_GITHUB_STEPS_PATH: &str = "$.jobs.*.steps[*].uses";
 const LEGACY_GITHUB_PIN_REGEX: &str =
@@ -105,7 +115,7 @@ impl PerFileRule for PinnedReferencesRule {
             explicit => explicit,
         };
         let text = match std::str::from_utf8(bytes) {
-            Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text),
+            Ok(text) => text.trim_start_matches('\u{feff}'),
             Err(error) => {
                 return Ok(vec![Self::analysis_failure(
                     path,
@@ -134,7 +144,7 @@ impl PinnedReferencesRule {
                 )];
             }
         };
-        let mut collector = Collector::new(self, path, &document);
+        let mut collector = Collector::new(self, path, &document, text);
         let collection = match format {
             InputFormat::GithubActions => {
                 collect_github_actions(&mut collector);
@@ -155,6 +165,14 @@ impl PinnedReferencesRule {
             }
             InputFormat::Auto | InputFormat::Dockerfile => unreachable!("format resolved above"),
         };
+        if document.merge_work.get().is_none() {
+            return vec![Self::analysis_failure(
+                path,
+                AnalysisFailureKind::ResourceParse,
+                "could not resolve pinned_references YAML merge keys: they take more work than \
+                 the safety limit allows",
+            )];
+        }
         if let Err(error) = collection {
             return vec![Self::analysis_failure(
                 path,
@@ -207,7 +225,7 @@ impl PinnedReferencesRule {
     fn finding(
         &self,
         path: Arc<Path>,
-        span: FindingSpan,
+        span: Option<FindingSpan>,
         selector: &str,
         value: &str,
         default_message: &'static str,
@@ -228,7 +246,7 @@ impl PinnedReferencesRule {
         )
         .with_path(path)
         .with_baseline_key(baseline_key);
-        if let Some(range) = span.source_range() {
+        if let Some(range) = span.and_then(FindingSpan::source_range) {
             finding = finding.with_range(range);
         }
         finding
@@ -265,15 +283,15 @@ struct FindingSpan {
 }
 
 impl FindingSpan {
-    fn from_yaml(span: Span) -> Self {
-        // saphyr-parser documents columns as one-based but initializes them at zero and formats
-        // diagnostics with `col + 1`; normalize to alint's one-based SourceRange contract.
-        Self {
-            start_line: span.start.line(),
-            start_column: span.start.col() + 1,
-            end_line: span.end.line(),
-            end_column: span.end.col() + 1,
-        }
+    fn from_yaml(span: ByteSpan, line_index: &LineIndex<'_>) -> Option<Self> {
+        let (start_line, start_column) = line_index.line_col(span.start)?;
+        let (end_line, end_column) = line_index.line_col(span.end)?;
+        Some(Self {
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+        })
     }
 
     fn source_range(self) -> Option<SourceRange> {
@@ -326,15 +344,31 @@ fn matches_extension(name: &str, extensions: &[&str]) -> bool {
 #[derive(Debug)]
 struct YamlDocument {
     nodes: Vec<YamlNode>,
-    anchors: HashMap<usize, NodeId>,
+    /// Active lexical anchor bindings during parsing (YAML 1.2 Section 7.1:
+    /// an alias resolves to the most recent preceding completed anchor of that
+    /// name). Aliases store the resolved `NodeId` directly, so later anchor
+    /// redefinitions cannot retroactively hijack earlier aliases.
+    anchors: HashMap<String, NodeId>,
+    /// Anchor names on currently-open ancestor collections during parsing so a
+    /// shadowed anchor name inside its own collection is still rejected as a
+    /// self-cycle rather than resolving to an older anchor of the same name.
+    open_anchors: Vec<String>,
     root: NodeId,
+    /// What is left of [`MAX_MERGE_WORK`]; `None` once it ran out, which fails
+    /// the analysis rather than leave a lookup unanswered.
+    merge_work: std::cell::Cell<Option<usize>>,
+    /// What is left of [`MAX_GITLAB_EXTENDS_WORK`]; `None` once it ran out.
+    gitlab_extends_work: std::cell::Cell<Option<usize>>,
+    /// Memoized `(image, services, max_extends_height)` per GitLab job node.
+    gitlab_extends_cache: std::cell::RefCell<HashMap<NodeId, GitlabExtendsEntry>>,
 }
 
 type NodeId = usize;
+type GitlabExtendsEntry = (Option<YamlRef>, Option<YamlRef>, usize);
 #[derive(Debug, Clone, Copy)]
 struct YamlRef {
     id: NodeId,
-    use_span: Option<Span>,
+    use_span: Option<ByteSpan>,
 }
 
 impl YamlRef {
@@ -352,7 +386,7 @@ struct MappingEntry {
 #[derive(Debug)]
 struct YamlNode {
     kind: YamlNodeKind,
-    span: Span,
+    span: ByteSpan,
     plain_scalar: bool,
     explicit_string: bool,
     gitlab_reference: bool,
@@ -363,102 +397,176 @@ enum YamlNodeKind {
     Scalar(String),
     Sequence(Vec<NodeId>),
     Mapping(Vec<(NodeId, NodeId)>),
-    Alias(usize),
+    Alias(NodeId),
 }
 
 #[derive(Clone, Copy)]
 struct ScalarRef<'a> {
     value: &'a str,
-    span: Span,
+    span: ByteSpan,
 }
+
+type PeekableEvents<'a> = std::iter::Peekable<SpannedEvents<'a>>;
 
 impl YamlDocument {
     fn parse(text: &str) -> std::result::Result<Option<Self>, String> {
+        // This input's share of the YAML parse budget, held until the document
+        // is built, the guards' passes included (ADR-0042).
+        let _budget = alint_core::yaml_budget::reserve(text.len());
         let yaml_guards = alint_core::yaml_depth::scan_guards(text);
         if !yaml_guards.flow_within_limit() {
             return Err("flow collection nesting exceeds the safety limit".to_owned());
         }
-        if !yaml_guards.expansion_within_limit(text) {
-            return Err("alias expansion exceeds the safety limit".to_owned());
+        match yaml_guards.expansion(text) {
+            Expansion::WithinLimit => {}
+            Expansion::OverLimit => {
+                return Err("alias expansion exceeds the safety limit".to_owned());
+            }
+            Expansion::Unparsed(error) => {
+                return Err(format!(
+                    "the YAML uses aliases, and their expansion cannot be bounded: {error}"
+                ));
+            }
         }
-        let mut parser = Parser::new_from_str(text);
+        Self::parse_unguarded(text)
+    }
+
+    /// [`Self::parse`] without the guards, which tests bypass to reach the
+    /// lookups' own bounds.
+    fn parse_unguarded(text: &str) -> std::result::Result<Option<Self>, String> {
+        let mut events = parse_spanned_events(text)
+            .map_err(|error| yaml_parse_error(&error))?
+            .peekable();
         expect_event(
-            &mut parser,
-            |event| matches!(event, Event::StreamStart),
+            &mut events,
+            |event| matches!(event, StreamEvent::StreamStart { .. }),
             "stream start",
         )?;
-        if peek_matches(&mut parser, |event| matches!(event, Event::StreamEnd))? {
-            let _ = next_event(&mut parser)?;
+        skip_directives(&mut events)?;
+        if peek_matches(&mut events, |event| {
+            matches!(event, StreamEvent::StreamEnd { .. })
+        })? {
+            let _ = next_event(&mut events)?;
             return Ok(None);
         }
         expect_event(
-            &mut parser,
-            |event| matches!(event, Event::DocumentStart(_)),
+            &mut events,
+            |event| matches!(event, StreamEvent::DocumentStart { .. }),
             "document start",
         )?;
         let mut document = Self {
             nodes: Vec::new(),
             anchors: HashMap::new(),
+            open_anchors: Vec::new(),
             root: 0,
+            merge_work: std::cell::Cell::new(Some(MAX_MERGE_WORK)),
+            gitlab_extends_work: std::cell::Cell::new(Some(MAX_GITLAB_EXTENDS_WORK)),
+            gitlab_extends_cache: std::cell::RefCell::new(HashMap::new()),
         };
-        document.root = document.parse_node(&mut parser, 0)?;
+        document.root = document.parse_node(&mut events, 0)?;
         expect_event(
-            &mut parser,
-            |event| matches!(event, Event::DocumentEnd),
+            &mut events,
+            |event| matches!(event, StreamEvent::DocumentEnd { .. }),
             "document end",
         )?;
-        let (event, _) = next_event(&mut parser)?;
+        skip_directives(&mut events)?;
+        let event = next_event(&mut events)?;
         match event {
-            Event::StreamEnd => Ok(Some(document)),
-            Event::DocumentStart(_) => Err("multiple YAML documents are not supported".to_owned()),
+            StreamEvent::StreamEnd { .. } => Ok(Some(document)),
+            StreamEvent::DocumentStart { .. } => {
+                Err("multiple YAML documents are not supported".to_owned())
+            }
             _ => Err("expected stream end".to_owned()),
         }
     }
 
-    fn parse_node<'a>(
+    fn parse_node(
         &mut self,
-        parser: &mut Parser<'a, StrInput<'a>>,
+        events: &mut PeekableEvents<'_>,
         depth: usize,
     ) -> std::result::Result<NodeId, String> {
         if depth > MAX_YAML_NESTING {
             return Err("YAML nesting exceeds the safety limit".to_owned());
         }
-        let (event, start_span) = next_event(parser)?;
+        let event = next_event(events)?;
+        let start_span = event.span();
         let (kind, span, anchor, plain_scalar, explicit_string, gitlab_reference) = match event {
-            Event::Scalar(value, style, anchor, tag) => (
+            StreamEvent::Scalar {
+                value,
+                plain,
+                anchor,
+                explicit_string_tag,
+                local_tag,
+                ..
+            } => (
                 YamlNodeKind::Scalar(value.into_owned()),
                 start_span,
                 anchor,
-                style == ScalarStyle::Plain,
-                is_explicit_string_tag(tag.as_deref()),
-                is_gitlab_reference_tag(tag.as_deref()),
+                plain,
+                explicit_string_tag,
+                local_tag.as_deref() == Some("reference"),
             ),
-            Event::Alias(anchor) => (
-                YamlNodeKind::Alias(anchor),
-                start_span,
-                0,
-                false,
-                false,
-                false,
-            ),
-            Event::SequenceStart(anchor, tag) => {
-                let gitlab_reference = is_gitlab_reference_tag(tag.as_deref());
-                let (items, end_span) = self.parse_sequence(parser, depth + 1)?;
+            // Resolve aliases lexically as events arrive (YAML 1.2 §7.1). If an
+            // ancestor collection currently open carries the same anchor name,
+            // reject the self-cycle even when an older anchor shared that name.
+            StreamEvent::Alias { anchor, .. } => {
+                if self.open_anchors.iter().any(|open| open == &anchor) {
+                    return Err("a YAML alias refers to a collection that contains it".to_owned());
+                }
+                let Some(&target) = self.anchors.get(anchor.as_str()) else {
+                    return Err("a YAML alias refers to a collection that contains it".to_owned());
+                };
+                (
+                    YamlNodeKind::Alias(target),
+                    start_span,
+                    None,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            StreamEvent::SequenceStart {
+                anchor, local_tag, ..
+            } => {
+                let gitlab_reference = local_tag.as_deref() == Some("reference");
+                if let Some(name) = &anchor {
+                    self.open_anchors.push(name.clone());
+                }
+                let result = self.parse_sequence(events, depth + 1);
+                if anchor.is_some() {
+                    self.open_anchors.pop();
+                }
+                let (items, end_span) = result?;
                 (
                     YamlNodeKind::Sequence(items),
-                    Span::new(start_span.start, end_span.end),
+                    ByteSpan {
+                        start: start_span.start,
+                        end: end_span.end,
+                    },
                     anchor,
                     false,
                     false,
                     gitlab_reference,
                 )
             }
-            Event::MappingStart(anchor, tag) => {
-                let gitlab_reference = is_gitlab_reference_tag(tag.as_deref());
-                let (entries, end_span) = self.parse_mapping(parser, depth + 1)?;
+            StreamEvent::MappingStart {
+                anchor, local_tag, ..
+            } => {
+                let gitlab_reference = local_tag.as_deref() == Some("reference");
+                if let Some(name) = &anchor {
+                    self.open_anchors.push(name.clone());
+                }
+                let result = self.parse_mapping(events, depth + 1);
+                if anchor.is_some() {
+                    self.open_anchors.pop();
+                }
+                let (entries, end_span) = result?;
                 (
                     YamlNodeKind::Mapping(entries),
-                    Span::new(start_span.start, end_span.end),
+                    ByteSpan {
+                        start: start_span.start,
+                        end: end_span.end,
+                    },
                     anchor,
                     false,
                     false,
@@ -475,40 +583,44 @@ impl YamlDocument {
             explicit_string,
             gitlab_reference,
         });
-        if anchor != 0 {
+        if let Some(anchor) = anchor {
             self.anchors.insert(anchor, id);
         }
         Ok(id)
     }
 
-    fn parse_sequence<'a>(
+    fn parse_sequence(
         &mut self,
-        parser: &mut Parser<'a, StrInput<'a>>,
+        events: &mut PeekableEvents<'_>,
         depth: usize,
-    ) -> std::result::Result<(Vec<NodeId>, Span), String> {
+    ) -> std::result::Result<(Vec<NodeId>, ByteSpan), String> {
         let mut items = Vec::new();
         loop {
-            if peek_matches(parser, |event| matches!(event, Event::SequenceEnd))? {
-                let (_, span) = next_event(parser)?;
-                return Ok((items, span));
+            if peek_matches(events, |event| {
+                matches!(event, StreamEvent::SequenceEnd { .. })
+            })? {
+                let event = next_event(events)?;
+                return Ok((items, event.span()));
             }
-            items.push(self.parse_node(parser, depth)?);
+            items.push(self.parse_node(events, depth)?);
         }
     }
 
-    fn parse_mapping<'a>(
+    fn parse_mapping(
         &mut self,
-        parser: &mut Parser<'a, StrInput<'a>>,
+        events: &mut PeekableEvents<'_>,
         depth: usize,
-    ) -> std::result::Result<(Vec<(NodeId, NodeId)>, Span), String> {
+    ) -> std::result::Result<(Vec<(NodeId, NodeId)>, ByteSpan), String> {
         let mut entries = Vec::new();
         loop {
-            if peek_matches(parser, |event| matches!(event, Event::MappingEnd))? {
-                let (_, span) = next_event(parser)?;
-                return Ok((entries, span));
+            if peek_matches(events, |event| {
+                matches!(event, StreamEvent::MappingEnd { .. })
+            })? {
+                let event = next_event(events)?;
+                return Ok((entries, event.span()));
             }
-            let key = self.parse_node(parser, depth)?;
-            let value = self.parse_node(parser, depth)?;
+            let key = self.parse_node(events, depth)?;
+            let value = self.parse_node(events, depth)?;
             entries.push((key, value));
         }
     }
@@ -543,11 +655,11 @@ impl YamlDocument {
     fn resolved(&self, mut reference: YamlRef) -> Option<YamlRef> {
         for _ in 0..=MAX_YAML_NESTING {
             match &self.nodes.get(reference.id)?.kind {
-                YamlNodeKind::Alias(anchor) => {
+                YamlNodeKind::Alias(target) => {
                     reference
                         .use_span
                         .get_or_insert(self.nodes[reference.id].span);
-                    reference.id = *self.anchors.get(anchor)?;
+                    reference.id = *target;
                 }
                 _ => return Some(reference),
             }
@@ -617,9 +729,13 @@ impl YamlDocument {
         depth: usize,
     ) -> Option<Vec<MappingEntry>> {
         if depth > MAX_YAML_NESTING {
+            // Trip the merge-limit flag so callers emit a `ResourceParse`
+            // analysis failure rather than silently treating the mapping as empty.
+            self.merge_work.set(None);
             return None;
         }
         let (raw, mapping) = self.raw_mapping(reference)?;
+        self.charge_merge_work(depth, raw.len())?;
         let mut entries = Vec::new();
         let mut positions: HashMap<&str, usize> = HashMap::new();
 
@@ -642,9 +758,12 @@ impl YamlDocument {
             } else {
                 self.sequence(merge).unwrap_or_default()
             };
+            self.charge_merge_work(depth + 1, sources.len())?;
             for source in sources {
                 for entry in self.effective_mapping_inner(source, depth + 1)? {
-                    let name = self.scalar(entry.key)?.value;
+                    let Some(name) = self.scalar(entry.key).map(|scalar| scalar.value) else {
+                        continue;
+                    };
                     if !positions.contains_key(name) {
                         positions.insert(name, entries.len());
                         entries.push(entry);
@@ -664,7 +783,9 @@ impl YamlDocument {
                 id: *value_id,
                 use_span: mapping.use_span,
             };
-            let name = self.scalar(key)?.value;
+            let Some(name) = self.scalar(key).map(|scalar| scalar.value) else {
+                continue;
+            };
             if self.is_merge_entry(key, value) {
                 continue;
             }
@@ -679,15 +800,29 @@ impl YamlDocument {
         Some(entries)
     }
 
+    /// Charge `entries` (and one for the visit) at merge depth `depth`, where
+    /// depth 0 follows no merge and is free; `None` once [`MAX_MERGE_WORK`] is
+    /// spent.
+    fn charge_merge_work(&self, depth: usize, entries: usize) -> Option<()> {
+        if depth == 0 {
+            return Some(());
+        }
+        let left = self.merge_work.get()?.checked_sub(entries + 1);
+        self.merge_work.set(left);
+        left.map(drop)
+    }
+
     fn get(&self, reference: YamlRef, wanted: &str) -> Option<YamlRef> {
         self.get_inner(reference, wanted, 0)
     }
 
     fn get_inner(&self, reference: YamlRef, wanted: &str, depth: usize) -> Option<YamlRef> {
         if depth > MAX_YAML_NESTING {
+            self.merge_work.set(None);
             return None;
         }
         let (entries, mapping) = self.raw_mapping(reference)?;
+        self.charge_merge_work(depth, entries.len())?;
         for (key_id, value_id) in entries.iter().rev() {
             let key = YamlRef {
                 id: *key_id,
@@ -719,6 +854,7 @@ impl YamlDocument {
                 return Some(found);
             }
             if let Some((sources, sequence)) = self.raw_sequence(merge) {
+                self.charge_merge_work(depth + 1, sources.len())?;
                 for source in sources {
                     let source = YamlRef {
                         id: *source,
@@ -792,11 +928,26 @@ impl YamlDocument {
         Ok(target)
     }
 
+    fn charge_gitlab_extends_work(&self) -> std::result::Result<(), &'static str> {
+        if let Some(next) = self
+            .gitlab_extends_work
+            .get()
+            .and_then(|n| n.checked_sub(1))
+        {
+            self.gitlab_extends_work.set(Some(next));
+            Ok(())
+        } else {
+            self.gitlab_extends_work.set(None);
+            Err("GitLab extends resolution exceeds the safety limit")
+        }
+    }
+
     fn gitlab_job_references(
         &self,
         job: YamlRef,
     ) -> std::result::Result<(Option<YamlRef>, Option<YamlRef>), &'static str> {
-        self.gitlab_job_references_inner(job, 0, &mut Vec::new())
+        let (image, services, _) = self.gitlab_job_references_inner(job, 0, &mut Vec::new())?;
+        Ok((image, services))
     }
 
     fn gitlab_job_references_inner(
@@ -804,7 +955,8 @@ impl YamlDocument {
         job: YamlRef,
         depth: usize,
         stack: &mut Vec<NodeId>,
-    ) -> std::result::Result<(Option<YamlRef>, Option<YamlRef>), &'static str> {
+    ) -> std::result::Result<(Option<YamlRef>, Option<YamlRef>, usize), &'static str> {
+        self.charge_gitlab_extends_work()?;
         if depth > MAX_GITLAB_EXTENDS_DEPTH {
             return Err("GitLab extends nesting exceeds the supported limit");
         }
@@ -817,9 +969,15 @@ impl YamlDocument {
         if stack.contains(&job.id) {
             return Err("cyclic GitLab extends configuration");
         }
+        if let Some(cached) = self.gitlab_extends_cache.borrow().get(&job.id).copied() {
+            if depth.saturating_add(cached.2) > MAX_GITLAB_EXTENDS_DEPTH {
+                return Err("GitLab extends nesting exceeds the supported limit");
+            }
+            return Ok(cached);
+        }
         stack.push(job.id);
 
-        let mut inherited = (None, None);
+        let mut inherited = (None, None, 0usize);
         if let Some(extends) = self.get(job, "extends")
             && let Some(extends) = self.resolve_gitlab_reference(extends)?
         {
@@ -833,14 +991,18 @@ impl YamlDocument {
                     self.merge_gitlab_parent(parent.value, depth, stack, &mut inherited)?;
                 }
             } else {
+                stack.pop();
                 return Err("GitLab extends must be a scalar or sequence");
             }
         }
 
-        let own_image = self.get(job, "image");
-        let own_services = self.get(job, "services");
+        let own = (self.get(job, "image"), self.get(job, "services"));
         stack.pop();
-        Ok((own_image.or(inherited.0), own_services.or(inherited.1)))
+        let resolved = (own.0.or(inherited.0), own.1.or(inherited.1), inherited.2);
+        self.gitlab_extends_cache
+            .borrow_mut()
+            .insert(job.id, resolved);
+        Ok(resolved)
     }
 
     fn merge_gitlab_parent(
@@ -848,7 +1010,7 @@ impl YamlDocument {
         name: &str,
         depth: usize,
         stack: &mut Vec<NodeId>,
-        inherited: &mut (Option<YamlRef>, Option<YamlRef>),
+        inherited: &mut (Option<YamlRef>, Option<YamlRef>, usize),
     ) -> std::result::Result<(), &'static str> {
         let Some(parent) = self.get(self.root(), name) else {
             return if self.get(self.root(), "include").is_some() {
@@ -858,6 +1020,7 @@ impl YamlDocument {
             };
         };
         let parent = self.gitlab_job_references_inner(parent, depth + 1, stack)?;
+        inherited.2 = inherited.2.max(parent.2.saturating_add(1));
         if parent.0.is_some() {
             inherited.0 = parent.0;
         }
@@ -868,37 +1031,39 @@ impl YamlDocument {
     }
 }
 
-fn next_event<'a>(
-    parser: &mut Parser<'a, StrInput<'a>>,
-) -> std::result::Result<(Event<'a>, Span), String> {
-    parser
-        .next_event()
+fn next_event<'a>(events: &mut PeekableEvents<'a>) -> std::result::Result<StreamEvent<'a>, String> {
+    events
+        .next()
         .ok_or_else(|| "unexpected end of YAML event stream".to_owned())?
-        .map_err(|error| yaml_scan_error(&error))
-}
-fn is_explicit_string_tag(tag: Option<&Tag>) -> bool {
-    tag.is_some_and(|tag| tag.is_yaml_core_schema() && tag.suffix == "str")
+        .map_err(|error| yaml_parse_error(&error))
 }
 
-fn is_gitlab_reference_tag(tag: Option<&Tag>) -> bool {
-    tag.is_some_and(|tag| tag.handle == "!" && tag.suffix == "reference")
+fn skip_directives(events: &mut PeekableEvents<'_>) -> std::result::Result<(), String> {
+    while peek_matches(events, |event| {
+        matches!(event, StreamEvent::Directive { .. })
+    })? {
+        let _ = next_event(events)?;
+    }
+    Ok(())
 }
 
-fn yaml_scan_error(error: &ScanError) -> String {
-    let marker = error.marker();
-    format!(
-        "invalid YAML syntax at line {} column {}",
-        marker.line(),
-        marker.col() + 1
-    )
+fn yaml_parse_error(error: &alint_core::yaml::Error) -> String {
+    match error.location() {
+        Some(location) => format!(
+            "invalid YAML syntax at line {} column {}",
+            location.line(),
+            location.column()
+        ),
+        None => error.masked_message(),
+    }
 }
 
-fn expect_event<'a>(
-    parser: &mut Parser<'a, StrInput<'a>>,
-    predicate: impl FnOnce(&Event<'_>) -> bool,
+fn expect_event(
+    events: &mut PeekableEvents<'_>,
+    predicate: impl FnOnce(&StreamEvent<'_>) -> bool,
     expected: &str,
 ) -> std::result::Result<(), String> {
-    let (event, _) = next_event(parser)?;
+    let event = next_event(events)?;
     if predicate(&event) {
         Ok(())
     } else {
@@ -906,13 +1071,13 @@ fn expect_event<'a>(
     }
 }
 
-fn peek_matches<'a>(
-    parser: &mut Parser<'a, StrInput<'a>>,
-    predicate: impl FnOnce(&Event<'_>) -> bool,
+fn peek_matches(
+    events: &mut PeekableEvents<'_>,
+    predicate: impl FnOnce(&StreamEvent<'_>) -> bool,
 ) -> std::result::Result<bool, String> {
-    match parser.peek() {
-        Some(Ok((event, _))) => Ok(predicate(event)),
-        Some(Err(error)) => Err(yaml_scan_error(&error)),
+    match events.peek() {
+        Some(Ok(event)) => Ok(predicate(event)),
+        Some(Err(error)) => Err(yaml_parse_error(error)),
         None => Err("unexpected end of YAML event stream".to_owned()),
     }
 }
@@ -921,16 +1086,25 @@ struct Collector<'a> {
     rule: &'a PinnedReferencesRule,
     path: Arc<Path>,
     document: &'a YamlDocument,
+    text: &'a str,
+    line_index: Option<LineIndex<'a>>,
     findings: Vec<Violation>,
     seen_spans: HashSet<(usize, usize, usize, usize, String)>,
 }
 
 impl<'a> Collector<'a> {
-    fn new(rule: &'a PinnedReferencesRule, path: &Path, document: &'a YamlDocument) -> Self {
+    fn new(
+        rule: &'a PinnedReferencesRule,
+        path: &Path,
+        document: &'a YamlDocument,
+        text: &'a str,
+    ) -> Self {
         Self {
             rule,
             path: Arc::from(path),
             document,
+            text,
+            line_index: None,
             findings: Vec::new(),
             seen_spans: HashSet::new(),
         }
@@ -1033,13 +1207,21 @@ impl<'a> Collector<'a> {
     }
 
     fn push(&mut self, reference: ScalarRef<'_>, selector: &str, message: &'static str) {
-        let span = FindingSpan::from_yaml(reference.span);
-        let key = (
-            span.start_line,
-            span.start_column,
-            span.end_line,
-            span.end_column,
-            selector.to_owned(),
+        let line_index = self
+            .line_index
+            .get_or_insert_with(|| LineIndex::new(self.text));
+        let span = FindingSpan::from_yaml(reference.span, line_index);
+        let key = span.map_or_else(
+            || (0, 0, 0, 0, selector.to_owned()),
+            |span| {
+                (
+                    span.start_line,
+                    span.start_column,
+                    span.end_line,
+                    span.end_column,
+                    selector.to_owned(),
+                )
+            },
         );
         if !self.seen_spans.insert(key) {
             return;
@@ -1479,10 +1661,15 @@ fn dockerfile_instructions(text: &str) -> std::result::Result<Vec<DockerInstruct
         }
         let (name, arguments) = split_instruction(&logical)
             .ok_or_else(|| format!("missing instruction at line {start_line}"))?;
-        let heredocs = docker_heredocs(arguments, escape);
+        let upper_name = name.to_ascii_uppercase();
+        let heredocs = if matches!(upper_name.as_str(), "RUN" | "COPY") {
+            docker_heredocs(arguments, escape)
+        } else {
+            Vec::new()
+        };
         let end_column = lines[end_line - 1].chars().count() + 1;
         instructions.push(DockerInstruction {
-            name: name.to_ascii_uppercase(),
+            name: upper_name,
             arguments: arguments.to_owned(),
             escape,
             span: FindingSpan {
@@ -1586,12 +1773,17 @@ fn docker_heredocs(arguments: &str, escape: char) -> Vec<(String, bool)> {
             None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
             None if byte == b'<'
                 && bytes.get(index + 1) == Some(&b'<')
+                && bytes.get(index + 2) != Some(&b'<')
                 && (index == 0 || bytes[index - 1].is_ascii_whitespace()) =>
             {
                 index += 2;
                 let strip_tabs = bytes.get(index) == Some(&b'-');
                 index += usize::from(strip_tabs);
                 while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    index += 1;
+                }
+                // `<<\EOF` disables interpolation just like `<<'EOF'`.
+                if bytes.get(index) == Some(&b'\\') {
                     index += 1;
                 }
                 let delimiter_quote = bytes
@@ -1601,9 +1793,13 @@ fn docker_heredocs(arguments: &str, escape: char) -> Vec<(String, bool)> {
                 index += usize::from(delimiter_quote.is_some());
                 let start = index;
                 while let Some(byte) = bytes.get(index) {
-                    if delimiter_quote
-                        .map_or_else(|| byte.is_ascii_whitespace(), |quote| *byte == quote)
-                    {
+                    if delimiter_quote.map_or_else(
+                        || {
+                            byte.is_ascii_whitespace()
+                                || matches!(byte, b';' | b'|' | b'&' | b')' | b'>' | b'<')
+                        },
+                        |quote| *byte == quote,
+                    ) {
                         break;
                     }
                     index += 1;
@@ -1656,10 +1852,25 @@ fn collect_docker_instruction(
     stages: &mut HashSet<String>,
     findings: &mut Vec<Violation>,
 ) -> std::result::Result<(), String> {
+    collect_docker_instruction_inner(rule, path, instruction, ordinal, stages, findings, false)
+}
+
+fn collect_docker_instruction_inner(
+    rule: &PinnedReferencesRule,
+    path: &Arc<Path>,
+    instruction: &DockerInstruction,
+    ordinal: usize,
+    stages: &mut HashSet<String>,
+    findings: &mut Vec<Violation>,
+    in_onbuild: bool,
+) -> std::result::Result<(), String> {
     match instruction.name.as_str() {
         "FROM" => collect_docker_from(rule, path, instruction, ordinal, stages, findings)?,
         "ADD" => collect_docker_add(rule, path, instruction, ordinal, findings)?,
         "ONBUILD" => {
+            if in_onbuild {
+                return Err("ONBUILD cannot be chained".to_owned());
+            }
             let (name, arguments) = split_instruction(&instruction.arguments)
                 .ok_or("ONBUILD requires a nested instruction")?;
             let nested = DockerInstruction {
@@ -1668,7 +1879,7 @@ fn collect_docker_instruction(
                 span: instruction.span,
                 escape: instruction.escape,
             };
-            collect_docker_instruction(rule, path, &nested, ordinal, stages, findings)?;
+            collect_docker_instruction_inner(rule, path, &nested, ordinal, stages, findings, true)?;
         }
         _ => {}
     }
@@ -1694,7 +1905,7 @@ fn collect_docker_from(
     if !image.eq_ignore_ascii_case("scratch") && !local_stage && !image_is_pinned(image) {
         findings.push(rule.finding(
             Arc::clone(path),
-            instruction.span,
+            Some(instruction.span),
             &format!("dockerfile:instruction[{ordinal}].from"),
             image,
             "Dockerfile base image is not pinned to a full sha256 digest",
@@ -1725,7 +1936,14 @@ fn collect_docker_add(
     }
     let checksum_is_full = checksum.is_some_and(sha256_is_full);
     for (index, source) in operands[..operands.len() - 1].iter().enumerate() {
-        let remote = source.value.starts_with("http://") || source.value.starts_with("https://");
+        let remote = source
+            .value
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+            || source
+                .value
+                .get(..8)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
         if !source.has_variable && (!remote || checksum_is_full) {
             continue;
         }
@@ -1736,7 +1954,7 @@ fn collect_docker_add(
         };
         findings.push(rule.finding(
             Arc::clone(path),
-            instruction.span,
+            Some(instruction.span),
             &format!("dockerfile:instruction[{ordinal}].add.source[{index}]"),
             &source.value,
             message,

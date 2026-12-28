@@ -41,6 +41,8 @@ const DOC_FILES: &[&str] = &[
     "docs/rules.md",
     "docs/development/CONFIG-AUTHORING.md",
     "docs/development/rule-authoring.md",
+    "docs/site/cookbook/index.md",
+    "docs/site/concepts/composition/bundled-rulesets.md",
 ];
 
 fn repo_root() -> PathBuf {
@@ -56,7 +58,7 @@ fn fixture_configs(root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut stack = vec![
         root.join("crates/alint-e2e/scenarios"),
-        root.join("crates/alint-dsl/ruleset-tests/v1"),
+        root.join("crates/alint-dsl/ruleset-tests"),
     ];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -74,7 +76,7 @@ fn fixture_configs(root: &Path) -> Vec<(String, String)> {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(v) = yaml_serde::from_str::<yaml_serde::Value>(&text) else {
+            let Ok(v) = alint_core::yaml::from_str::<ayaml::Value>(&text) else {
                 continue;
             };
             if v.get("docs").is_none() {
@@ -83,7 +85,7 @@ fn fixture_configs(root: &Path) -> Vec<(String, String)> {
             if let Some(config) = v
                 .get("given")
                 .and_then(|g| g.get("config"))
-                .and_then(yaml_serde::Value::as_str)
+                .and_then(ayaml::Value::as_str)
             {
                 let src = path
                     .strip_prefix(root)
@@ -182,6 +184,7 @@ const TOP_KEYS: &[&str] = &[
     "allow_out_of_root:",
     "baseline:",
     "trusted_extends:",
+    "limits:",
 ];
 
 /// Normalise a block into a full `.alint.yml` document, or `None` if it
@@ -229,21 +232,21 @@ fn to_config(body: &str) -> Option<String> {
 /// silently dropped. A config that doesn't parse here returns `false` so the
 /// loader still runs and reports the structural error.
 fn has_network_extends(config: &str) -> bool {
-    let Ok(doc) = yaml_serde::from_str::<yaml_serde::Value>(config) else {
+    let Ok(doc) = alint_core::yaml::from_str::<ayaml::Value>(config) else {
         return false;
     };
-    let entry_is_network = |e: &yaml_serde::Value| {
+    let entry_is_network = |e: &ayaml::Value| {
         let url = match e {
-            yaml_serde::Value::String(s) => Some(s.as_str()),
-            yaml_serde::Value::Mapping(m) => m
-                .get(yaml_serde::Value::String("url".into()))
-                .and_then(yaml_serde::Value::as_str),
+            ayaml::Value::String(s) => Some(s.as_str()),
+            ayaml::Value::Mapping(m) => m
+                .get(ayaml::Value::String("url".into()))
+                .and_then(ayaml::Value::as_str),
             _ => None,
         };
         url.is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
     };
     match doc.get("extends") {
-        Some(yaml_serde::Value::Sequence(seq)) => seq.iter().any(entry_is_network),
+        Some(ayaml::Value::Sequence(seq)) => seq.iter().any(entry_is_network),
         Some(other) => entry_is_network(other),
         None => false,
     }
@@ -260,22 +263,19 @@ fn has_network_extends(config: &str) -> bool {
 /// map-vs-sequence `rules:` bug) won't parse here; we return it
 /// unchanged so the loader still reports the structural error.
 fn inject_default_levels(config: &str) -> String {
-    let Ok(mut doc) = yaml_serde::from_str::<yaml_serde::Value>(config) else {
+    let Ok(mut doc) = alint_core::yaml::from_str::<ayaml::Value>(config) else {
         return config.to_string();
     };
-    if let Some(rules) = doc
-        .get_mut("rules")
-        .and_then(yaml_serde::Value::as_sequence_mut)
-    {
+    if let Some(rules) = doc.get_mut("rules").and_then(ayaml::Value::as_sequence_mut) {
         for rule in rules.iter_mut() {
             if let Some(map) = rule.as_mapping_mut() {
-                let key = yaml_serde::Value::String("level".into());
+                let key = ayaml::Value::String("level".into());
                 map.entry(key)
-                    .or_insert_with(|| yaml_serde::Value::String("error".into()));
+                    .or_insert_with(|| ayaml::Value::String("error".into()));
             }
         }
     }
-    yaml_serde::to_string(&doc).unwrap_or_else(|_| config.to_string())
+    ayaml::to_string(&doc).unwrap_or_else(|_| config.to_string())
 }
 
 #[test]
@@ -490,10 +490,7 @@ fn every_rule_kind_rejects_an_unknown_option() {
                     continue;
                 }
                 let mut bogus = spec.clone();
-                bogus.extra.insert(
-                    yaml_serde::Value::String("__alint_unknown_option_probe__".into()),
-                    yaml_serde::Value::Bool(true),
-                );
+                bogus.extra.insert("__alint_unknown_option_probe__", true);
                 probed.insert(spec.kind.clone());
                 if registry.build(&bogus).is_ok() {
                     swallowers.insert(spec.kind.clone());
@@ -524,10 +521,7 @@ fn every_rule_kind_rejects_an_unknown_option() {
                 continue;
             }
             let mut bogus = spec.clone();
-            bogus.extra.insert(
-                yaml_serde::Value::String("__alint_unknown_option_probe__".into()),
-                yaml_serde::Value::Bool(true),
-            );
+            bogus.extra.insert("__alint_unknown_option_probe__", true);
             probed.insert(spec.kind.clone());
             if registry.build(&bogus).is_ok() {
                 swallowers.insert(spec.kind.clone());
@@ -592,13 +586,22 @@ fn published_patterns_raise_no_anchor_hints() {
             }
         }
     }
-    let rulesets = root.join("crates/alint-dsl/rulesets/v1");
+    let rulesets = root.join("crates/alint-dsl/rulesets");
     for path in files_under(&rulesets, |p| p.extension().is_some_and(|e| e == "yml")) {
-        let name = path.strip_prefix(&rulesets).unwrap().with_extension("");
-        let name = name.to_string_lossy().replace('\\', "/");
+        let rel = path.strip_prefix(&rulesets).unwrap().with_extension("");
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let (rev, name) = rel
+            .split_once('/')
+            .expect("bundled ruleset lives under a <rev>/ directory");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: ayaml::Value = alint_core::yaml::from_str(&text).unwrap();
+        let version = doc
+            .get("version")
+            .and_then(ayaml::Value::as_u64)
+            .unwrap_or(1);
         inline(
-            format!("bundled ruleset {name}"),
-            &format!("version: 1\nextends:\n  - alint://bundled/{name}@v1\n"),
+            format!("bundled ruleset {name}@{rev}"),
+            &format!("version: {version}\nextends:\n  - alint://bundled/{name}@{rev}\n"),
         );
     }
     for (src, config) in fixture_configs(&root) {

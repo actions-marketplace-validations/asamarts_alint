@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 #
 # Proposed alint config for facebook/react — v0.11-era rewrite of the
 # v0.9.17-era example at examples/facebook-react/.alint.yml.

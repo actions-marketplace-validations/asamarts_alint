@@ -8,11 +8,11 @@ use dir_test::{Fixture, dir_test};
 
 use crate::support;
 
-const EXPECTED_GENERAL_SCENARIOS: usize = 496;
-const EXPECTED_BUNDLED_SCENARIOS: usize = 93;
+const EXPECTED_GENERAL_SCENARIOS: usize = 628;
+const EXPECTED_BUNDLED_SCENARIOS: usize = 109;
 
 #[test]
-fn all_578_migrated_documents_use_the_public_v1_parser() {
+fn every_migrated_document_uses_the_public_v1_parser() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let roots = [
         (
@@ -21,7 +21,7 @@ fn all_578_migrated_documents_use_the_public_v1_parser() {
             "general",
         ),
         (
-            manifest.join("../alint-dsl/ruleset-tests/v1"),
+            manifest.join("../alint-dsl/ruleset-tests"),
             EXPECTED_BUNDLED_SCENARIOS,
             "bundled",
         ),
@@ -50,7 +50,10 @@ fn all_578_migrated_documents_use_the_public_v1_parser() {
             }
         }
     }
-    assert_eq!(total, 589);
+    assert_eq!(
+        total,
+        EXPECTED_GENERAL_SCENARIOS + EXPECTED_BUNDLED_SCENARIOS
+    );
 }
 
 #[dir_test(
@@ -63,7 +66,7 @@ fn scenario(fixture: Fixture<&str>) {
 }
 
 #[dir_test(
-    dir: "$CARGO_MANIFEST_DIR/../alint-dsl/ruleset-tests/v1",
+    dir: "$CARGO_MANIFEST_DIR/../alint-dsl/ruleset-tests",
     glob: "**/*.yml",
 )]
 #[allow(clippy::needless_pass_by_value)] // Required by dir-test's macro signature.

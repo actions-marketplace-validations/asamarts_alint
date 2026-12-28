@@ -29,12 +29,16 @@ fi
 
 echo "==> Detecting changes (base: ${BASE})"
 
+DIFF_FAILED=false
 if ! CHANGED=$(git diff --name-only "$BASE" HEAD 2>/dev/null); then
   echo "==> Could not determine diff — running all pipelines"
-  CHANGED="crates/ xtask/ Cargo.toml"
+  DIFF_FAILED=true
+  CHANGED=""
 fi
 
-if [[ -n "$CHANGED" ]]; then
+if [[ "$DIFF_FAILED" == true ]]; then
+  echo "  (diff unavailable; enabling every pipeline)"
+elif [[ -n "$CHANGED" ]]; then
   echo "$CHANGED"
 else
   echo "  (no files changed)"
@@ -51,6 +55,18 @@ SUPPLY_CHAIN=false
 PACKAGING=false
 SHELL_TESTS=false
 RELATION=false
+
+if [[ "$DIFF_FAILED" == true ]]; then
+  RUST=true
+  DOCS=true
+  BENCH=true
+  EXAMPLES=true
+  EDITORS=true
+  SUPPLY_CHAIN=true
+  PACKAGING=true
+  SHELL_TESTS=true
+  RELATION=true
+fi
 
 # CI infrastructure or workspace manifest changes trigger all pipelines.
 if echo "$CHANGED" | grep -qE '^(\.github/workflows/|ci/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'; then
@@ -75,10 +91,11 @@ if echo "$CHANGED" | grep -qE '(^|/)Cargo\.(toml|lock)$|^(about\.(toml|hbs)|deny
 fi
 
 # Distribution packaging that no Rust/docs gate covers: the curl-able
-# installer, the npm shim, the release Docker image and the pre-commit hook
-# manifest. Routed to the `packaging` job (ci/scripts/packaging-check.sh), so a
+# installer, the npm packages (and the scripts that stage and test them), the
+# release Docker image and the pre-commit hook manifest. Routed to the
+# `packaging` job (ci/scripts/packaging-check.sh, test-npm-install.sh), so a
 # PR touching only these still gets shellcheck / node --check / a docker build.
-if echo "$CHANGED" | grep -qE '^(install\.sh|Dockerfile|\.dockerignore|\.pre-commit-hooks\.yaml|npm/)'; then
+if echo "$CHANGED" | grep -qE '^(install\.sh|Dockerfile|\.dockerignore|\.pre-commit-hooks\.yaml|npm/|ci/scripts/(stage_npm_packages\.py|test-npm-(install|shim)\.(sh|js)|packaging-check\.sh)$)'; then
   PACKAGING=true
 fi
 
@@ -92,7 +109,10 @@ fi
 # schema, facts.json, crate-graph.md), so a change to it can flip
 # `gen-*-check` / snapshot tests on a CRLF platform — run the rust suite
 # (and, via `rust || docs`, the docs gates) so that's validated.
-if echo "$CHANGED" | grep -qE '^(crates/|xtask/|schemas/|\.alint\.yml$|\.gitattributes$)'; then
+# `wit/` is the plugin contract: the consumer crate under crates/ is generated
+# from it, and the check that the two match runs with the rust pipeline, so a
+# WIT-only change must not skip it.
+if echo "$CHANGED" | grep -qE '^(crates/|xtask/|schemas/|wit/|\.alint\.yml$|\.gitattributes$)'; then
   RUST=true
 fi
 

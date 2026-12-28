@@ -1,7 +1,7 @@
 # alint for VS Code
 
 In-editor diagnostics, hover-to-explain, and quick-fixes for
-[alint](https://github.com/asamarts/alint) — the language-agnostic
+[alint](https://github.com/zeropier/alint) — the language-agnostic
 linter for repository structure, file existence, filename conventions,
 and file content rules.
 
@@ -31,7 +31,7 @@ extension needs the `alint` binary. It looks for it in this order:
 
 You can also install alint yourself via Homebrew, `cargo install alint`,
 `npm i -g @asamarts/alint`, Docker, or the install script — see the
-[project README](https://github.com/asamarts/alint#install).
+[project README](https://github.com/zeropier/alint#install).
 
 ## Settings
 
@@ -40,6 +40,18 @@ You can also install alint yourself via Homebrew, `cargo install alint`,
 | `alint.path` | `""` | Absolute path to the `alint` binary (overrides discovery). |
 | `alint.serverArgs` | `[]` | Extra arguments appended after `alint lsp`. |
 | `alint.trace.server` | `"off"` | Trace client/server messages in the 'alint' output channel. |
+
+## Workspace trust
+
+The extension follows VS Code's
+[Workspace Trust](https://code.visualstudio.com/docs/editor/workspace-trust).
+In Restricted Mode, alint lints without running anything the
+repository's `.alint.yml` could start: command rules, rules that run Git
+and `custom:` facts are skipped, a remote `extends:` is not fetched,
+`allow_out_of_root:` is refused, and `{{env.*}}` values are left unset.
+The workspace's own `alint.path` and `alint.serverArgs` are ignored, and
+**alint: Show effective rules** is off. Granting trust restarts the
+server with all of them on, exactly as before.
 
 ## Commands
 
@@ -50,4 +62,4 @@ You can also install alint yourself via Homebrew, `cargo install alint`,
 ## Versioning
 
 The extension version tracks the alint release it ships against
-(`0.10.x` of the extension targets `alint 0.10.x`).
+(matching `alint`'s `0.x.y` workspace release).

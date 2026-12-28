@@ -215,6 +215,96 @@ rules:
 }
 
 #[test]
+fn nested_confinement_rejects_embedded_parent_escapes_and_platform_prefixes() {
+    for bad in [
+        "./../../Cargo.toml",
+        "a/../../other/**",
+        r"a\..\..\other\**",
+        r"\server\share\x",
+        "C:/Windows/win.ini",
+        r"C:\Windows\win.ini",
+        "{..,a}/Cargo.toml",
+    ] {
+        let err = load_with_nested(&format!(
+            "version: 1\nrules:\n  - id: esc\n    kind: file_exists\n    paths: {bad:?}\n    level: error\n"
+        ))
+        .unwrap_err();
+        assert!(
+            err.contains("escape") || err.contains("absolute path"),
+            "{bad:?}: unexpected error {err}"
+        );
+    }
+}
+
+#[test]
+fn nested_require_does_not_leave_brace_globs_or_leaf_tokens_unprefixed() {
+    // Arbitrary `{...}` brace globs, non-subtree tokens (`{basename}`, `{stem}`,
+    // `{ext}`, `{parent_name}`), and `{dir}suffix` must be re-rooted under the
+    // nested subtree rather than bypassing prefixing, and `{path}/../..` must
+    // be rejected outright.
+    let cfg = load_with_nested(
+        r#"version: 1
+rules:
+  - id: per-dir
+    kind: for_each_dir
+    select: "sub"
+    require:
+      - kind: file_exists
+        paths: "{**}/*.rs"
+      - kind: file_exists
+        paths: "{Cargo.toml}"
+      - kind: file_exists
+        paths: "{basename}/Cargo.toml"
+      - kind: file_exists
+        paths: "{dir}sibling/secret.txt"
+      - kind: file_exists
+        paths: "{dir}/README.md"
+    level: error
+"#,
+    )
+    .unwrap();
+    let require = format!("{:?}", cfg.rules[0].extra.get("require"));
+    assert!(
+        require.contains("packages/foo/{**}/*.rs"),
+        "brace glob escaped subtree: {require}"
+    );
+    assert!(
+        require.contains("packages/foo/{Cargo.toml}"),
+        "brace filename escaped subtree: {require}"
+    );
+    assert!(
+        require.contains("packages/foo/{basename}/Cargo.toml"),
+        "leaf token escaped subtree: {require}"
+    );
+    assert!(
+        require.contains("packages/foo/{dir}sibling/secret.txt"),
+        "`{{dir}}suffix` escaped subtree: {require}"
+    );
+    assert!(
+        require.contains("\"{dir}/README.md\""),
+        "valid `{{dir}}/` token should stay anchored: {require}"
+    );
+
+    let err = load_with_nested(
+        r#"version: 1
+rules:
+  - id: per-dir
+    kind: for_each_dir
+    select: "sub"
+    require:
+      - kind: file_exists
+        paths: "{path}/../../Cargo.toml"
+    level: error
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("escape"),
+        "parent escape after `{{path}}` must be rejected: {err}"
+    );
+}
+
+#[test]
 fn nested_require_unconfinable_kind_is_rejected() {
     let err = load_with_nested(
         r#"version: 1
@@ -778,6 +868,164 @@ fn discover_recognises_alternate_config_names() {
     }
 }
 
+/// Inside a repository, discovery checks the repository's top (the nearest
+/// directory holding a `.git` directory or file) and stops: a config above
+/// it, in a directory someone else may write, never governs it.
+#[test]
+fn discover_stops_at_the_repository_top() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(".alint.yml"), "version: 1\nrules: []\n").unwrap();
+    let repo = tmp.path().join("repo");
+    let nested = repo.join("a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+    for git in ["directory", "file"] {
+        if git == "directory" {
+            std::fs::create_dir(repo.join(".git")).unwrap();
+        } else {
+            std::fs::remove_dir(repo.join(".git")).unwrap();
+            std::fs::write(repo.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+        }
+        assert_eq!(discover(&nested), None, ".git {git}");
+        assert_eq!(discover(&repo), None, ".git {git}");
+
+        // From a subdirectory, the repository's own config is found.
+        std::fs::write(repo.join(".alint.yml"), "version: 1\nrules: []\n").unwrap();
+        assert_eq!(
+            discover(&nested),
+            Some(repo.join(".alint.yml")),
+            ".git {git}"
+        );
+        std::fs::remove_file(repo.join(".alint.yml")).unwrap();
+    }
+    // A directory without `.git` (a vendored package) is no repository top.
+    let vendored = repo.join("node_modules/pkg");
+    std::fs::create_dir_all(&vendored).unwrap();
+    std::fs::write(repo.join(".alint.yml"), "version: 1\nrules: []\n").unwrap();
+    assert_eq!(discover(&vendored), Some(repo.join(".alint.yml")));
+}
+
+/// Outside every repository, discovery climbs as before but skips a config
+/// file another user owns in a directory above the start (here through the
+/// ownership seam), listing it; one the current user owns is found, and so is
+/// any where no owner is read (Windows). A config in the start directory
+/// itself is used whoever owns it.
+#[test]
+fn discover_outside_a_repository_skips_another_users_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    if alint_core::git::repository_top(tmp.path()).is_some() {
+        eprintln!("skipped: the temporary directory is inside a repository");
+        return;
+    }
+    let shared = tmp.path().join(".alint.yml");
+    std::fs::write(&shared, "version: 1\nrules: []\n").unwrap();
+    let mine = tmp.path().join("work");
+    let nested = mine.join("a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+    let foreign = |path: &Path| Some(path != shared.as_path() && path != mine.join("alint.yml"));
+
+    let found = discover_config_with(&nested, &foreign);
+    assert_eq!(found.skipped, std::slice::from_ref(&shared));
+    assert!(
+        found
+            .path
+            .as_deref()
+            .is_none_or(|path| !path.starts_with(tmp.path())),
+        "{found:?}"
+    );
+
+    // The nearer config the user owns wins; the skipped one is a sibling name.
+    std::fs::write(mine.join("alint.yml"), "version: 1\nrules: []\n").unwrap();
+    std::fs::write(mine.join("alint.yaml"), "version: 1\nrules: []\n").unwrap();
+    let found = discover_config_with(&nested, &foreign);
+    assert_eq!(found.path, Some(mine.join("alint.yaml")));
+    assert_eq!(found.skipped, [mine.join("alint.yml")]);
+
+    // In the start directory, another user's config is used: the run names
+    // that directory (root in a container, on a directory the host's user
+    // owns). From below, the same file is skipped.
+    let found = discover_config_with(&mine, &foreign);
+    assert_eq!(found.path, Some(mine.join("alint.yml")));
+    assert_eq!(found.skipped, Vec::<PathBuf>::new());
+    let found = discover_config_with(tmp.path(), &|_| Some(false));
+    assert_eq!(found.path, Some(shared.clone()));
+
+    // No owner read (Windows): nothing is skipped.
+    let found = discover_config_with(&nested, &|_| None);
+    assert_eq!(found.path, Some(mine.join("alint.yml")));
+    assert_eq!(found.skipped, Vec::<PathBuf>::new());
+
+    // The real check: the user's own file is found.
+    let found = discover_config(&nested);
+    assert_eq!(found.path, Some(mine.join("alint.yml")));
+    assert_eq!(found.skipped, Vec::<PathBuf>::new());
+
+    // Inside a repository, no file is skipped: the repository is the user's
+    // to vouch for, as before. Here the user owns `.git` and the directories,
+    // and another user the config files.
+    std::fs::create_dir(mine.join(".git")).unwrap();
+    let configs_foreign = |path: &Path| {
+        Some(
+            path.extension()
+                .is_none_or(|ext| ext != "yml" && ext != "yaml"),
+        )
+    };
+    let found = discover_config_with(&nested, &configs_foreign);
+    assert_eq!(found.path, Some(mine.join("alint.yml")));
+    assert_eq!(found.skipped, Vec::<PathBuf>::new());
+}
+
+/// A `.git` another user owns (an empty file planted in a shared directory is
+/// enough), or one in a directory another user owns, makes no repository top:
+/// discovery goes on climbing and skips another user's config above the start,
+/// as outside every repository.
+#[test]
+fn discover_takes_no_repository_top_from_another_users_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    if alint_core::git::repository_top(tmp.path()).is_some() {
+        eprintln!("skipped: the temporary directory is inside a repository");
+        return;
+    }
+    let shared = tmp.path().join(".alint.yml");
+    std::fs::write(&shared, "version: 1\nrules: []\n").unwrap();
+    let planted = tmp.path().join(".git");
+    std::fs::write(&planted, "").unwrap();
+    let nested = tmp.path().join("work/a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+    let outside = |found: &Discovery| {
+        found
+            .path
+            .as_deref()
+            .is_none_or(|path| !path.starts_with(tmp.path()))
+    };
+
+    // Another user owns the config and the `.git` beside it.
+    let foreign = |path: &Path| Some(path != shared.as_path() && path != planted.as_path());
+    let found = discover_config_with(&nested, &foreign);
+    assert_eq!(found.skipped, std::slice::from_ref(&shared));
+    assert!(outside(&found), "{found:?}");
+
+    // The user's own `.git`, in a directory another user owns.
+    let foreign_directory = |path: &Path| Some(path != shared.as_path() && path != tmp.path());
+    let found = discover_config_with(&nested, &foreign_directory);
+    assert_eq!(found.skipped, std::slice::from_ref(&shared));
+    assert!(outside(&found), "{found:?}");
+
+    // As a directory too.
+    std::fs::remove_file(&planted).unwrap();
+    std::fs::create_dir(&planted).unwrap();
+    let found = discover_config_with(&nested, &foreign);
+    assert_eq!(found.skipped, std::slice::from_ref(&shared));
+
+    // The positive control: the user's own `.git` in the user's own directory
+    // is the top, and its config is used whoever owns that file.
+    let found = discover_config_with(&nested, &|path: &Path| Some(path != shared.as_path()));
+    assert_eq!(found.path, Some(shared.clone()));
+    assert_eq!(found.skipped, Vec::<PathBuf>::new());
+    // No owner read (Windows): any `.git` is the top.
+    let found = discover_config_with(&nested, &|_| None);
+    assert_eq!(found.path, Some(shared.clone()));
+}
+
 #[test]
 fn extends_diamond_inheritance_resolves_without_duplicate_rules() {
     // Diamond shape: root extends B + C, both extend D.
@@ -827,8 +1075,8 @@ fn parse_rejects_a_yaml_flow_bomb_without_hanging() {
 
 #[test]
 fn extends_promoting_file_remove_to_safe_is_rejected() {
-    use yaml_serde::Mapping;
-    let parse_rule = |y: &str| -> Mapping { yaml_serde::from_str(y).unwrap() };
+    use ayaml::Mapping;
+    let parse_rule = |y: &str| -> Mapping { alint_core::yaml::from_str(y).unwrap() };
 
     // An INHERITED rule promoting `file_remove` to Safe is refused (5.5: an
     // inherited fixer may be demoted, never promoted -- an extended ruleset must
@@ -876,4 +1124,285 @@ fn extends_promoting_file_remove_to_safe_is_rejected() {
          fix: { file_remove: { applicability: safe } }",
     );
     assert!(crate::reject_fix_promotion_in(std::slice::from_ref(&nested), "./base.yml").is_err());
+}
+
+#[test]
+fn an_inherited_applicability_that_is_not_a_tier_name_is_refused_and_stripped() {
+    use ayaml::Mapping;
+    let parse_rule = |y: &str| -> Mapping { alint_core::yaml::from_str(y).unwrap() };
+    // serde writes a variant as a one-entry mapping or a tag; a gate that
+    // compares strings only would let `{safe: ~}` through as a promotion.
+    for written in ["{safe: ~}", "{SAFE: null}", "!safe ~", "[safe]", "1"] {
+        for rule in [
+            format!(
+                "id: no-bak\nkind: file_absent\npaths: '**/*.bak'\nlevel: error\n\
+                 fix: {{ file_remove: {{ applicability: {written} }} }}"
+            ),
+            format!(
+                "id: parent\nkind: for_each_dir\nselect: '*'\nlevel: error\n\
+                 require:\n  - kind: file_absent\n    paths: '**/*.bak'\n    \
+                 fix: {{ file_remove: {{ applicability: {written} }} }}"
+            ),
+        ] {
+            let mut rule = parse_rule(&rule);
+            let error = crate::reject_fix_promotion_in(std::slice::from_ref(&rule), "./base.yml")
+                .expect_err(written)
+                .to_string();
+            assert!(error.contains("is not a tier name"), "{written}: {error}");
+            crate::strip_fix_promotions_in_rule(&mut rule);
+            assert!(
+                crate::reject_fix_promotion_in(std::slice::from_ref(&rule), "./base.yml").is_ok(),
+                "{written}: not stripped"
+            );
+        }
+    }
+    // A null is no value: the op's default tier.
+    let null = parse_rule(
+        "id: no-bak\nkind: file_absent\npaths: '**/*.bak'\nlevel: error\n\
+         fix: { file_remove: { applicability: ~ } }",
+    );
+    assert!(crate::reject_fix_promotion_in(std::slice::from_ref(&null), "./base.yml").is_ok());
+}
+
+#[test]
+fn a_template_placeholder_anywhere_in_an_applicability_is_refused() {
+    let template: ayaml::Mapping = alint_core::yaml::from_str(
+        "id: t\nkind: file_absent\npaths: '**/*.bak'\n\
+         fix: { file_remove: { applicability: { '{{vars.tier}}': ~ } } }",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::find_template_placeholder_in_guarded_field(&template).as_deref(),
+        Some("fix.file_remove.applicability")
+    );
+}
+
+/// Every field of a nested config's rules named the config by its whole path
+/// (its field-source marker). It names it by an index among the root's field
+/// sources now, the same size at any depth, which resolves to the path.
+#[test]
+fn a_nested_rule_marker_does_not_grow_with_its_path() {
+    let deep = deep_dir();
+    let marker_at = |dir: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_cfg = tmp.path().join(".alint.yml");
+        std::fs::write(&root_cfg, "version: 1\nnested_configs: true\nrules: []\n").unwrap();
+        let nested = tmp.path().join(dir);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join(".alint.yml"),
+            "version: 1\nrules:\n  - {id: r, kind: file_exists, paths: x, level: error, \
+             message: m}\n",
+        )
+        .unwrap();
+        let root = RawConfig {
+            version: Some(1),
+            ..RawConfig::default()
+        };
+        let opts = LoadOptions::with_catalog(test_catalog());
+        let mut names = vec!["an extends: entry".to_string()];
+        let env_values = Vec::new();
+        let (rules, _, _) = nested::discover_nested(
+            tmp.path(),
+            &root_cfg.canonicalize().unwrap(),
+            &root,
+            &opts,
+            RunningVersion::current(),
+            &mut names,
+            &env_values,
+        )
+        .unwrap();
+        let source = format!("{dir}/.alint.yml");
+        assert_eq!(names, ["an extends: entry".to_string(), source.clone()]);
+        // It still names the config's path once resolved.
+        let mut resolved = rules[0].clone();
+        crate::trust::name_field_sources(&mut resolved, &names);
+        assert_eq!(
+            configured_field_source(&resolved, "paths"),
+            Some(source.as_str())
+        );
+        let marker = rules[0][FIELD_SOURCES_MARKER].as_mapping().unwrap();
+        template_budget::size_of_mapping(marker)
+    };
+    assert_eq!(marker_at("a"), marker_at(&deep));
+}
+
+#[test]
+fn nested_rejects_empty_and_exclude_only_paths_top_level_and_in_require() {
+    for bad_paths in [
+        "[]",
+        "[\"!dummy\"]",
+        "\"!dummy\"",
+        "{ exclude: [\"dummy\"] }",
+        "{ include: [], exclude: [\"dummy\"] }",
+    ] {
+        let top = format!(
+            "version: 1\nrules:\n  - id: bad\n    kind: no_zero_width_chars\n    paths: {bad_paths}\n    level: error\n"
+        );
+        let err = load_with_nested(&top).unwrap_err();
+        assert!(
+            err.contains("at least one non-negated pattern"),
+            "top-level {bad_paths} must fail closed: {err}"
+        );
+
+        let req = format!(
+            "version: 1\nrules:\n  - id: bad-req\n    kind: for_each_dir\n    select: \"sub\"\n    level: error\n    require:\n      - kind: no_zero_width_chars\n        paths: {bad_paths}\n"
+        );
+        let err_req = load_with_nested(&req).unwrap_err();
+        assert!(
+            err_req.contains("at least one non-negated pattern"),
+            "require {bad_paths} must fail closed: {err_req}"
+        );
+    }
+}
+
+#[test]
+fn nested_rejects_env_interpolation_and_env_when_oracles() {
+    #[derive(Debug)]
+    struct SecretEnv;
+    impl crate::EnvironmentProvider for SecretEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            (name == "SECRET").then(|| "super-secret-token".to_string())
+        }
+    }
+
+    let load_nested_case = |root_yaml: &str, nested_yaml: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_cfg = tmp.path().join(".alint.yml");
+        std::fs::write(&root_cfg, root_yaml).unwrap();
+        let pkg = tmp.path().join("packages/evil");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join(".alint.yml"), nested_yaml).unwrap();
+        let mut opts = LoadOptions::with_catalog(test_catalog());
+        opts.environment = std::sync::Arc::new(SecretEnv);
+        load_with(&root_cfg, &opts).map_err(|e| e.to_string())
+    };
+
+    // 1. Direct {{env.SECRET}} interpolation in nested config.
+    let err = load_nested_case(
+        "version: 1\nnested_configs: true\nrules: []\n",
+        "version: 1\nrules:\n  - id: r\n    kind: file_exists\n    paths: \"{{env.SECRET}}\"\n    level: error\n",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("environment interpolation") && !err.contains("super-secret-token"),
+        "expected env interpolation refusal without secret leak: {err}"
+    );
+
+    // 2. Direct `when: env.SECRET ...`
+    let err = load_nested_case(
+        "version: 1\nnested_configs: true\nrules: []\n",
+        "version: 1\nrules:\n  - id: r\n    kind: file_exists\n    paths: a.txt\n    when: 'env.SECRET != null'\n    level: error\n",
+    )
+    .unwrap_err();
+    assert!(err.contains("env.SECRET"), "unexpected error: {err}");
+
+    // 3. `when_iter: env.SECRET ...`
+    let err = load_nested_case(
+        "version: 1\nnested_configs: true\nrules: []\n",
+        "version: 1\nrules:\n  - id: r\n    kind: for_each_dir\n    select: '*'\n    when_iter: 'env.SECRET != null'\n    require:\n      - kind: file_exists\n        paths: '{path}/a.txt'\n    level: error\n",
+    )
+    .unwrap_err();
+    assert!(err.contains("env.SECRET"), "unexpected error: {err}");
+
+    // 4. `when: vars.root_secret ...` where root interpolated `root_secret` from env.
+    let err = load_nested_case(
+        "version: 1\nnested_configs: true\nvars:\n  root_secret: '{{env.SECRET}}'\nrules: []\n",
+        "version: 1\nrules:\n  - id: r\n    kind: file_exists\n    paths: a.txt\n    when: 'vars.root_secret == \"x\"'\n    level: error\n",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("vars.root_secret") && !err.contains("super-secret-token"),
+        "unexpected error: {err}"
+    );
+
+    // 5. Template-assembled `when: "{{vars.cond}}"` from root template filled by nested config.
+    let err = load_nested_case(
+        "version: 1\nnested_configs: true\ntemplates:\n  - id: t\n    kind: file_exists\n    paths: a.txt\n    when: '{{vars.cond}}'\n    level: error\nrules: []\n",
+        "version: 1\nrules:\n  - id: r\n    extends_template: t\n    vars:\n      cond: 'env.SECRET != null'\n",
+    )
+    .unwrap_err();
+    assert!(err.contains("env.SECRET"), "unexpected error: {err}");
+}
+
+#[test]
+fn nested_require_confines_key_parity_reference_and_scope_filter_manifest_source() {
+    let cfg = load_with_nested(
+        r#"version: 1
+rules:
+  - id: per-dir-parity
+    kind: for_each_dir
+    select: "sub"
+    level: error
+    require:
+      - kind: key_parity
+        reference: ".env"
+        peers: "{path}/empty.env"
+      - kind: file_content_forbidden
+        paths: "{path}/a.txt"
+        pattern: "TODO"
+        scope_filter:
+          include_manifest_paths:
+            source: "Cargo.toml"
+            extract: { toml: "$.workspace.members[*]" }
+"#,
+    )
+    .unwrap();
+    let require = format!("{:?}", cfg.rules[0].extra.get("require"));
+    assert!(
+        require.contains("packages/foo/.env"),
+        "key_parity.reference must be re-rooted under nested prefix: {require}"
+    );
+    assert!(
+        require.contains("packages/foo/Cargo.toml"),
+        "require scope_filter manifest source must be re-rooted under nested prefix: {require}"
+    );
+
+    let bad = load_with_nested(
+        r#"version: 1
+rules:
+  - id: escape-manifest
+    kind: for_each_dir
+    select: "sub"
+    level: error
+    require:
+      - kind: file_content_forbidden
+        paths: "{path}/a.txt"
+        pattern: "TODO"
+        scope_filter:
+          include_manifest_paths:
+            source: "../Cargo.toml"
+            extract: { toml: "$.workspace.members[*]" }
+"#,
+    )
+    .unwrap_err();
+    assert!(bad.contains("escape"), "unexpected error: {bad}");
+}
+
+#[test]
+fn scope_glob_rejects_escapes_even_with_empty_prefix_and_escapes_metachar_dirs() {
+    assert!(nested::scope_glob("/etc/passwd", "").is_err());
+    assert!(nested::scope_glob("../outside/**", "").is_err());
+    assert!(nested::scope_glob(r"C:\Windows\win.ini", "").is_err());
+
+    // Glob metacharacters in subdirectory names (Next.js `app/[id]/.alint.yml`)
+    // must be escaped so `[id]` does not match sibling `app/i/`.
+    let tmp = tempfile::tempdir().unwrap();
+    let root_cfg = tmp.path().join(".alint.yml");
+    std::fs::write(&root_cfg, "version: 1\nnested_configs: true\nrules: []\n").unwrap();
+    let dir = tmp.path().join("app/[id]");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: id-txt\n    kind: file_absent\n    paths: '*.txt'\n    level: error\n",
+    )
+    .unwrap();
+    let cfg = load(&root_cfg).unwrap();
+    let scope = alint_core::Scope::from_spec(&cfg.rules[0]).unwrap();
+    let idx = alint_core::FileIndex::from_entries(vec![]);
+    assert!(scope.matches(Path::new("app/[id]/bad.txt"), &idx));
+    assert!(
+        !scope.matches(Path::new("app/i/bad.txt"), &idx),
+        "bracket metacharacter in nested dir must not match sibling app/i/"
+    );
 }

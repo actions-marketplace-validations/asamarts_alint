@@ -27,7 +27,7 @@ fn collect_changed_without_base_unions_staged_unstaged_and_untracked() {
     std::fs::write(root.join("staged.txt"), "old\n").unwrap();
     std::fs::write(root.join("unstaged.txt"), "old\n").unwrap();
     let run = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -75,7 +75,7 @@ fn collect_changed_without_base_drains_a_staged_list_larger_than_a_pipe() {
         std::fs::write(dir.join(&name), "x\n").unwrap();
         expected.insert(Path::new("a-directory-name-long-enough-to-grow-each-path").join(name));
     }
-    let status = Command::new("git")
+    let status = crate::git::test_git()
         .arg("-C")
         .arg(root)
         .args(["add", "-A"])
@@ -87,6 +87,263 @@ fn collect_changed_without_base_drains_a_staged_list_larger_than_a_pipe() {
 
     let changed = collect_changed_paths(root, None).expect("changed paths");
     assert_eq!(changed, expected);
+}
+
+#[test]
+fn every_changed_set_lists_a_rename_under_both_paths_and_none_as_an_addition() {
+    let repo = make_repo_with_commits(&["init"]);
+    let root = repo.path();
+    let run = |args: &[&str]| {
+        let output = crate::git::test_git()
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    std::fs::write(root.join("before.txt"), "the same contents\n").unwrap();
+    run(&["add", "before.txt"]);
+    run(&["commit", "-m", "add before.txt"]);
+    run(&["branch", "base"]);
+    run(&["mv", "before.txt", "after.txt"]);
+    let both = HashSet::from([PathBuf::from("before.txt"), PathBuf::from("after.txt")]);
+    assert_eq!(
+        collect_changed_paths(root, None),
+        Some(both.clone()),
+        "staged"
+    );
+
+    run(&["commit", "-m", "rename"]);
+    assert_eq!(
+        collect_changed_paths(root, Some("base")),
+        Some(both.clone())
+    );
+    assert_eq!(collect_changed_paths_checked(root, "base"), Ok(Some(both)));
+    // A file moved is not a file added: `changeset_requires_path` must not
+    // take a moved changelog entry for a new one.
+    assert_eq!(
+        collect_changed_paths_filtered(root, "base", "A"),
+        Ok(Some(HashSet::new()))
+    );
+}
+
+/// A rename or copy record of `git diff --raw -z` holds two paths after its
+/// status. alint's own diffs pass `--no-renames`, so Git lists a rename as a
+/// removal and an addition, but a record of two paths still reads as one:
+/// both paths are changed, both marked for a submodule, and the record after
+/// it parses, also when the new path starts with `:` as a record does. The
+/// records here are Git's own, renames detected, staged and over a range.
+#[test]
+fn a_rename_record_adds_both_its_paths_and_the_next_record_still_parses() {
+    let source = make_repo_with_commits(&["submodule"]);
+    let repo = make_repo_with_commits(&["init"]);
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let output = crate::git::test_git()
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        source.path().to_str().unwrap(),
+        "sub",
+    ]);
+    std::fs::write(root.join("old.txt"), "the same contents\n").unwrap();
+    std::fs::write(root.join("gone.txt"), "gone\n").unwrap();
+    std::fs::write(root.join("z.txt"), "z\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base"]);
+    git(&["branch", "base"]);
+    // Windows allows no `:` in a file name.
+    let new = if cfg!(windows) { "new.txt" } else { ":new.txt" };
+    git(&["mv", "sub", "moved"]);
+    git(&["mv", "old.txt", new]);
+    git(&["rm", "-q", "gone.txt"]);
+    std::fs::write(root.join("z.txt"), "zz\n").unwrap();
+    git(&["add", "-A"]);
+
+    let paths: HashSet<PathBuf> = [
+        ".gitmodules",
+        "sub",
+        "moved",
+        "old.txt",
+        new,
+        "gone.txt",
+        "z.txt",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    let directories = HashSet::from([PathBuf::from("sub"), PathBuf::from("moved")]);
+    let read = |stdout: &[u8]| {
+        let mut set = ChangedSet::default();
+        set.add_raw_diff(stdout);
+        (set.paths, set.directories)
+    };
+    let staged = git(&["diff", "--cached", "--raw", "-M", "--relative", "-z"]);
+    assert_eq!(staged.windows(5).filter(|w| w == b" R100").count(), 2);
+    assert_eq!(read(&staged), (paths.clone(), directories.clone()));
+    // And as alint reads the change itself.
+    let set = collect_changed_set(root, None).expect("changed set");
+    assert_eq!(
+        (set.paths, set.directories),
+        (paths.clone(), directories.clone())
+    );
+
+    git(&["commit", "-qm", "rename"]);
+    let range = git(&["diff", "--raw", "-M", "--relative", "-z", "base...HEAD"]);
+    assert_eq!(range.windows(5).filter(|w| w == b" R100").count(), 2);
+    assert_eq!(read(&range), (paths.clone(), directories.clone()));
+    let set = collect_changed_set(root, Some("base")).expect("changed set");
+    assert_eq!((set.paths, set.directories), (paths, directories));
+}
+
+/// The working tree's set tells a submodule's commit move apart without a
+/// `git status` inside it: `diff-files --ignore-submodules=none` would walk
+/// every checked-out submodule's work tree on every `--changed` run, for edits
+/// `ls-files --modified` never lists. The set is read in a child test process,
+/// so `GIT_TRACE` reaches the Git commands it starts; Git started with `none`
+/// in the same repository shows that the edit there makes it run one.
+#[test]
+fn the_working_tree_set_runs_no_status_inside_a_dirty_submodule() {
+    const ROOT_ENV: &str = "ALINT_TEST_DIRTY_SUBMODULE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT_ENV) {
+        collect_changed_set(Path::new(&root), None).expect("changed set");
+        return;
+    }
+    let source = make_repo_with_commits(&["submodule"]);
+    let repo = make_repo_with_commits(&["init"]);
+    let root = repo.path();
+    let git = |args: &[&str], trace: Option<&Path>| {
+        let mut command = crate::git::test_git();
+        command.arg("-C").arg(root).args(args);
+        if let Some(trace) = trace {
+            command.env("GIT_TRACE", trace);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.path().to_str().unwrap(),
+            "sub",
+        ],
+        None,
+    );
+    git(&["commit", "-qm", "sub"], None);
+    std::fs::write(root.join("sub").join("edited.txt"), "edited\n").unwrap();
+    let traces = tempfile::tempdir().unwrap();
+    let starts_status = |trace: &Path| {
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(trace.contains("diff-files"), "{trace}");
+        trace
+            .lines()
+            .any(|line| line.split_whitespace().any(|word| word == "status"))
+    };
+
+    let control = traces.path().join("none.txt");
+    git(
+        &["diff-files", "--raw", "--ignore-submodules=none", "-z"],
+        Some(&control),
+    );
+    assert!(starts_status(&control), "`none` must start a status here");
+
+    let trace = traces.path().join("set.txt");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "git::tests::the_working_tree_set_runs_no_status_inside_a_dirty_submodule",
+            "--nocapture",
+        ])
+        .env(ROOT_ENV, root)
+        .env("GIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !starts_status(&trace),
+        "{}",
+        std::fs::read_to_string(&trace).unwrap()
+    );
+}
+
+/// The added set detects renames, and no copies, whatever the repository's
+/// `diff.renames` says: with `false` a moved changelog entry would count as a
+/// new one, and with `copies` a new file copied from a modified one would be
+/// listed as a copy and not count as added.
+#[test]
+fn the_added_set_detects_renames_and_no_copies_whatever_diff_renames_says() {
+    for setting in ["false", "copies"] {
+        let repo = make_repo_with_commits(&["init"]);
+        let root = repo.path();
+        let run = |args: &[&str]| {
+            let output = crate::git::test_git()
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["config", "diff.renames", setting]);
+        std::fs::create_dir(root.join("changes")).unwrap();
+        std::fs::write(
+            root.join("changes").join("one.md"),
+            "one\ntwo\nthree\nfour\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("source.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "base"]);
+        run(&["branch", "base"]);
+        run(&["mv", "changes/one.md", "changes/two.md"]);
+        let source = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+        std::fs::write(root.join("source.txt"), source).unwrap();
+        std::fs::write(root.join("copy.txt"), source).unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "move one entry, copy a modified file"]);
+        assert_eq!(
+            collect_changed_paths_filtered(root, "base", "A"),
+            Ok(Some(HashSet::from([PathBuf::from("copy.txt")]))),
+            "diff.renames={setting}"
+        );
+    }
 }
 
 #[test]
@@ -110,7 +367,7 @@ fn head_commit_time_uses_fixed_committer_timestamp_and_detached_head() {
         Err(AnalysisTimeUnavailable::HeadUnavailable)
     );
     assert!(
-        Command::new("git")
+        crate::git::test_git()
             .args(["init", "-q"])
             .current_dir(root)
             .status()
@@ -123,7 +380,7 @@ fn head_commit_time_uses_fixed_committer_timestamp_and_detached_head() {
     );
     std::fs::write(root.join("tracked"), "x\n").unwrap();
     assert!(
-        Command::new("git")
+        crate::git::test_git()
             .args(["add", "tracked"])
             .current_dir(root)
             .status()
@@ -131,7 +388,7 @@ fn head_commit_time_uses_fixed_committer_timestamp_and_detached_head() {
             .success()
     );
     assert!(
-        Command::new("git")
+        crate::git::test_git()
             .args([
                 "-c",
                 "user.name=Test",
@@ -152,7 +409,7 @@ fn head_commit_time_uses_fixed_committer_timestamp_and_detached_head() {
         "2024-01-02".parse::<AnalysisTime>().unwrap().unix_seconds() + 3 * 3_600 + 4 * 60 + 5;
     assert_eq!(head_commit_time(root).unwrap().unix_seconds(), expected);
     assert!(
-        Command::new("git")
+        crate::git::test_git()
             .args(["checkout", "-q", "--detach", "HEAD"])
             .current_dir(root)
             .status()
@@ -189,7 +446,7 @@ fn git_queries_ignore_foreign_repository_environment() {
             &["config", "commit.gpgsign", "false"][..],
         ] {
             assert!(
-                Command::new("git")
+                crate::git::test_git()
                     .arg("-C")
                     .arg(repo.path())
                     .args(args)
@@ -200,7 +457,7 @@ fn git_queries_ignore_foreign_repository_environment() {
         }
         std::fs::write(repo.path().join("tracked.txt"), format!("{date}\n")).unwrap();
         assert!(
-            Command::new("git")
+            crate::git::test_git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["add", "tracked.txt"])
@@ -209,7 +466,7 @@ fn git_queries_ignore_foreign_repository_environment() {
                 .success()
         );
         assert!(
-            Command::new("git")
+            crate::git::test_git()
                 .arg("-C")
                 .arg(repo.path())
                 .args(["commit", "-qm", "fixed"])
@@ -255,8 +512,9 @@ fn scoped_process_environment_filters_repository_redirectors() {
         ("SAFE_VALUE".to_string(), "retained".to_string()),
     ]);
     let _guard = scoped_process_environment(root.path(), environment);
+    repository::tests::init_repository(root.path(), &[]);
 
-    let command = git_command(root.path());
+    let command = git_command(root.path()).expect("a repository to name");
     let git_dir = command
         .get_envs()
         .find(|(name, _)| *name == "GIT_DIR")
@@ -274,6 +532,53 @@ fn scoped_process_environment_filters_repository_redirectors() {
     );
 }
 
+/// A ceiling only narrows discovery: alint's own search for the repository
+/// stops below one the embedder's scoped environment sets (`alint test` keeps
+/// discovery in its sandbox with it), and it reaches Git, while the host's own
+/// is still dropped.
+#[test]
+#[cfg(unix)]
+fn a_scoped_ceiling_reaches_git_and_stops_discovery() {
+    let outer = tempfile::tempdir().unwrap();
+    let parent = outer.path().join("parent");
+    let root = parent.join("sandbox/repository");
+    std::fs::create_dir_all(&root).unwrap();
+    let init = crate::git::test_git()
+        .args(["init", "-q"])
+        .arg(outer.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    assert!(
+        collect_tracked_paths(&root).is_some(),
+        "without a ceiling, discovery reaches the outer repository"
+    );
+
+    let ceiling = parent.to_string_lossy().into_owned();
+    let environment: ProcessEnvironment = std::env::vars()
+        .filter(|(name, _)| !GIT_LOCAL_ENV_VARS.contains(&name.as_str()))
+        .chain([("GIT_CEILING_DIRECTORIES".to_string(), ceiling.clone())])
+        .collect();
+    let _guard = scoped_process_environment(&root, environment);
+    assert!(
+        git_command(&root).is_none(),
+        "no repository below the ceiling"
+    );
+    assert_eq!(collect_tracked_paths(&root), None);
+
+    repository::tests::init_repository(&root, &[]);
+    let command = git_command(&root).expect("the sandbox's repository");
+    assert_eq!(
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "GIT_CEILING_DIRECTORIES")
+            .map(|(_, value)| value),
+        Some(Some(std::ffi::OsStr::new(&ceiling)))
+    );
+}
+
 #[test]
 #[cfg(unix)]
 fn git_log_queries_disable_configured_signature_verification() {
@@ -283,7 +588,7 @@ fn git_log_queries_disable_configured_signature_verification() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let run = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -327,7 +632,7 @@ fn git_log_queries_disable_configured_signature_verification() {
              \n\
              signed\n"
     );
-    let mut hash_object = Command::new("git")
+    let mut hash_object = crate::git::test_git()
         .arg("-C")
         .arg(root)
         .args(["hash-object", "-t", "commit", "-w", "--stdin"])
@@ -384,7 +689,7 @@ fn git_history_queries_ignore_local_replace_refs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let run = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -400,7 +705,7 @@ fn git_history_queries_ignore_local_replace_refs() {
     run(&["init", "-q"]);
     std::fs::write(root.join("tracked"), "x\n").unwrap();
     run(&["add", "tracked"]);
-    let output = Command::new("git")
+    let output = crate::git::test_git()
         .arg("-C")
         .arg(root)
         .args([
@@ -433,7 +738,7 @@ fn git_history_queries_ignore_local_replace_refs() {
              \n\
              replacement\n"
     );
-    let mut hash_object = Command::new("git")
+    let mut hash_object = crate::git::test_git()
         .arg("-C")
         .arg(root)
         .args(["hash-object", "-t", "commit", "-w", "--stdin"])
@@ -657,7 +962,7 @@ fn blame_cache_uses_only_tracked_regular_default_ignore_revs_file() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let run = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -671,7 +976,7 @@ fn blame_cache_uses_only_tracked_regular_default_ignore_revs_file() {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     };
     let commit_at = |message: &str, date: &str| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args([
@@ -791,7 +1096,7 @@ fn blame_cache_pins_diff_algorithm() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let run = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -804,7 +1109,7 @@ fn blame_cache_pins_diff_algorithm() {
         );
     };
     let commit_at = |message: &str, date: &str| {
-        let output = Command::new("git")
+        let output = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args([
@@ -901,17 +1206,13 @@ fn dir_has_tracked_files_walks_prefix() {
     // match `target/foo` because no tracked path is under
     // `tar/`.
     assert!(!dir_has_tracked_files(Path::new("tar"), &set));
+    // An exact file path is not a directory containing tracked files.
+    assert!(!dir_has_tracked_files(Path::new("README.md"), &set));
+    assert!(!dir_has_tracked_files(Path::new("src/main.rs"), &set));
 }
 
 // ----- commit_messages_in_range -----------------------------
 
-/// Build a temp dir into a git repo with the given list of
-/// empty commits in order (commit N is HEAD~(len-1-N)). Returns
-/// the tempdir so the caller controls its lifetime.
-///
-/// Uses `git commit --allow-empty` so the test doesn't need to
-/// write fixture files. Disables GPG signing and sets a fixed
-/// author so the commits are deterministic.
 #[test]
 fn commit_range_rejects_dash_since_and_writes_no_file() {
     // Security regression (git arg-injection): a config-controlled
@@ -922,7 +1223,10 @@ fn commit_range_rejects_dash_since_and_writes_no_file() {
     let stem = outdir.path().join("sentinel");
     let would_write = outdir.path().join("sentinel..HEAD");
     let evil = format!("--output={}", stem.display());
-    let err = commit_messages_in_range(Path::new("."), &evil, false).unwrap_err();
+    // In a repository of its own, so the check is reached wherever the test
+    // runs (outside one, the function returns before it).
+    let repo = make_repo_with_commits(&["one", "two"]);
+    let err = commit_messages_in_range(repo.path(), &evil, false).unwrap_err();
     assert!(matches!(err, CommitRangeError::BadRange { .. }), "{err:?}");
     assert!(
         !would_write.exists(),
@@ -939,13 +1243,22 @@ fn collect_changed_paths_dash_base_writes_no_file() {
     let stem = outdir.path().join("sentinel");
     let would_write = outdir.path().join("sentinel...HEAD");
     let evil = format!("--output={}", stem.display());
-    let _ = collect_changed_paths(Path::new("."), Some(&evil));
+    // In a repository of its own: outside one, no Git runs at all.
+    let repo = make_repo_with_commits(&["one", "two"]);
+    let _ = collect_changed_paths(repo.path(), Some(&evil));
     assert!(
         !would_write.exists(),
         "git diff must not have written {would_write:?}"
     );
 }
 
+/// Build a temp dir into a git repo with the given list of
+/// empty commits in order (commit N is HEAD~(len-1-N)). Returns
+/// the tempdir so the caller controls its lifetime.
+///
+/// Uses `git commit --allow-empty` so the test doesn't need to
+/// write fixture files. Disables GPG signing and sets a fixed
+/// author so the commits are deterministic.
 fn make_repo_with_commits(subjects: &[&str]) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let init_dir = tmp.path();
@@ -955,7 +1268,7 @@ fn make_repo_with_commits(subjects: &[&str]) -> tempfile::TempDir {
         vec!["config", "user.name", "Test"],
         vec!["config", "commit.gpgsign", "false"],
     ] {
-        let out = Command::new("git")
+        let out = crate::git::test_git()
             .arg("-C")
             .arg(init_dir)
             .args(&args)
@@ -964,7 +1277,7 @@ fn make_repo_with_commits(subjects: &[&str]) -> tempfile::TempDir {
         assert!(out.status.success(), "git {args:?} failed");
     }
     for subject in subjects {
-        let out = Command::new("git")
+        let out = crate::git::test_git()
             .arg("-C")
             .arg(init_dir)
             .args(["commit", "--allow-empty", "-m", subject])
@@ -990,7 +1303,7 @@ fn head_commit_message_lossily_decodes_non_utf8() {
     let msg = dir.join("MSG");
     // Raw non-UTF-8 bytes (0xFF/0xFE are never valid UTF-8) in the subject.
     std::fs::write(&msg, b"fix: \xff\xfe non-utf8 subject\n").unwrap();
-    let out = Command::new("git")
+    let out = crate::git::test_git()
         .arg("-C")
         .arg(dir)
         .args(["commit", "--allow-empty", "-F"])
@@ -1110,7 +1423,7 @@ fn commit_range_enumerates_real_commits_oldest_first() {
     // `since` base; the range then yields the three later
     // commits, oldest first.
     let repo = make_repo_with_commits(&["root: zero", "feat: alpha", "fix: beta", "chore: gamma"]);
-    let config = Command::new("git")
+    let config = crate::git::test_git()
         .arg("-C")
         .arg(repo.path())
         .args(["config", "core.abbrev", "20"])
@@ -1118,7 +1431,7 @@ fn commit_range_enumerates_real_commits_oldest_first() {
         .unwrap();
     assert!(config.status.success());
     let root_sha = String::from_utf8(
-        Command::new("git")
+        crate::git::test_git()
             .arg("-C")
             .arg(repo.path())
             .args(["rev-parse", "HEAD~3"])
@@ -1154,7 +1467,7 @@ fn commit_range_skips_merges_by_default() {
     let repo = make_repo_with_commits(&["init commit on main"]);
     let root = repo.path();
     let run = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = crate::git::test_git()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -1213,7 +1526,7 @@ fn verify_commit_returns_false_for_unsigned_commit() {
     // unsigned; verify-commit exits non-zero → Some(false).
     let repo = make_repo_with_commits(&["init: unsigned commit"]);
     let head = String::from_utf8(
-        Command::new("git")
+        crate::git::test_git()
             .arg("-C")
             .arg(repo.path())
             .args(["rev-parse", "HEAD"])
@@ -1225,6 +1538,9 @@ fn verify_commit_returns_false_for_unsigned_commit() {
     .trim()
     .to_string();
     assert_eq!(verify_commit(repo.path(), &head), Some(false));
+    // A dash-prefixed commit argument must not be interpreted as an option
+    // (such as `--help`, which would exit 0 and falsely look like a valid signature).
+    assert_eq!(verify_commit(repo.path(), "--help"), Some(false));
 }
 
 #[test]

@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn alint() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_alint"))
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    Command::new(alint())
+    crate::hermetic::command(alint())
         .args(args)
         .current_dir(root)
         .env("NO_COLOR", "1")
@@ -383,7 +383,7 @@ fn operational_preflight_failure_uses_exit_three_without_marking_the_test_invali
         &passing_test("cannot allocate sandbox", "failure", None),
     );
     let missing_temp = root.path().join("missing-temp");
-    let output = Command::new(alint())
+    let output = crate::hermetic::command(alint())
         .args(["test", "--format", "json"])
         .current_dir(root.path())
         .env("NO_COLOR", "1")
@@ -501,4 +501,230 @@ fn explicit_symlink_directory_is_rejected_without_following_it() {
     assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["issues"][0]["code"], "symlink_path");
+}
+
+/// What a test sees does not depend on the host's Git setup: the user's
+/// global excludes file (`$XDG_CONFIG_HOME/git/ignore`) hides nothing.
+#[test]
+fn the_hosts_global_excludes_file_hides_nothing_from_a_test() {
+    let root = tempfile::tempdir().unwrap();
+    let host = tempfile::tempdir().unwrap();
+    write(host.path(), "git/ignore", "secret-*.txt\n");
+    write(
+        root.path(),
+        "alint-tests/excludes.yml",
+        "test_version: 1\nname: excludes\ngiven:\n  tree:\n    secret-1.txt: \"x\"\n  git: \
+{ init: true }\n  config: |\n    version: 1\n    rules:\n      - id: no-secret\n        kind: \
+file_absent\n        paths: \"secret-*.txt\"\n        level: error\nwhen: [check]\nexpect:\n  - \
+exit: policy_failure\n    violations:\n      - { rule: no-secret, path: secret-1.txt }\n",
+    );
+
+    let output = crate::hermetic::command(alint())
+        .args(["test"])
+        .current_dir(root.path())
+        .env("NO_COLOR", "1")
+        .env("XDG_CONFIG_HOME", host.path())
+        .env("HOME", host.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Nor does it hide a nested config: the walk that finds `nested_configs:`
+/// files reads no global excludes file either (nor a `~/.gitconfig` that
+/// names one), as the test's own walk reads none. It did, so a host whose
+/// excludes listed `.alint.yml` dropped the nested rules, and a test of them
+/// passed with no finding. `alint check` keeps honouring the file.
+#[test]
+fn the_hosts_global_excludes_file_hides_no_nested_config_from_a_test() {
+    let root = tempfile::tempdir().unwrap();
+    let host = tempfile::tempdir().unwrap();
+    write(host.path(), "git/ignore", ".alint.yml\n");
+    // A `.gitconfig` in the host's home can name an excludes file too.
+    write(host.path(), "excludes", "*.yml\n");
+    write(
+        host.path(),
+        ".gitconfig",
+        &format!(
+            "[core]\n\texcludesFile = {}\n",
+            host.path().join("excludes").display()
+        ),
+    );
+    write(
+        root.path(),
+        "alint-tests/nested.yml",
+        r#"test_version: 1
+name: nested
+given:
+  tree:
+    pkg:
+      .alint.yml: |
+        version: 1
+        rules:
+          - id: no-secret
+            kind: file_absent
+            paths: "secret-*.txt"
+            level: error
+      secret-1.txt: "x"
+  config: |
+    version: 1
+    nested_configs: true
+when: [check]
+expect:
+  - exit: policy_failure
+    violations:
+      - { rule: no-secret, path: pkg/secret-1.txt }
+"#,
+    );
+
+    for xdg_config_home in [host.path().to_path_buf(), host.path().join("no-xdg")] {
+        let output = crate::hermetic::command(alint())
+            .args(["test"])
+            .current_dir(root.path())
+            .env("NO_COLOR", "1")
+            .env("XDG_CONFIG_HOME", &xdg_config_home)
+            .env("HOME", host.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "XDG_CONFIG_HOME={}: {}{}",
+            xdg_config_home.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // `alint check` still honours the user's excludes file there, as its own
+    // walk does: the nested config it lists is not read.
+    let tree = tempfile::tempdir().unwrap();
+    write(
+        tree.path(),
+        ".alint.yml",
+        "version: 1\nnested_configs: true\n",
+    );
+    write(
+        tree.path(),
+        "pkg/.alint.yml",
+        "version: 1\nrules:\n  - id: no-secret\n    kind: file_absent\n    \
+         paths: \"secret-*.txt\"\n    level: error\n",
+    );
+    write(tree.path(), "pkg/secret-1.txt", "x");
+    let empty = tempfile::tempdir().unwrap();
+    for (home, expected) in [(host.path(), 0), (empty.path(), 1)] {
+        let output = crate::hermetic::command(alint())
+            .args(["check"])
+            .current_dir(tree.path())
+            .env("NO_COLOR", "1")
+            .env("XDG_CONFIG_HOME", home)
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "HOME={}: {}{}",
+            home.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// A policy test whose config is `version: 2` ran it with no word that
+/// version 2 is experimental, where `alint check` on the same config warns.
+/// `alint test` warns once a run, naming the first such test.
+#[test]
+fn a_version_two_config_under_test_warns_once_a_run() {
+    let root = tempfile::tempdir().unwrap();
+    let v2 = |name: &str| {
+        passing_test(name, "fast", None).replace(
+            "    version: 1\n    rules:",
+            "    version: 2\n    selectors:\n      docs: { paths: README.md }\n    rules:",
+        )
+    };
+    write(
+        root.path(),
+        "alint-tests/a.yml",
+        &passing_test("alpha", "fast", None),
+    );
+    write(root.path(), "alint-tests/b.yml", &v2("beta"));
+    write(root.path(), "alint-tests/c.yml", &v2("gamma"));
+    for args in [&["test"][..], &["test", "--format", "json"]] {
+        let output = run(root.path(), args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr,
+            "alint: warning: `version: 2` is experimental; its syntax may change before a \
+             release declares it stable, v0.25 at the earliest (alint-tests/b.yml)\n",
+            "{args:?}"
+        );
+    }
+    // A run with only version 1 configs says nothing.
+    let output = run(root.path(), &["test", "--filter", "alpha"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+}
+
+/// A policy test's config may not set `allow_out_of_root:`: the runner loads
+/// it as untrusted, which refuses the key before any `extends:` resolves, so
+/// a test cannot read a file beside the package (or the runner's own
+/// environment through `/proc/self/environ`) into its output.
+#[test]
+fn a_policy_test_config_may_not_set_allow_out_of_root() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "alint-tests/escape.yml",
+        "test_version: 1\nname: escape\ngiven:\n  tree:\n    README.md: \"ok\\n\"\n  config: |\n    \
+         version: 1\n    allow_out_of_root: true\n    rules:\n      - id: readme\n        \
+         kind: file_exists\n        paths: README.md\n        level: error\nwhen: [check]\n\
+         expect:\n  - exit: success\n    violations: []\n",
+    );
+    let output = run(root.path(), &["test", "--format", "json"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "\"configuration_error\": \".escape.inline.alint.yml: `allow_out_of_root:` lets"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn test_filter_ignores_unselected_invalid_policy_tests() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "alint-tests/good.yml",
+        &passing_test("good", "fast", None),
+    );
+    write(
+        root.path(),
+        "alint-tests/wip.yml",
+        "test_version: 99\nname: wip\n",
+    );
+    let output = run(
+        root.path(),
+        &["test", "--filter", "good", "--format", "json"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["summary"]["passed"], 1);
+    assert_eq!(report["summary"]["invalid"], 0);
 }

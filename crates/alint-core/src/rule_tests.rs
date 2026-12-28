@@ -107,15 +107,57 @@ fn sensitive_path_projection_preserves_internal_identity() {
     assert_eq!(finding.path.as_deref(), Some(path));
     assert_eq!(finding.report_path(), Some(Path::new("<redacted>")));
     assert_eq!(
+        crate::baseline::path_identity_fingerprint("rule", finding, None),
+        before,
+        "public path redaction must not change the engine's identity for the finding"
+    );
+    assert_ne!(
         crate::baseline::fingerprint("rule", finding, None),
         before,
-        "public path redaction must not change baseline identity"
+        "the baseline fingerprint leaves a hidden path out (ADR-0030 decision 1)"
     );
     assert_eq!(result.notes[0].report_path(), Some(Path::new("<redacted>")));
     assert_eq!(
         result.analysis_failures[0].report_path(),
         Some(Path::new("<redacted>"))
     );
+}
+
+#[test]
+fn a_hidden_path_stays_out_of_its_redaction_markers() {
+    // A marker that hashed a path alint hides would tell anyone who can list
+    // the repository's files which one it is.
+    let redacted = |path: &str, hidden: bool| {
+        let mut result = RuleResult::new(
+            "rule".into(),
+            Level::Error,
+            None,
+            vec![
+                Violation::new("x").with_path(Path::new(path)),
+                Violation::new("x")
+                    .with_path(Path::new(path))
+                    .as_analysis_failure(AnalysisFailureKind::Evaluation),
+            ],
+            false,
+        );
+        if hidden {
+            result.redact_sensitive_paths();
+        }
+        result.redact_sensitive();
+        result.sanitize_sensitive_metadata();
+        let finding = &result.violations[0];
+        (
+            finding.message.to_string(),
+            finding.baseline_key.clone(),
+            result.analysis_failures[0].message.to_string(),
+        )
+    };
+    assert_eq!(redacted("a/one.txt", true), redacted("b/two.txt", true));
+    // A path that is shown still tells two findings apart.
+    let [one, two] = [redacted("a/one.txt", false), redacted("b/two.txt", false)];
+    assert_ne!(one.0, two.0);
+    assert_ne!(one.1, two.1);
+    assert_ne!(one.2, two.2);
 }
 
 #[test]
@@ -174,6 +216,50 @@ fn write_atomic_refuses_a_file_the_owner_cannot_write() {
     let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o464);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_writes_through_a_symlink_and_keeps_it() {
+    // A temp+rename on the link itself would replace it with a regular file.
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&target, b"old").unwrap();
+    std::os::unix::fs::symlink("target.txt", &link).unwrap();
+    write_atomic(&link, b"new").unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+}
+
+#[test]
+fn write_atomic_writes_its_temporary_file_beside_the_target() {
+    use super::fix_io::temp_dir_for;
+    assert_eq!(temp_dir_for(Path::new("a/b.txt")), Path::new("a"));
+    assert_eq!(temp_dir_for(Path::new("b.txt")), Path::new("."));
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(temp_dir_for(&dir.path().join("x.txt")), dir.path());
+}
+
+#[test]
+fn write_atomic_lets_a_file_that_vanished_be_written() {
+    // The file existed when its metadata was read and is gone by the
+    // writability probe: nothing is left to protect.
+    let dir = tempfile::tempdir().unwrap();
+    let present = dir.path().join("present.txt");
+    std::fs::write(&present, b"x").unwrap();
+    let meta = std::fs::metadata(&present).unwrap();
+    super::fix_io::refuse_unwritable(&dir.path().join("gone.txt"), &meta).unwrap();
+}
+
+#[test]
+fn a_fixer_needs_no_existing_directory_by_default() {
+    assert!(!TierEdgeFixer(Applicability::Safe).needs_existing_directory());
 }
 
 #[test]
@@ -376,7 +462,11 @@ fn per_file_fallback_reports_a_discovered_file_that_vanished() {
         git_blame: None,
         analysis_time: None,
         process_environment: None,
+        condition_environment: None,
         trace: None,
+        structured_cache: None,
+        findings_per_rule_limit: None,
+        findings_per_rule_redacted: false,
     };
     let rule = MissingReadRule {
         scope: Scope::from_patterns(&["**".to_string()]).unwrap(),
@@ -404,7 +494,11 @@ fn context_is_git_tracked_returns_false_outside_repo() {
         git_blame: None,
         analysis_time: None,
         process_environment: None,
+        condition_environment: None,
         trace: None,
+        structured_cache: None,
+        findings_per_rule_limit: None,
+        findings_per_rule_redacted: false,
     };
     assert!(!ctx.is_git_tracked(Path::new("anything.rs")));
     assert!(!ctx.dir_has_tracked_files(Path::new("src")));
@@ -426,7 +520,11 @@ fn context_is_git_tracked_consults_set_when_present() {
         git_blame: None,
         analysis_time: None,
         process_environment: None,
+        condition_environment: None,
         trace: None,
+        structured_cache: None,
+        findings_per_rule_limit: None,
+        findings_per_rule_redacted: false,
     };
     assert!(ctx.is_git_tracked(Path::new("src/main.rs")));
     assert!(!ctx.is_git_tracked(Path::new("README.md")));
@@ -459,7 +557,23 @@ fn rule_trait_defaults_are_safe_no_ops() {
     assert!(!r.wants_analysis_time());
     assert!(!r.requires_full_index());
     assert!(r.path_scope().is_none());
+    assert!(!r.sees_path_past_walk(Path::new("README.md")));
     assert!(r.fixer().is_none());
+}
+
+#[test]
+fn fix_context_shows_a_sensitive_path_as_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = FixContext::new(dir.path(), false);
+    assert_eq!(
+        ctx.shown_path(Path::new("dir/canary.txt")),
+        "dir/canary.txt"
+    );
+    ctx.paths_sensitive = true;
+    assert_eq!(
+        ctx.shown_path(Path::new("dir/canary.txt")),
+        crate::CONFIGURATION_MASK
+    );
 }
 
 #[test]
@@ -467,17 +581,21 @@ fn check_fix_size_returns_none_when_limit_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.txt");
     std::fs::write(&f, b"hello").unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false);
     let outcome = check_fix_size(&f, Path::new("a.txt"), &ctx).unwrap();
     assert!(outcome.is_none());
+}
+
+#[test]
+fn check_fix_size_allows_a_file_exactly_at_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("edge.txt");
+    std::fs::write(&f, vec![b'x'; 64]).unwrap();
+    let ctx = |limit| FixContext::new(dir.path(), false).with_fix_size_limit(Some(limit));
+    let at = check_fix_size(&f, Path::new("edge.txt"), &ctx(64)).unwrap();
+    assert!(at.is_none(), "{at:?}");
+    let over = check_fix_size(&f, Path::new("edge.txt"), &ctx(63)).unwrap();
+    assert!(matches!(over, Some(FixOutcome::Skipped(_))), "{over:?}");
 }
 
 #[test]
@@ -485,23 +603,184 @@ fn check_fix_size_skips_over_limit_files() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("big.txt");
     std::fs::write(&f, vec![b'x'; 1024]).unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: Some(64),
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false).with_fix_size_limit(Some(64));
     let outcome = check_fix_size(&f, Path::new("big.txt"), &ctx).unwrap();
     match outcome {
         Some(FixOutcome::Skipped(reason)) => {
             assert!(reason.contains("exceeds fix_size_limit"));
             assert!(reason.contains("big.txt"));
+            // The limit can come from the environment.
+            assert!(!reason.contains("64"), "{reason}");
         }
         other => panic!("expected Skipped, got {other:?}"),
     }
+}
+
+/// A content fix's read of the file it edits is where it learns it may not
+/// edit it: a symlink into `.git` (which the walk no longer indexes, but a
+/// rule may still name) is skipped with the creators' reason, and the write
+/// backstop refuses it too, in compose mode and out.
+#[cfg(unix)]
+#[test]
+fn a_content_fix_never_edits_through_a_symlink_into_the_git_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), b"[core]\n").unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::os::unix::fs::symlink("../.git/config", root.join("src/evil.rs")).unwrap();
+    std::fs::write(root.join("src/real.rs"), b"x\n").unwrap();
+    std::os::unix::fs::symlink("real.rs", root.join("src/alias.rs")).unwrap();
+    let evil = root.join("src/evil.rs");
+    let buffer = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    // The walk does not index `evil.rs`, so it cannot vouch for it.
+    let index = crate::walker::walk(root, &crate::walker::WalkOptions::test_default()).unwrap();
+    for ctx in [
+        FixContext::new(root, false),
+        FixContext::new(root, false).with_compose(Some(&buffer)),
+        FixContext::new(root, false).with_index(Some(&index)),
+    ] {
+        match read_for_fix(&evil, Path::new("src/evil.rs"), &ctx).unwrap() {
+            ReadForFix::Skipped(FixOutcome::Skipped(reason)) => assert_eq!(
+                reason,
+                "src/evil.rs is in a Git directory; a fix never writes or reads there"
+            ),
+            other => panic!("expected the Git-directory skip, got {other:?}"),
+        }
+        let error = ctx.commit_write(&evil, b"# SPDX\n").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        // A link to an ordinary file is still edited through.
+        let alias = root.join("src/alias.rs");
+        assert!(matches!(
+            read_for_fix(&alias, Path::new("src/alias.rs"), &ctx).unwrap(),
+            ReadForFix::Bytes(_)
+        ));
+        ctx.commit_write(&alias, b"y\n").unwrap();
+    }
+    assert!(
+        buffer
+            .borrow()
+            .keys()
+            .all(|key| !key.starts_with(root.join(".git")))
+    );
+    assert_eq!(
+        std::fs::read(root.join(".git/config")).unwrap(),
+        b"[core]\n"
+    );
+    assert_eq!(std::fs::read(root.join("src/real.rs")).unwrap(), b"y\n");
+}
+
+/// A fix asks its path checks about a file the walk reached without a symlink
+/// by name alone, and about any other without resolving it unless a symlink is
+/// on the way. Resolving every file a fix edits made `alint fix` make several
+/// times the `stat`-family calls it made before.
+#[test]
+fn a_fix_resolves_no_path_without_a_symlink_on_the_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/deep")).unwrap();
+    std::fs::write(root.join("src/deep/a.rs"), b"x \n").unwrap();
+    std::fs::write(root.join(".alint.yml"), b"version: 1\n").unwrap();
+    let config = vec![root.join(".alint.yml").canonicalize().unwrap()];
+    let index = crate::walker::walk(root, &crate::walker::WalkOptions::test_default()).unwrap();
+    let file = root.join("src/deep/a.rs");
+    // (resolutions, symlink probes) of reading, then writing, the file.
+    let cost = |ctx: &FixContext<'_>| {
+        let before = crate::pathsafe::path_check_costs();
+        assert!(matches!(
+            read_for_fix(&file, Path::new("src/deep/a.rs"), ctx).unwrap(),
+            ReadForFix::Bytes(_)
+        ));
+        ctx.commit_write(&file, b"x\n").unwrap();
+        let after = crate::pathsafe::path_check_costs();
+        (
+            after.resolutions - before.resolutions,
+            after.symlink_probes - before.symlink_probes,
+        )
+    };
+    let buffer = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    for extended in [false, true] {
+        let ctx = FixContext::new(root, false)
+            .with_compose(Some(&buffer))
+            .with_extended_source(extended)
+            .with_config_files(&config);
+        assert_eq!(cost(&ctx.with_index(Some(&index))), (0, 0), "{extended}");
+        let ctx = FixContext::new(root, false)
+            .with_extended_source(extended)
+            .with_config_files(&config);
+        let (resolutions, probes) = cost(&ctx);
+        assert_eq!(resolutions, 0, "{extended}");
+        assert!(probes > 0, "{extended}");
+    }
+}
+
+/// A fix of a rule an `extends:`'d ruleset shaped never writes alint's own
+/// configuration: a name discovery accepts at any depth, anything under
+/// `.alint.d/`, a file the configuration came from, or one a symlink leads to.
+/// The user's own rules still may, and anyone may read one.
+#[cfg(unix)]
+#[test]
+fn a_fix_from_an_extended_rule_never_writes_alint_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
+    std::fs::create_dir(root.join(".alint.d")).unwrap();
+    std::fs::write(root.join(".alint.yml"), b"version: 1\n").unwrap();
+    std::fs::write(root.join("vendor/policy.yml"), b"version: 1\n").unwrap();
+    std::os::unix::fs::symlink(".alint.yml", root.join("link.yml")).unwrap();
+    std::os::unix::fs::symlink(".alint.d", root.join("dropins")).unwrap();
+    let files = [root.join("vendor/policy.yml").canonicalize().unwrap()];
+    let own = FixContext::new(root, false).with_config_files(&files);
+    let extended = FixContext::new(root, false)
+        .with_config_files(&files)
+        .with_extended_source(true);
+    for path in [
+        ".alint.yml",
+        "alint.yaml",
+        "sub/.alint.yaml",
+        ".ALINT.YML",
+        ".alint.yml.",
+        ".alint.d/housekeeping.yml",
+        ".alint.d",
+        "vendor/policy.yml",
+        "link.yml",
+        "dropins/x.yml",
+    ] {
+        assert_eq!(
+            extended.write_refusal(Path::new(path)).as_deref(),
+            Some(
+                format!(
+                    "{path} is an alint configuration file; a fix from an extended ruleset \
+                     never writes one"
+                )
+                .as_str()
+            ),
+            "{path}"
+        );
+        assert_eq!(own.write_refusal(Path::new(path)), None, "{path}");
+    }
+    for path in [
+        "README.md",
+        "vendor/other.yml",
+        ".alint/templates/x",
+        "alint.yml.bak",
+    ] {
+        assert_eq!(extended.write_refusal(Path::new(path)), None, "{path}");
+    }
+    let config = root.join(".alint.yml");
+    let error = extended.commit_write(&config, b"rules: []\n").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        read_for_fix(&config, Path::new(".alint.yml"), &extended).unwrap(),
+        ReadForFix::Skipped(FixOutcome::Skipped(_))
+    ));
+    assert!(matches!(
+        read_source_for_fix(&config, Path::new(".alint.yml"), &extended).unwrap(),
+        ReadForFix::Bytes(_)
+    ));
+    own.commit_write(&config, b"version: 1\nrules: []\n")
+        .unwrap();
+    assert_eq!(std::fs::read(&config).unwrap(), b"version: 1\nrules: []\n");
 }
 
 #[test]
@@ -509,15 +788,7 @@ fn read_for_fix_returns_bytes_when_in_limit() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.txt");
     std::fs::write(&f, b"hello").unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: Some(1 << 20),
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false).with_fix_size_limit(Some(1 << 20));
     match read_for_fix(&f, Path::new("a.txt"), &ctx).unwrap() {
         ReadForFix::Bytes(b) => assert_eq!(b, b"hello"),
         ReadForFix::Skipped(_) => panic!("expected Bytes, got Skipped"),
@@ -529,15 +800,7 @@ fn read_for_fix_returns_skipped_when_over_limit() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("big.txt");
     std::fs::write(&f, vec![b'x'; 1024]).unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: Some(64),
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false).with_fix_size_limit(Some(64));
     match read_for_fix(&f, Path::new("big.txt"), &ctx).unwrap() {
         ReadForFix::Skipped(FixOutcome::Skipped(_)) => {}
         ReadForFix::Skipped(FixOutcome::Applied(_)) => {
@@ -559,15 +822,7 @@ fn read_for_fix_refuses_a_non_regular_file() {
     let dir = tempfile::tempdir().unwrap();
     let subdir = dir.path().join("adir");
     std::fs::create_dir(&subdir).unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false);
     match read_for_fix(&subdir, Path::new("adir"), &ctx).unwrap() {
         ReadForFix::Skipped(FixOutcome::Skipped(r)) => {
             assert!(r.contains("not a regular file"), "{r}");
@@ -591,15 +846,7 @@ fn commit_write_asserts_against_a_dry_run_write() {
     // debug/tests (this test); in release the early-return makes it a safe
     // no-op instead of a silent tree mutation during the cap-confirmation pass.
     let dir = tempfile::tempdir().unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: true,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), true);
     let _ = ctx.commit_write(&dir.path().join("x"), b"nope");
 }
 
@@ -609,15 +856,7 @@ fn compose_buffer_captures_writes_and_reads_them_back() {
     let abs = dir.path().join("a.txt");
     std::fs::write(&abs, b"on disk").unwrap();
     let buf = RefCell::new(BTreeMap::new());
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: Some(&buf),
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false).with_compose(Some(&buf));
     let rel = Path::new("a.txt");
     // Compose mode: commit_write buffers; disk stays untouched.
     ctx.commit_write(&abs, b"composed").unwrap();
@@ -646,15 +885,7 @@ fn commit_write_direct_mode_writes_through_to_disk() {
     let dir = tempfile::tempdir().unwrap();
     let abs = dir.path().join("a.txt");
     std::fs::write(&abs, b"old").unwrap();
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false);
     // No compose buffer: commit_write is a direct atomic write, identical
     // to calling write_atomic.
     ctx.commit_write(&abs, b"new").unwrap();
@@ -676,15 +907,7 @@ fn compose_buffer_coalesces_symlink_and_target() {
     let link = dir.path().join("link.txt");
     symlink(&target, &link).unwrap();
     let buf = RefCell::new(BTreeMap::new());
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: Some(&buf),
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false).with_compose(Some(&buf));
     // Write through the LINK; read through the TARGET must see the write.
     ctx.commit_write(&link, b"composed").unwrap();
     match read_for_fix(&target, Path::new("real.txt"), &ctx).unwrap() {
@@ -707,15 +930,7 @@ fn compose_buffer_coalesces_through_a_symlinked_dir() {
     std::fs::write(dir.path().join("real/file.txt"), b"orig").unwrap();
     symlink(dir.path().join("real"), dir.path().join("link")).unwrap(); // link/ -> real/
     let buf = RefCell::new(BTreeMap::new());
-    let ctx = FixContext {
-        root: dir.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: Some(&buf),
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(dir.path(), false).with_compose(Some(&buf));
     // Write through the symlinked dir; read through the real dir -> hit.
     ctx.commit_write(&dir.path().join("link/file.txt"), b"composed")
         .unwrap();
@@ -734,4 +949,132 @@ fn compose_buffer_coalesces_through_a_symlinked_dir() {
         1,
         "one entry for the real underlying file"
     );
+}
+
+#[test]
+fn fix_context_new_defaults_and_setters() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = FixContext::new(dir.path(), true);
+    assert!(ctx.dry_run);
+    assert_eq!(ctx.fix_size_limit, None);
+    assert!(!ctx.allow_out_of_root && !ctx.paths_sensitive);
+    assert!(ctx.compose.is_none() && ctx.stage_ops.is_none());
+    assert!(ctx.process_environment.is_none());
+
+    let compose = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let sink = std::cell::RefCell::new(Vec::new());
+    let environment = std::collections::BTreeMap::new();
+    let ctx = FixContext::new(dir.path(), false)
+        .with_fix_size_limit(Some(7))
+        .with_allow_out_of_root(true)
+        .with_compose(Some(&compose))
+        .with_stage_ops(Some(&sink))
+        .with_process_environment(Some(&environment))
+        .with_paths_sensitive(true);
+    assert_eq!(ctx.fix_size_limit, Some(7));
+    assert!(ctx.allow_out_of_root && ctx.paths_sensitive);
+    assert!(ctx.compose.is_some() && ctx.stage_ops.is_some());
+    assert!(ctx.process_environment.is_some());
+}
+
+/// A trace sink that keeps nothing, for checking that a context holds one.
+#[derive(Debug)]
+struct DiscardTrace;
+
+impl crate::trace::TraceSink for DiscardTrace {
+    fn record_kind(&self, _stage: crate::trace::TraceStage) {}
+
+    fn record_extraction(&self, _observation: crate::trace::TraceExtractionObservation) {}
+
+    fn preview_limit(&self) -> Option<usize> {
+        None
+    }
+
+    fn evidence_sensitivity(&self, _producer_sensitive: bool) -> crate::trace::TraceSensitivity {
+        crate::trace::TraceSensitivity::Unknown
+    }
+
+    fn paths_are_sensitive(&self) -> bool {
+        false
+    }
+
+    fn record_preview(&self, _row: Result<crate::trace::TracePreviewRow>) {}
+}
+
+#[test]
+fn every_context_setter_sets_its_field() {
+    let root = Path::new("/repo");
+    let index = empty_index();
+    let registry = crate::RuleRegistry::new();
+    let facts = FactValues::default();
+    let vars = HashMap::from([("org".to_string(), "acme".to_string())]);
+    let tracked = std::collections::HashSet::from([PathBuf::from("a.rs")]);
+    let blame = crate::git::BlameCache::new(root.to_path_buf());
+    let analysis_time = crate::AnalysisTimeResolution::available(
+        crate::AnalysisTime::from_unix_seconds(86_400).unwrap(),
+        crate::AnalysisTimeSource::Explicit,
+    );
+    let environment = BTreeMap::from([("PATH".to_string(), "/bin".to_string())]);
+    let trace = DiscardTrace;
+
+    let bare = Context::new(root, &index);
+    assert_eq!(bare.root, root);
+    assert!(std::ptr::eq(bare.index, &raw const index));
+    assert!(bare.registry.is_none() && bare.facts.is_none() && bare.vars.is_none());
+    assert!(bare.git_tracked.is_none() && bare.git_blame.is_none());
+    assert!(bare.analysis_time.is_none() && bare.process_environment.is_none());
+    assert!(bare.trace.is_none());
+
+    let ctx = bare
+        .with_registry(Some(&registry))
+        .with_facts(Some(&facts))
+        .with_vars(Some(&vars))
+        .with_git_tracked(Some(&tracked))
+        .with_git_blame(Some(&blame))
+        .with_analysis_time(Some(&analysis_time))
+        .with_process_environment(Some(&environment))
+        .with_trace(Some(&trace));
+    assert!(std::ptr::eq(ctx.registry.unwrap(), &raw const registry));
+    assert!(std::ptr::eq(ctx.facts.unwrap(), &raw const facts));
+    assert!(std::ptr::eq(ctx.vars.unwrap(), &raw const vars));
+    assert!(std::ptr::eq(ctx.git_tracked.unwrap(), &raw const tracked));
+    assert!(std::ptr::eq(ctx.git_blame.unwrap(), &raw const blame));
+    assert!(std::ptr::eq(
+        ctx.analysis_time.unwrap(),
+        &raw const analysis_time
+    ));
+    assert!(std::ptr::eq(
+        ctx.process_environment.unwrap(),
+        &raw const environment
+    ));
+    assert!(ctx.trace.is_some());
+
+    // A copy keeps every part but the one changed.
+    let untraced = ctx.clone().with_trace(None);
+    assert!(untraced.trace.is_none());
+    assert!(std::ptr::eq(
+        untraced.registry.unwrap(),
+        &raw const registry
+    ));
+    assert!(std::ptr::eq(
+        untraced.process_environment.unwrap(),
+        &raw const environment
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_sets_owner_only_temp_permissions_and_preserves_existing_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.txt");
+    write_atomic(&path, b"hello").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "newly created atomic temp file uses 0o600");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    write_atomic(&path, b"updated").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+    let updated_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(updated_mode, 0o644);
 }

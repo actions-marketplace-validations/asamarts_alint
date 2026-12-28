@@ -1,7 +1,7 @@
 //! Anti-drift gate for alint's dogfood config vs the shipped bundled rulesets.
 //!
 //! alint's own `.alint.yml` hand-copies a few rules that also ship in
-//! `crates/alint-dsl/rulesets/v1/**` (same `id:`), typically to enforce them at a
+//! `crates/alint-dsl/rulesets/**` (same `id:`), typically to enforce them at a
 //! stricter `level:` on this repo. Those copies MUST keep identical *matching
 //! semantics* -- only presentation (`level`, `message`, `policy_url`, `fix`) may
 //! differ. When they drift, external users who `extends:` the bundled ruleset get
@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use yaml_serde::Value;
+use ayaml::Value;
 
 /// Fields that may legitimately differ between a dogfood copy and its bundled
 /// twin: they change how a violation is *presented* or *fixed*, not *whether* it
@@ -66,7 +66,7 @@ fn without_presentation(rule: &Value) -> Value {
     let Some(m) = rule.as_mapping() else {
         return rule.clone();
     };
-    let mut out = yaml_serde::Mapping::new();
+    let mut out = ayaml::Mapping::new();
     for (k, v) in m {
         if k.as_str().is_some_and(|key| PRESENTATION.contains(&key)) {
             continue;
@@ -84,7 +84,7 @@ fn canon(v: &Value) -> Value {
             let mut entries: Vec<(Value, Value)> =
                 m.iter().map(|(k, val)| (k.clone(), canon(val))).collect();
             entries.sort_by_key(|(k, _)| k.as_str().unwrap_or_default().to_string());
-            let mut out = yaml_serde::Mapping::new();
+            let mut out = ayaml::Mapping::new();
             for (k, val) in entries {
                 out.insert(k, val);
             }
@@ -102,7 +102,7 @@ fn rules_by_id(path: &Path) -> BTreeMap<String, Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return out;
     };
-    let Ok(doc) = yaml_serde::from_str::<Value>(&text) else {
+    let Ok(doc) = alint_core::yaml::from_str::<Value>(&text) else {
         return out;
     };
     let Some(rules) = doc.get("rules").and_then(Value::as_sequence) else {
@@ -123,7 +123,7 @@ fn dogfood_rules_match_their_bundled_twins() {
     let dogfood = rules_by_id(&root.join(".alint.yml"));
 
     let mut bundled: BTreeMap<String, Value> = BTreeMap::new();
-    for path in walk_yaml(&root.join("crates/alint-dsl/rulesets/v1")) {
+    for path in walk_yaml(&root.join("crates/alint-dsl/rulesets")) {
         for (id, rule) in rules_by_id(&path) {
             bundled.insert(id, rule);
         }
@@ -153,8 +153,8 @@ fn dogfood_rules_match_their_bundled_twins() {
             continue;
         };
         if drule != brule {
-            let d = yaml_serde::to_string(drule).unwrap_or_default();
-            let b = yaml_serde::to_string(brule).unwrap_or_default();
+            let d = ayaml::to_string(drule).unwrap_or_default();
+            let b = ayaml::to_string(brule).unwrap_or_default();
             drifts.push(format!(
                 "  rule `{id}`:\n    .alint.yml (dogfood) matching fields:\n{}\n    bundled ruleset matching fields:\n{}",
                 indent(&d),

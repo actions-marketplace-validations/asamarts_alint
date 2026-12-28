@@ -3,7 +3,11 @@
 Status: Accepted (2026-10-24). The eight decisions in "Decisions" are recorded in
 [ADR-0023](../../adr/0023-relation-ir-key-parity-and-plugin-contract-0x.md); the corrections
 review found are recorded in [ADR-0024](../../adr/0024-relation-ir-decisions-after-review.md),
-which supersedes it and which this document follows.
+which supersedes it and which this document follows. The owner's pre-release decisions are
+recorded in [ADR-0025](../../adr/0025-v021-pre-release-decisions.md), which partly supersedes
+ADR-0024 decision 4; where this document disagrees with ADR-0025, the ADR applies.
+[ADR-0027](../../adr/0027-plugin-contract-0-1-stays-a-draft.md) keeps contract 0.1 a draft in
+v0.21.
 Decisions it builds on: [ADR-0019](../../adr/0019-general-linter-program-and-plugin-architecture.md)
 (DEC-2, DEC-5, DEC-7, DEC-8, DEC-10, DEC-13, DEC-14). Questions it decides: Q4, Q10, and Q13;
 the port's results feed Q8, which is decided per kind later.
@@ -101,7 +105,10 @@ Checked against the code at `6a75eb4d1` and rechecked at `fb9820f5e` (2026-10-24
   no existing scenario exercises section 9.1's relation coalescing.
 - **Plugin groundwork.** `witforge` (`asamarts/witforge`, private) has its subset checker and
   wire lockfile (`6ce6076`, 2026-10-24). Its Rust and protobuf emitters, slice P0, are not
-  written. The contract subset forbids recursive types (`plugin-architecture.md` section 3.2).
+  written. (That was the starting point on 2026-10-24. witforge has since gone public and
+  published 0.1.0 and 0.1.1 with its Rust, protobuf, and glue emitters, and default CI checks
+  the contract against the pinned release: [`witforge-adoption.md`](witforge-adoption.md).)
+  The contract subset forbids recursive types (`plugin-architecture.md` section 3.2).
   Every runtime path calls `builtin_registry()` directly (check, fix and validate-config, the
   LSP, `alint test`'s runner, `rules`, `init`, `suggest`, and `export-agents-md`), `RuleBuilder` is a function
   pointer, `Format` is a closed enum, and `ExtractSpec` has one field per format
@@ -172,8 +179,13 @@ are the authoritative, non-IR implementation), so they cannot.
   - `direction` (`both`, `missing` or `extra`; default `both`);
   - `plurals` (`exact` or `cldr`; default `exact`);
   - `strip_root` (default `false`): when every compared file has exactly one top-level key, as
-    Rails locale files do (`en:`, `fr:`), compare below it;
-  - `ignore_keys` (key-path globs: `*` within a segment, `**` across segments).
+    Rails locale files do (`en:`, `fr:`), compare below it (JSON, YAML, and TOML only; a file
+    whose root is not one object is an analysis failure, corrected 2026-10-30);
+  - `ignore_keys` (key-path globs: `*` within a segment, `**` across segments; for dotenv,
+    properties, and `.resx`, a glob over the key as written, per ADR-0025 decision 1);
+  - `allow_missing_peers` (default `false`): an absent literal peer, or a `peers` glob that
+    matches nothing, becomes an informational note instead of an analysis failure (ADR-0025
+    decision 2).
 - **Formats (V21-3):**
   - The five row formats: JSON, YAML, dotenv, INI, and Java properties.
   - TOML, through a new lossless row adapter on `toml_edit`. `[nav] home = ...` and
@@ -193,7 +205,9 @@ are the authoritative, non-IR implementation), so they cannot.
   reference documents the two dialects. The extension picks the format, except for `.xml`:
   generic XML has no key model, so an `.xml` reference needs `format: android-strings`. HCL and
   any other format are rejected at config load. Files are compared only within one key model,
-  and a mismatch is a config error: the tree formats (JSON, YAML, TOML) together, the flat
+  and a mismatch is refused: a config error when the configuration shows it (an explicit
+  `format` against the reference's extension, or a literal peer), otherwise an analysis failure
+  on the peer whose extension reveals it (wording corrected 2026-10-29, W1): the tree formats (JSON, YAML, TOML) together, the flat
   formats (dotenv, properties, whose keys are single segments) together, and INI (`[section,
   key]`) and each XML dialect on their own. Both XML dialects parse through the existing guarded
   XML path (the `roxmltree` 0.20 pin and its depth pre-scan).
@@ -203,7 +217,10 @@ are the authoritative, non-IR implementation), so they cannot.
   baseline keys use one rendering: segments joined by `.`, indices as `[n]`, and bracket notation
   (`nav['a.b']`) for a segment that is empty or contains `.`, `[`, `]`, or a quote, with `\`
   and `'` escaped inside the brackets, so distinct keys never render alike. Properties keys are
-  single segments.
+  single segments. (Corrected by [ADR-0025](../../adr/0025-v021-pre-release-decisions.md),
+  2026-10-30: the comparison keeps this rendering, but findings, baseline keys, and
+  `ignore_keys` show a dotenv, properties, or `.resx` key as written, and path patterns match
+  segment by segment.)
   YAML aliases and merge keys (`<<: *defaults`) are an analysis failure in a compared file:
   rows do not expand them, and comparing unexpanded keys would report false drift. With
   `plurals: cldr`, a CLDR plural group counts as one key:
@@ -222,8 +239,9 @@ are the authoritative, non-IR implementation), so they cannot.
 - **Failures:**
   - A missing reference file is a finding that always counts as error (DEC-2).
   - A reference or a peer that fails to parse is an analysis failure for that file.
-  - A `peers` glob that matches no file is an error-level finding: a misconfiguration, never a
-    pass.
+  - A `peers` glob that matches no file, or a literal peer that is absent, is an analysis
+    failure: a misconfiguration, never a pass. With `allow_missing_peers: true` it is an
+    informational note (ADR-0025 decision 2; corrected 2026-10-30).
   - Duplicate keys within one file are not parity violations; they are the concern of the planned
     B1 `no_duplicate_keys` kind. Rows keep them, and parity compares distinct key paths.
   - The `reference`, and any `peers` entry without glob characters, is a literal path read from
@@ -236,7 +254,9 @@ are the authoritative, non-IR implementation), so they cannot.
   full index. The scope is the rule's whole context, so this does not narrow what it compares
   (section 9.1). Constitution invariant 2 forbids narrowing a full-index rule's evaluation; this
   only decides whether the rule runs. R3 tests that the scope covers both the reference and the
-  peers, that a peer-only edit runs the rule, and that an unrelated edit skips it.
+  peers, that a peer-only edit runs the rule, and that an unrelated edit skips it. A rule with a
+  literal peer (such as `.env`) runs on every `--changed` run instead: git cannot report an edit
+  to a gitignored file, so its scope matches everything (corrected 2026-10-30).
 - **Fixes:** none in v0.21. ADR-0017 classifies key insertion as a Suggestion, and stub insertion
   waits for the generic edit plan.
 - **Baseline key:** sorted identity fields (peer path, key path, direction), per DEC-5.
@@ -312,7 +332,9 @@ are the authoritative, non-IR implementation), so they cannot.
   `Runner::with_registry`. `Engine::new` already accepts any `RuleRegistry`.
 - **WIT draft:** `alint:plugin@0.1.0` is committed as a design artifact, with an `adapter` and
   an `analyzer` world (Q10; the `fixer` world follows with slice P2), host-pushed inputs, and no
-  host callbacks. Bindings are generated once witforge's emitters exist (decision V21-5).
+  host callbacks. Bindings are generated once witforge's emitters exist (decision V21-5); since
+  witforge 0.1.0 they are, into `crates/alint-witforge-consumer`
+  ([`witforge-adoption.md`](witforge-adoption.md)).
 - **Fixer role:** deferred to slice P2, with plugin fixers.
 
 ### Measurement (DEC-13)
@@ -408,7 +430,8 @@ v0.21 does not add:
 R0 and R5 can start immediately and in parallel. R1 waits for R0's baselines. R3, R4, R6a, and R9
 can run in parallel once R2 lands; `key_parity` is built and tested on the five row formats first,
 and gains the R9 formats as each adapter lands. R6 and R7 are part of v0.21 (ADR-0024 decision
-5); only R7's generated bindings wait for witforge's emitters.
+5); only R7's generated bindings wait for witforge's emitters, which witforge 0.1.0 delivered on
+2026-10-31.
 
 ## Cross-cutting invariants
 
@@ -457,10 +480,18 @@ v0.21 is complete only when all of the following are observed:
   with the evidence. If it did not, the stop rule applies and Phase 3 does not start.
 - Full workspace, cross-platform, shell, advisory, and preflight checks pass, and generated
   artifacts (schema, facts, docs export, roadmap) regenerate cleanly.
+- witforge 0.1.0 is published and pinned, and default CI checks the WIT draft and regenerates its
+  consumer with `--check` (ADR-0025 decision 4). Met at the tag against witforge 0.1.1: the
+  `witforge` job runs in default CI (#417). `main` pins 0.5.0 since #555, which regenerated
+  the consumer's glue.
+
+ADR-0025 decision 3 settled the go/no-go assessment as a GO on consistency; the simplicity it
+could not show moves to three gates v0.22 must pass before Phase 3 starts.
 
 ## Risks
 
 1. **witforge's emitters slip.** The hand-written traits (V21-5) keep v0.21 independent of them.
+   Retired: the emitters shipped in witforge 0.1.0 (2026-10-31).
 2. **Relation-major evaluation adds reads.** The relation scenario and the counting test catch
    the v0.14 S2 read-path class, which instruction counts cannot see, before any kind moves.
 3. **Corpus replay cost and safety.** It is cached and scheduled, not run per pull request.
@@ -477,34 +508,33 @@ v0.21 is complete only when all of the following are observed:
 
 ## Status and next steps
 
-- **R9, done.** The TOML row adapter uses the lossless `toml_edit` tree;
-  Android `<string>`/`<string-array>`/`<plurals>` and .NET `.resx` string
-  entries parse through the guarded XML path. `key_parity` now covers all eight
-  formats, with per-dialect key models, pass/fail scenarios, and eager key
-  spans.
-- **R4, done.** The `shadow-ir` feature is defined on `alint-rules` and enabled
-  only from `alint-e2e`'s dev-dependency (and corpus replay). `cross_file`'s
-  `relation: equals` now runs through `ExtractAdapter` and the run-scoped
-  read/decode caches beside the authoritative implementation, and the complete
-  finding debug snapshots are compared. The property generator covers generated
-  source/target values and `normalize:` lists (including the non-literal note
-  path), and the full e2e suite runs with the shadow enabled: zero differences.
-  Regex extracts (whose target-side syntax filters are outside the generic
-  adapter) and read/decode failures deliberately remain authoritative-only in
-  this increment; they are still covered by the existing cross_file tests.
-  `ci/scripts/check-shadow-feature-tree.sh`, wired into Build and preflight,
-  proves the release, `-p alint -p xtask`, and criterion feature trees exclude
-  `shadow-ir`.
-- **R3, done.** `key_parity` is registered for JSON, YAML, TOML, dotenv, INI,
-  Java properties, Android string resources, and .NET `.resx`, with the
-  documented `direction`, `strip_root`, `plurals: cldr`, and `ignore_keys`
-  options, fail-loud missing/parse/empty-peer outcomes, baseline keys, a
-  `--changed` path scope, a keys-only preview on the extraction trace stage,
-  unit tests, and firing/silent plus `--changed` policy scenarios. The relation
-  benchmark scenario is `relation_coalescing.yml`: with `key_parity` alone the 10k tree makes
-  839 read calls, with the per-file rule alone 441, and with both 839, so the two consumers share
-  the run-scoped cache. Its instruction and syscall counts are recorded in
-  [`REFERENCE-v0.18.2.md`](../../benchmarks/REFERENCE-v0.18.2.md#relation-scenario).
+- **R0, done.** On every S1-S3 cell, `main` at `fb9820f5e` uses no more instructions than v0.18.2
+  (S1 -7% to -8%, S2 about -3%, S3 -0.04% to -0.2%), and its read/stat-family syscall counts match
+  within fixed per-run probes, so the budget is not already spent. S3 has the least headroom, and
+  one rerun of the same binary moved S3 at 10k by 0.73% on a 24-thread host. The
+  `perf-gate-reference` job and `ci/scripts/reference-perf-gate.sh` implement the gate, which
+  passed on its own pull request in CI. A synthetic regression of +5.2% over v0.18.2 on S1 fails
+  it (a direct run of the gate's gungraun filter and limit), and a +4% change over `main` passes,
+  because S1 starts 7-8% under v0.18.2. Details and the recorded counts:
+  [`docs/benchmarks/REFERENCE-v0.18.2.md`](../../benchmarks/REFERENCE-v0.18.2.md).
+- **R1, done.** `alint_core::relation` holds the types: normalized paths that order like the
+  walked index; structural pointers with the one injective rendering; resources with origins (index
+  entry or literal path) and a read outcome that keeps "missing" distinct; selectors; values with
+  lexeme-preserving numbers; rows with an optional pointer, emission ordinal, optional span, the
+  three absence states, and the original value; relations in canonical order with explicit set
+  conversion and deterministic truncation; cardinality; every limit with its default and hard cap,
+  plus the shared run budget; and the internal `Adapter` trait. The flat contract form of a value
+  is in `alint_core::plugin_api`, which a test keeps free of engine imports, and `relation`
+  converts to and from it (iteratively, so value depth cannot exhaust the stack). Both modules are
+  `#[doc(hidden)] pub`, which tests check. Unit and property tests cover canonical order and its
+  independence from input order, the absence states, every limit, the nested-to-flat round trip,
+  and rejection of malformed node lists (shared or backward children, cycles, unreachable nodes,
+  size and depth limits).
+- **Review round 2026-10-25.** A second audit corrected the replay (no false passes, no command
+  execution, fingerprints and proposed edits compared, expectations), the gate (the engine root
+  module, untraceable runs, frozen-source lints, attribution), and this design (resource origins,
+  row order, the module visibility, the R2/R3 cycle, the R6 split). ADR-0024 records the
+  decisions; it was accepted on 2026-10-25, including decision 6's measurement of the budget.
 - **R2 implementation notes:** [`r2-row-adapters.md`](r2-row-adapters.md) records
   the row/diagnostic model, the strict-versus-lossy decoding split, and the
   read/decode cache design that R2 implements.
@@ -521,20 +551,48 @@ v0.21 is complete only when all of the following are observed:
   one decode alongside a per-file rule. The v0.18.2 reference gate is green on
   the audited code: S1 -5.85%/-8.34%, S2 -3.15%/-3.31%, S3 -0.18%/+0.65%, and
   the 10k syscall families are within two calls of the reference.
-
-- **R0, done.** On every S1-S3 cell, `main` at `fb9820f5e` uses no more instructions than v0.18.2
-  (S1 -7% to -8%, S2 about -3%, S3 -0.04% to -0.2%), and its read/stat-family syscall counts match
-  within fixed per-run probes, so the budget is not already spent. S3 has the least headroom, and
-  one rerun of the same binary moved S3 at 10k by 0.73% on a 24-thread host. The
-  `perf-gate-reference` job and `ci/scripts/reference-perf-gate.sh` implement the gate, which
-  passed on its own pull request in CI. A synthetic regression of +5.2% over v0.18.2 on S1 fails
-  it (a direct run of the gate's gungraun filter and limit), and a +4% change over `main` passes,
-  because S1 starts 7-8% under v0.18.2. Details and the recorded counts:
-  [`docs/benchmarks/REFERENCE-v0.18.2.md`](../../benchmarks/REFERENCE-v0.18.2.md).
-- **R7, done.** `wit/alint-plugin/0.1.0/plugin.wit` is the committed
-  `alint:plugin@0.1.0` draft with shared types, `adapter` and `analyzer` worlds,
-  host-pushed inputs, no callbacks, and an append-only `wire.lock`. witforge's
-  subset checker accepts it (`witforge check wit/alint-plugin/0.1.0`).
+- **R3, done.** `key_parity` is registered for JSON, YAML, TOML, dotenv, INI,
+  Java properties, Android string resources, and .NET `.resx`, with the
+  documented `direction`, `strip_root`, `plurals: cldr`, and `ignore_keys`
+  options, fail-loud missing/parse/empty-peer outcomes, baseline keys, a
+  `--changed` path scope, a keys-only preview on the extraction trace stage,
+  unit tests, and firing/silent plus `--changed` policy scenarios. The relation
+  benchmark scenario is `relation_coalescing.yml`: with `key_parity` alone the 10k tree makes
+  839 read calls, with the per-file rule alone 441, and with both 839, so the two consumers share
+  the run-scoped cache. Its instruction and syscall counts are recorded in
+  [`REFERENCE-v0.18.2.md`](../../benchmarks/REFERENCE-v0.18.2.md#relation-scenario).
+  The pre-tag audit found correctness gaps in the kind (W1 in
+  [`pre-release-audit.md`](pre-release-audit.md)), fixed by #407 and the review that followed it.
+- **R4, done.** Regex targets and read/decode diagnostics are now inside the
+  differential comparison; the expanded-scope corpus replay remains zero-diff.
+  The `shadow-ir` feature is defined on `alint-rules` and enabled
+  only from `alint-e2e`'s dev-dependency (and corpus replay). `cross_file`'s
+  `relation: equals` now runs through `ExtractAdapter` and the run-scoped
+  read/decode caches beside the authoritative implementation, and the complete
+  finding debug snapshots are compared. The property generator covers generated
+  source/target values and `normalize:` lists (including the non-literal note
+  path), and the full e2e suite runs with the shadow enabled: zero differences.
+  Regex targets use the same target-side syntax filter as the authoritative
+  path, and read/parse failures now emit and compare the same diagnostics
+  instead of being skipped. Regression tests cover both.
+  `ci/scripts/check-shadow-feature-tree.sh`, wired into Build and preflight,
+  is meant to prove the release, `-p alint -p xtask`, and criterion feature
+  trees exclude `shadow-ir`; the pre-tag audit found it passes with a leak
+  injected (W2-2 in [`pre-release-audit.md`](pre-release-audit.md)).
+- **R5, done** (#362). The first full replay on the bench host (run 40144052081, 2026-10-24)
+  replayed 106 of the 110 configs at their pins in under ten minutes, with 83 spawning rules
+  removed from 20 configs. Four configs no longer load on the current release and are reported
+  as skipped: three override a bundled rule whose options changed (`gin-gonic/gin`,
+  `neovim/neovim`, `spring-projects/spring-boot`), and `facebook/react` sets
+  `scope_filter.changed_since` on `git_commit_no_fixup`, which takes `since` instead. Its error
+  reads only `<redacted>`: a rule with an env-interpolated field has every validation error
+  redacted, even one that quotes no value, which is a usability bug of its own. 49 of the
+  replayed configs carry 87 `equals`-path rules. R4's shadow is part of the
+  replay binary (`-p alint --features alint-rules/shadow-ir`), so any shadow
+  difference aborts the repository; `xtask` is built separately without the
+  feature. The shadow-enabled replay on 2026-10-27 (run 40601610148, compare
+  against `v0.20.1`) replayed 106/110 with 4 expected skips, 0 crashes, and
+  0 differences.
 - **R6a and R6b, done.** `alint_core::plugin_api` now carries std-only `Adapter` and
   `Analyzer` traits over contract resources, rows, findings, related locations,
   capabilities, and limits. `relation::ContractAdapter` bridges a contract adapter
@@ -550,46 +608,147 @@ v0.21 is complete only when all of the following are observed:
   `ContractAnalyzer`. `KeyParityRule` now uses that analyzer for missing/extra
   diff detection while retaining its existing messages, spans, baseline keys,
   and trace output; the key-parity tests and the full golden-fingerprint e2e
-  suite pass unchanged. R6b is complete.
-- **R5, done** (#362). The first full replay on the bench host (run 40144052081, 2026-10-24)
-  replayed 106 of the 110 configs at their pins in under ten minutes, with 83 spawning rules
-  removed from 20 configs. Four configs no longer load on the current release and are reported
-  as skipped: three override a bundled rule whose options changed (`gin-gonic/gin`,
-  `neovim/neovim`, `spring-projects/spring-boot`), and `facebook/react` sets
-  `scope_filter.changed_since` on `git_commit_no_fixup`, which takes `since` instead. Its error
-  reads only `<redacted>`: a rule with an env-interpolated field has every validation error
-  redacted, even one that quotes no value, which is a usability bug of its own. 49 of the
-  replayed configs carry 87 `equals`-path rules. R4's shadow is part of the
-  replay binary (`-p alint --features alint-rules/shadow-ir`), so any shadow
-  difference aborts the repository; `xtask` is built separately without the
-  feature. The shadow-enabled replay on 2026-10-27 (run 40601610148, compare
-  against `v0.20.1`) replayed 106/110 with 4 expected skips, 0 crashes, and
-  0 differences.
-- **Review round 2026-10-25.** A second audit corrected the replay (no false passes, no command
-  execution, fingerprints and proposed edits compared, expectations), the gate (the engine root
-  module, untraceable runs, frozen-source lints, attribution), and this design (resource origins,
-  row order, the module visibility, the R2/R3 cycle, the R6 split). ADR-0024 records the
-  decisions; it was accepted on 2026-10-25, including decision 6's measurement of the budget.
-- **R1, done.** `alint_core::relation` holds the types: normalized paths that order like the
-  walked index; structural pointers with the one injective rendering; resources with origins (index
-  entry or literal path) and a read outcome that keeps "missing" distinct; selectors; values with
-  lexeme-preserving numbers; rows with an optional pointer, emission ordinal, optional span, the
-  three absence states, and the original value; relations in canonical order with explicit set
-  conversion and deterministic truncation; cardinality; every limit with its default and hard cap,
-  plus the shared run budget; and the internal `Adapter` trait. The flat contract form of a value
-  is in `alint_core::plugin_api`, which a test keeps free of engine imports, and `relation`
-  converts to and from it (iteratively, so value depth cannot exhaust the stack). Both modules are
-  `#[doc(hidden)] pub`, which tests check. Unit and property tests cover canonical order and its
-  independence from input order, the absence states, every limit, the nested-to-flat round trip,
-  and rejection of malformed node lists (shared or backward children, cycles, unreachable nodes,
-  size and depth limits).
-- **R8, go.** [`r8-readiness.md`](r8-readiness.md) records the clean benchmark
-  workload and import-gate prefilter: RSS passes both the v0.18.2 +10% gate and
-  v0.20.1 (118,924 KB vs 118,044 / 119,420 KB), and 1M S2 is faster than
-  v0.20.1 (5.357 s vs 5.861 s). Complete the final-candidate corpus replay and
-  release preflight before tagging.
-- **Next:** run the kbench budgets, re-run the final-candidate corpus replay,
-  and fill the R8 report. R3 (`key_parity`), R4 (the shadow harness), R5
-  (corpus replay), R6a (contract traits and registry injection), R6b
-  (`key_parity` through the bridge), R7 (the WIT draft), and R9 (its TOML and
-  XML dialect formats) are complete.
+  suite pass unchanged. R6b is complete. The pre-tag audit found that the
+  bridge change made the comparison miss dotted keys and empty peers and
+  dropped analyzer errors (W1-1 to W1-3), and that registry injection skips
+  several surfaces (W2-1).
+- **R7, done.** `wit/alint-plugin/v0.1/plugin.wit` is the committed
+  `alint:plugin@0.1.0` draft with shared types, `adapter` and `analyzer` worlds,
+  host-pushed inputs, no callbacks, and a `wire.lock` of protobuf numbers, which
+  becomes append-only when the contract is released (while 0.1 is a draft,
+  `witforge lock --first` rewrites it). witforge's subset checker accepts it
+  (`witforge check wit/alint-plugin/v0.1`).
+- **R8, GO (2026-11-01).** [`r8-readiness.md`](r8-readiness.md) records the clean
+  benchmark workload and import-gate prefilter: RSS passes both the v0.18.2
+  +10% gate and v0.20.1 (118,924 KB vs 118,044 / 119,420 KB), and 1M S2 is
+  faster than v0.20.1 (5.357 s vs 5.861 s). The expanded-shadow corpus replay
+  is zero-diff. The pre-tag audit
+  ([`pre-release-audit.md`](pre-release-audit.md), 2026-10-29) moved the
+  verdict from GO to HOLD: `key_parity` misses dotted keys and empty peers
+  since R6b's bridge change and cannot read a gitignored literal peer, several
+  readiness rows have no gate, and the go/no-go assessment is unwritten. W1 (#407, merged 2026-10-30),
+  W2 (#411), and W2-7 (#417) closed those gaps, and W3 (#418) the documentation,
+  so the verdict is GO again, and the release steps' corpus replay and
+  preflight passed (see "Release cut").
+- **R9, done.** The TOML row adapter uses the lossless `toml_edit` tree;
+  Android `<string>`/`<string-array>`/`<plurals>` and .NET `.resx` string
+  entries parse through the guarded XML path. `key_parity` now covers all eight
+  formats, with per-dialect key models, pass/fail scenarios, and eager key
+  spans.
+- **Decisions (2026-10-30).** [ADR-0025](../../adr/0025-v021-pre-release-decisions.md)
+  records the owner's calls from the audit: single-name keys shown as written,
+  an opt-in `allow_missing_peers`, a GO on consistency with three simplicity
+  gates for v0.22 before Phase 3 may start, and no tag until witforge 0.1.0's
+  regeneration check runs in CI. Section 7 of the audit lists the rest.
+  [ADR-0026](../../adr/0026-measuring-the-v022-simplicity-gate.md) then set how
+  the second gate is counted: `equals`-only code on both sides, a bound of 134
+  lines instead of 190.
+- **W2 (#411).** Gates for the readiness rows that had none (registry
+  injection, feature isolation, relation limits, the contract boundary, the
+  bridge's path checks), the go/no-go assessment in
+  [`r8-readiness.md`](r8-readiness.md), and S4 workload revision 4 with a
+  same-session kbench run against v0.20.1. W2-7, the WIT check in CI, landed
+  with #417 (2026-11-01), against the pinned witforge 0.1.1.
+- **witforge consumer (#409).** The generated consumer crate, the regeneration
+  `--check` against its committed output with controls, and tests that
+  convert every type the two sides share, account for every item on both
+  (#412), pair every world with its trait, and require the 0.1.0 gate on
+  every item; the reviews, and the path to witforge 0.1.0 and the W2-7 CI
+  job, are in
+  [`witforge-adoption.md`](witforge-adoption.md). ADR-0027 keeps contract 0.1 a
+  draft until the first release that loads plugins.
+- **W3 (#418).** The changelog in its release order, the narrative
+  `key_parity` docs (cookbook, changed mode, cross-file concepts, README),
+  `RELEASING.md` (rulesets, preflight steps, yank list, MSRV policy), the
+  ADR index in [`../README.md`](../README.md), the stale ADR and design
+  citations, and two code fixes: read errors for a non-regular literal path
+  name no absolute path, and `xtask --help` describes `bench-gate`.
+- **Release cut (2026-11-01).** `RELEASE_RUST` 1.99.1 (#419). The corpus
+  replay of `main` at `c0ac8f7b0` against v0.20.1 (run 41328293994): 106
+  repositories replayed, 49 of them with `cross_file` `equals` rules, 0
+  differences, 0 shadow differences, 0 crashes; the 4 skipped are the known
+  case-study configs that no longer load. The bump to 0.21.0 with the
+  changelog cut, the release preflight, and the MSRV check passed in the
+  release pull request.
+- **Released: v0.21.0 (2026-11-01).** Tagged on `d61e4c802` (#420). The
+  release run published every channel and the post-publish smoke passed on
+  all of them; the documented Action pin moved to the tag commit afterwards.
+- **After the release (2026-11-01).** The documented Action pin (#421), the
+  alint.org pins, examples and `STATE.md`, the bench record (#424), and the
+  alint.org bench snapshot. The record's `bench-gate` passed: every scenario
+  starts a new workload revision, so each one resets. Its deterministic micro
+  gate failed against v0.20.1, with `for_each_dir` at +3.05% for 100
+  directories and +3.14% for 1,000, over the +3% budget. Bisecting led to
+  #368, which added `key_parity` to `template::NESTED_GLOB_OPTIONS`: the
+  lookup, a scan of that table run once per nested rule for every entry, then
+  compiled to a loop instead of unrolled comparisons. #422 generates the table
+  and a `match` lookup from one list (`for_each_dir/1000` at -3.10% in CI).
+  The owner first held the fix for the next minor release, then chose a
+  v0.21.1 fix release for it together with the walker, dry-run and redaction
+  fixes.
+- **v0.21.1 (2026-11-05).** A fix release: ignore files stop at the
+  repository boundary (#443, ADR-0028; follow-ups #444, ADR-0029, and #446),
+  configuration errors stay readable unless they could quote a value read
+  from the environment (#431, #438, #442, #445, #447), and the nested-rule
+  lookup from #422. Reviews before the cut found that #445 had changed an
+  alint-core method the published 0.21.0 crates call; #447 restored it as a
+  deprecated shim and added `ci/scripts/check-patch-compat.sh`, which
+  RELEASING.md now runs for every patch release. v0.21.1 also adds public
+  fields to `FixContext` (`paths_sensitive`), `Config`
+  (`environment_values`) and `CompiledNestedSpec` (`sensitive_configuration`):
+  code that builds one of those with a struct literal must set the new field.
+  The published 0.21.0 crates do not, and v0.22 should make such structs
+  `#[non_exhaustive]` or give them constructors. The corpus replay against
+  v0.21.0 (on 255acdb8c, #445; #446 and #447 changed no relation code) showed
+  no differences. The bench record (#451) passed both gates. The dry-run
+  prediction from #444 and #446 costs about 14.5 µs per predicted create:
+  `fix_throughput/dry_run_only/100`, a report-only bench, is +41% in
+  instructions and SFIX, a dry-run fix, +3% to +5% in wall time. The
+  record's `for_each_dir` cells are 2.2% to 2.6% over v0.20.1 (2.2% to 2.4%
+  rebuilt with Rust 1.99.1), although #422 alone had them level with it: a
+  bisect against #422 has every change through #438 within 0.5%, #442 at
+  +0.5% and #445 at +2.4%, the jump mostly #445's
+  `CompiledNestedSpec::instantiate`, which copied each entry's `RuleSpec`
+  once more. The v0.21.1 CHANGELOG had claimed "within 0.5%"; the
+  correction and the fix (the spec built in place, and a successful nested
+  build returned straight from the builder) landed after the release.
+- **v0.21.2 (2026-11-06).** A fix release. #453 won back the nested-rule
+  slowdown above (`for_each_dir` within 0.5% of v0.20.1 in the deterministic
+  gate on Rust 1.99.1), and saphyr moved to 0.3.3 (#426). Three review rounds
+  after v0.21.1 (#453, #454 and #455) closed further dry-run, `--diff`,
+  `explain` and redaction gaps: the forward-walking
+  `resolve_existing_prefix`, a `create_parents: false` create declined
+  unless another create in the run makes its directory, creates declined
+  under a file in every mode, `when_iter:` and dotted selectors hiding their
+  paths, redaction markers that leave out a hidden path (including the ones
+  a rule writes itself), `fix --baseline` matching a redacted finding as
+  `check --baseline` does, log fields escaped and scrubbed of environment
+  values, and a baseline fingerprint that reads a file only when it uses the
+  content (`alint baseline` and `check --baseline` warned once per directory
+  a nested rule flagged, naming it). The fingerprint of a finding
+  with a hidden path still hashes the path, unsalted, in the baseline file,
+  SARIF `partialFingerprints` and GitLab output, so a holder of the file can
+  test a guessed path. Changing it invalidates every existing baseline entry
+  for such findings, so it waits for v0.22, together with the
+  `non_exhaustive` structs above. Before the cut, `check-patch-compat.sh`
+  built the published 0.21.0 and 0.21.1 `alint`, `alint-lsp` and
+  `alint-testkit` against this release's libraries, and the corpus replay
+  against v0.21.1 (on 1313d682d) showed no differences: 106 of
+  110 repositories replayed, 4 skipped, none crashed. The bench record
+  (#459) passed both gates. Its Callgrind job, on Rust 1.97.0, has nested
+  rules 1.3% to 1.9% below v0.21.1 in instructions; the CHANGELOG first
+  said 1.4% to 2%, the range #453 measured with 1.99.1, and #459 corrected
+  it. A local Callgrind run with 1.97.0 has `for_each_dir` within 0.5% of
+  v0.20.1 and `every_matching_has` within 0.6%. The report-only
+  `fix_throughput/dry_run_only` bench, one predicted create per dry run, is
+  12% to 13% over v0.21.1, about 12,000 more instructions per predicted
+  create for the checks of where a create lands (about 9 points from #454
+  and 3 to 4 from #455), while SFIX's wall times stay within 2% of
+  v0.21.1's. S1 at 1M is 3.6% slower by `min_ms`, inside the gate, yet
+  makes the same syscalls as v0.21.1 on S1's 100k tree, with level
+  instruction counts: the host was noisier, and 28 of the 36 cells spread
+  wider than in v0.21.1's record.
+- **Next:** v0.22, which must make the IR the only `cross_file` `equals` path
+  within ADR-0025's conditions as ADR-0026 measures them. W4's remaining items
+  ([`pre-release-audit.md`](pre-release-audit.md) section 6) were done on
+  2026-11-04.

@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/asamarts/alint"
 readme = "../../README.md"
 keywords = ["linter", "policy", "repository", "structure"]
 categories = ["development-tools"]
@@ -19,10 +18,37 @@ autotests = false
 name = "it"
 path = "tests/main.rs"
 
+# The one exception: this test installs a counting global allocator, which in
+# `it` would count every other test's allocations. It compares ayaml's heap with
+# libyaml's, so it needs the reference parser (ADR-0042).
+[[test]]
+name = "yaml_memory"
+path = "tests/alloc/yaml_memory.rs"
+required-features = ["yaml-reference"]
+
+# The same for the relation layer's entry extraction: the heap a deep, wide
+# document takes, against a parse of it to a tree.
+[[test]]
+name = "relation_memory"
+path = "tests/alloc/relation_memory.rs"
+
+# And for placing a finding: the heap finding where a value is written takes,
+# against the figure placing counts for it.
+[[test]]
+name = "placing_memory"
+path = "tests/alloc/placing_memory.rs"
+
+# And for sixteen parallel alias-heavy YAML parses holding their expanded trees
+# alive under the YAML parse budget (#582).
+[[test]]
+name = "alias_parallel_memory"
+path = "tests/alloc/alias_parallel_memory.rs"
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
-yaml_serde.workspace = true
+ayaml.workspace = true
+ref-cast.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 globset.workspace = true
@@ -31,6 +57,7 @@ rayon.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
+aho-corasick.workspace = true
 tracing.workspace = true
 # Structured-document extract machinery hoisted from alint-rules:
 # TOML/XML/JSONPath parsing behind `Format`/`ExtractSpec`, whose
@@ -41,16 +68,34 @@ toml.workspace = true
 toml_edit.workspace = true
 jsonc-parser.workspace = true
 roxmltree.workspace = true
-java-properties.workspace = true
-encoding_rs.workspace = true
 hcl.workspace = true
-saphyr.workspace = true
-saphyr-parser.workspace = true
+unicode-ident.workspace = true
 adotenv.workspace = true
+# The parser facade's reference backends (ADR-0036, ADR-0041), behind the
+# test-only `yaml-reference` feature, which no release build enables.
+yaml_serde = { workspace = true, optional = true }
+saphyr = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[features]
+# libyaml and saphyr as reference parsers, and `ALINT_YAML_PARSER` to choose
+# one or to compare them with ayaml (ADR-0041). For alint's own tests only, and
+# not a stable API: a crate that depends on alint-core must not enable it. If
+# any crate in a build's dependency graph enables it, `ALINT_YAML_PARSER`
+# chooses the parser of every YAML decode in the process, for every crate.
+yaml-reference = ["dep:yaml_serde", "dep:saphyr"]
 
 [dev-dependencies]
 tempfile.workspace = true
+yaml_serde.workspace = true
+saphyr.workspace = true
+saphyr-parser.workspace = true
 proptest.workspace = true
+syn.workspace = true
+proc-macro2.workspace = true
+cap.workspace = true
 
 [lints]
 workspace = true

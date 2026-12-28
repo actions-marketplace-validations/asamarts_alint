@@ -5,40 +5,32 @@ use super::diagnostics::{
 };
 use super::render::{kind_description, rule_docs_url};
 use super::*;
-use alint_core::{FindingDisposition, FixEdit, Level, RelatedLocation, SourceRange};
+use alint_core::{FixEdit, Level, RelatedLocation, SourceRange};
+use lsp_types::{DocumentChangeOperation, DocumentChanges, NumberOrString, ResourceOp};
 use std::borrow::Cow;
-use tower_lsp::lsp_types::{DocumentChangeOperation, DocumentChanges, NumberOrString, ResourceOp};
 
-fn test_backend(client: Client) -> Backend {
-    Backend::new(client, LspOptions::default())
+fn test_server() -> (ServerCore, crossbeam_channel::Receiver<Message>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    (ServerCore::new(tx, LspOptions::default()), rx)
 }
 
 /// Wire a built session into the state as the governing config of `uri`.
 fn install_session(st: &mut State, root: &Path, uri: &Url, session: Session) {
     st.folders = vec![root.to_path_buf()];
-    st.doc_config
-        .insert(uri.clone(), session.config_path.clone());
-    st.sessions
-        .insert(session.config_path.clone(), Arc::new(session));
+    let key = SessionKey {
+        config: session.config_path.clone(),
+        root: session.root.clone(),
+    };
+    st.doc_config.insert(uri.clone(), key.clone());
+    st.sessions.insert(key, Arc::new(session));
 }
 
 fn violation(line: Option<usize>, column: Option<usize>) -> Violation {
-    Violation {
-        path: None,
-        message: Cow::Borrowed("boom"),
-        line,
-        column,
-        range: None,
-        related_locations: Vec::new(),
-        related_locations_omitted: 0,
-        disposition: FindingDisposition::default(),
-        baseline_key: None,
-        fix_key: None,
-        sensitive: false,
-        is_fixable: false,
-        not_fixable: false,
-        proposed_edits: Vec::new(),
-        path_sensitive: false,
+    {
+        let mut value = Violation::new(Cow::Borrowed("boom"));
+        value.line = line;
+        value.column = column;
+        value
     }
 }
 
@@ -51,10 +43,13 @@ fn finding(policy_url: Option<&str>) -> Finding {
         // 1-indexed location matching the 0-indexed range above.
         line: Some(4),
         column: Some(7),
+        has_path: true,
+        baseline_key: None,
         policy_url: policy_url.map(ToString::to_string),
         fixable: false,
         sensitive: false,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -108,14 +103,20 @@ fn finding_to_diagnostic_omits_code_description_for_non_url_policy() {
 }
 
 #[test]
-fn range_contains_uses_half_open_end_and_empty_ranges_match_nothing() {
+fn range_contains_uses_half_open_end_and_matches_zero_width_at_marker() {
     let r = Range::new(Position::new(3, 6), Position::new(3, 7));
     assert!(range_contains(r, Position::new(3, 6)));
     assert!(!range_contains(r, Position::new(3, 7)));
     assert!(!range_contains(r, Position::new(3, 8)));
     assert!(!range_contains(r, Position::new(2, 6)));
     let empty = Range::new(Position::new(3, 6), Position::new(3, 6));
-    assert!(!range_contains(empty, Position::new(3, 6)));
+    assert!(range_contains(empty, Position::new(3, 6)));
+    assert!(!range_contains(empty, Position::new(3, 7)));
+    assert!(ranges_overlap(empty, empty));
+    assert!(!ranges_overlap(
+        empty,
+        Range::new(Position::new(3, 7), Position::new(3, 7))
+    ));
 }
 #[test]
 fn ranged_locations_use_utf16_and_related_information_respects_capability() {
@@ -225,15 +226,14 @@ fn bom_marked_disk_and_overlay_locations_use_logical_text_coordinates() {
     );
 }
 
-#[tokio::test]
-async fn initialize_records_related_information_capability() {
-    use tower_lsp::lsp_types::{
+#[test]
+fn initialize_records_related_information_capability() {
+    use lsp_types::{
         ClientCapabilities, PublishDiagnosticsClientCapabilities, TextDocumentClientCapabilities,
     };
 
     for supported in [false, true] {
-        let (service, _socket) = LspService::new(test_backend);
-        let backend = service.inner();
+        let (server, _rx) = test_server();
         let params = InitializeParams {
             capabilities: ClientCapabilities {
                 text_document: Some(TextDocumentClientCapabilities {
@@ -248,11 +248,8 @@ async fn initialize_records_related_information_capability() {
             ..InitializeParams::default()
         };
 
-        backend.initialize(params).await.unwrap();
-        assert_eq!(
-            backend.state.lock().related_information_supported,
-            supported
-        );
+        server.initialize(&params);
+        assert_eq!(server.state.lock().related_information_supported, supported);
     }
 }
 
@@ -320,6 +317,46 @@ rules:
     assert!(!by_path[&config_path][0].fixable);
 }
 
+/// A `version: 2` config (experimental) lints as `alint check` runs it. The
+/// server says nothing about the version: the CLI's once-per-run warning is
+/// not a diagnostic, and the server writes nothing to stderr for it.
+#[test]
+fn a_version_two_config_lints_with_no_diagnostic_about_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join(".alint.yml");
+    std::fs::write(
+        &config_path,
+        r"version: 2
+selectors:
+  docs:
+    paths: 'docs/**'
+rules:
+  - id: has-readme
+    kind: file_exists
+    paths: README.md
+    level: error
+",
+    )
+    .unwrap();
+    let check = super::config::check_workspace(
+        &[dir.path().to_path_buf()],
+        &[],
+        &super::config::Settings::default(),
+        &alint_rules::builtin_registry(),
+    );
+    let [(_, run)] = &check.runs[..] else {
+        panic!("one config run: {:?}", check.runs.len());
+    };
+    let run = run.as_ref().expect("the config runs");
+    let rules: Vec<&str> = run
+        .by_path
+        .values()
+        .flatten()
+        .map(|finding| finding.rule_id.as_str())
+        .collect();
+    assert_eq!(rules, ["has-readme"], "{:?}", run.by_path);
+}
+
 #[test]
 fn pattern_hints_are_warnings_on_the_config_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -346,7 +383,7 @@ rules:
     let check = super::config::check_workspace(
         &[dir.path().to_path_buf()],
         &[],
-        None,
+        &super::config::Settings::default(),
         &alint_rules::builtin_registry(),
     );
     let [(_, run)] = &check.runs[..] else {
@@ -454,6 +491,120 @@ rules:
     assert!(!diagnostics[0].message.contains(SECRET));
     assert!(diagnostics[0].message.contains("<redacted:"));
     assert!(diagnostics[0].sensitive);
+}
+
+#[test]
+fn eval_buffer_lints_the_editor_text_not_the_file_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("notes.md");
+    std::fs::write(&file_path, "clean\n").unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: no-todo\n    kind: file_content_forbidden\n    \
+         paths: notes.md\n    pattern: TODO\n    level: error\n",
+    )
+    .unwrap();
+    let session = build_session(dir.path()).unwrap().unwrap();
+
+    let findings = eval_buffer(
+        &session,
+        &file_path,
+        Path::new("notes.md"),
+        "a\nTODO\n".into(),
+    )
+    .unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].rule_id, "no-todo");
+    assert_eq!(findings[0].line, Some(2));
+    // A file the walk did not index is reported as excluded, not linted.
+    let error = eval_buffer(
+        &session,
+        &dir.path().join("new.md"),
+        Path::new("new.md"),
+        "TODO\n".into(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, alint_core::Error::FileNotInIndex { .. }));
+}
+
+/// Editing a file the walk left out keeps the last full run's findings on it:
+/// a `git_tracked_only` rule reports a tracked file that an ignore file hides,
+/// and a keystroke must not clear that (#503's audit). Per-file findings go.
+#[test]
+fn editing_an_unindexed_file_keeps_its_full_run_findings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join(".env"), "A=1\n").unwrap();
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nignore: [\".env\"]\nrules:\n  - id: no-env\n    kind: file_absent\n    \
+         paths: .env\n    level: error\n",
+    )
+    .unwrap();
+    let session = build_session(&root).unwrap().unwrap();
+    let (backend, _rx) = test_server();
+    let uri = Url::from_file_path(root.join(".env")).unwrap();
+    let full_run = Finding {
+        per_file: false,
+        rule_id: "no-env".to_string(),
+        ..finding(None)
+    };
+    {
+        let mut st = backend.state.lock();
+        install_session(&mut st, &root, &uri, session);
+        st.open.insert(uri.clone());
+        st.versions.insert(uri.clone(), 2);
+        st.diagnostics
+            .insert(uri.clone(), vec![full_run.clone(), finding(None)]);
+    }
+    backend.reeval_file(uri.clone(), "A=2\n".into(), 2);
+    let kept: Vec<String> = backend.state.lock().diagnostics[&uri]
+        .iter()
+        .map(|finding| finding.rule_id.clone())
+        .collect();
+    assert_eq!(kept, ["no-env"]);
+
+    // With nothing from the full run, the file has no diagnostics left.
+    backend
+        .state
+        .lock()
+        .diagnostics
+        .insert(uri.clone(), vec![finding(None)]);
+    backend.reeval_file(uri.clone(), "A=3\n".into(), 2);
+    assert!(!backend.state.lock().diagnostics.contains_key(&uri));
+}
+
+#[test]
+fn a_run_error_leaves_out_a_top_level_value_read_from_the_environment() {
+    // Cargo sets `CARGO_PKG_NAME` for the test process, so the config reads a
+    // known value from the real environment.
+    let value = std::env::var("CARGO_PKG_NAME").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "hi\n").unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nfacts:\n  - id: f\n    any_file_exists: ['{{env.CARGO_PKG_NAME}}[']\n\
+         rules:\n  - id: readme\n    kind: file_exists\n    paths: README.md\n    level: error\n",
+    )
+    .unwrap();
+    // Trusted: an untrusted session reads nothing from the environment.
+    let settings = super::config::Settings {
+        trusted: true,
+        ..super::config::Settings::default()
+    };
+    let check = check_workspace(
+        &[dir.path().to_path_buf()],
+        &[],
+        &settings,
+        &alint_rules::builtin_registry(),
+    );
+    let [(_, Err(error))] = check.runs.as_slice() else {
+        panic!("expected one failed run");
+    };
+    let error = &error.message;
+    assert!(error.starts_with("running rules: "), "{error}");
+    assert!(error.contains("<redacted>["), "{error}");
+    assert!(!error.contains(&value), "{error}");
 }
 
 #[test]
@@ -679,7 +830,7 @@ fn set_content_maps_to_full_document_text_edit() {
         path: PathBuf::from("a.txt"),
         content: b"fixed\n".to_vec(),
     };
-    let ws = fix_edit_to_workspace_edit(&edit, &root).unwrap();
+    let ws = fix_edit_to_workspace_edit(&edit, &root, None, ResourceOpSupport::default()).unwrap();
     let changes = ws.changes.expect("content edit uses the changes map");
     let uri = Url::from_file_path(root.join("a.txt")).unwrap();
     let edits = &changes[&uri];
@@ -694,7 +845,13 @@ fn delete_maps_to_a_resource_operation() {
     let edit = FixEdit::DeleteFile {
         path: PathBuf::from("debug.log"),
     };
-    let ws = fix_edit_to_workspace_edit(&edit, &repo_root()).unwrap();
+    assert!(
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::default())
+            .is_none(),
+        "delete requires client resourceOperations support"
+    );
+    let ws =
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::all()).unwrap();
     assert!(ws.changes.is_none());
     let Some(DocumentChanges::Operations(ops)) = ws.document_changes else {
         panic!("delete must use resource operations");
@@ -712,7 +869,13 @@ fn create_maps_to_create_op_plus_insert_edit() {
         path: PathBuf::from("LICENSE"),
         content: b"Apache-2.0\n".to_vec(),
     };
-    let ws = fix_edit_to_workspace_edit(&edit, &repo_root()).unwrap();
+    assert!(
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::default())
+            .is_none(),
+        "create requires client resourceOperations support"
+    );
+    let ws =
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::all()).unwrap();
     let Some(DocumentChanges::Operations(ops)) = ws.document_changes else {
         panic!("create must use resource operations");
     };
@@ -730,7 +893,13 @@ fn rename_maps_to_rename_op() {
         from: PathBuf::from("FooBar.rs"),
         to: PathBuf::from("foo_bar.rs"),
     };
-    let ws = fix_edit_to_workspace_edit(&edit, &repo_root()).unwrap();
+    assert!(
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::default())
+            .is_none(),
+        "rename requires client resourceOperations support"
+    );
+    let ws =
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::all()).unwrap();
     let Some(DocumentChanges::Operations(ops)) = ws.document_changes else {
         panic!("rename must use resource operations");
     };
@@ -746,7 +915,9 @@ fn set_content_with_non_utf8_yields_no_edit() {
         path: PathBuf::from("a.bin"),
         content: vec![0xff, 0xfe],
     };
-    assert!(fix_edit_to_workspace_edit(&edit, &repo_root()).is_none());
+    assert!(
+        fix_edit_to_workspace_edit(&edit, &repo_root(), None, ResourceOpSupport::all()).is_none()
+    );
 }
 
 #[test]
@@ -799,9 +970,9 @@ fn located_edits_map_to_utf16_text_edits() {
         verify: alint_core::EditVerifier::None,
         isolation_group: None,
     };
-    let ws = located_edits_to_workspace_edit(&[edit], text, Path::new("a.txt"), &root).unwrap();
-    let changes = ws.changes.expect("a located edit uses the changes map");
     let uri = Url::from_file_path(root.join("a.txt")).unwrap();
+    let ws = located_edits_to_workspace_edit(&[edit], text, &uri).unwrap();
+    let changes = ws.changes.expect("a located edit uses the changes map");
     let edits = &changes[&uri];
     assert_eq!(edits.len(), 1);
     assert_eq!(edits[0].new_text, "DONE");
@@ -831,8 +1002,8 @@ fn located_edit_spanning_a_newline_maps_to_a_multi_line_range() {
         verify: alint_core::EditVerifier::None,
         isolation_group: None,
     };
-    let ws = located_edits_to_workspace_edit(&[edit], text, Path::new("a.txt"), &root).unwrap();
     let uri = Url::from_file_path(root.join("a.txt")).unwrap();
+    let ws = located_edits_to_workspace_edit(&[edit], text, &uri).unwrap();
     let te = &ws.changes.unwrap()[&uri][0];
     assert_eq!(te.range.start, Position::new(0, 0));
     assert_eq!(
@@ -846,21 +1017,19 @@ fn located_edit_spanning_a_newline_maps_to_a_multi_line_range() {
 #[test]
 fn located_edits_with_no_range_edits_yield_none() {
     // A located fixer that collected nothing offers NO action (not an empty one).
-    assert!(
-        located_edits_to_workspace_edit(&[], "abc", Path::new("a.txt"), &repo_root()).is_none()
-    );
+    let uri = Url::from_file_path(repo_root().join("a.txt")).unwrap();
+    assert!(located_edits_to_workspace_edit(&[], "abc", &uri).is_none());
 }
 
-#[tokio::test]
-async fn code_action_offers_the_located_replace_fix_end_to_end() {
-    // Drive the real async `code_action` for a located fixer: a genuine
+#[test]
+fn code_action_offers_the_located_replace_fix_end_to_end() {
+    // Drive `code_action` for a located fixer: a genuine
     // `file_content_forbidden` + `replace` session, an open buffer with the
     // forbidden pattern, and a diagnostic over it. The response must carry a
     // quick-fix whose `WorkspaceEdit` replaces the match with a UTF-16 `TextEdit`.
     // Gates the routing (`collects_located_edits` branch) + state handling that
-    // the mapper unit tests don't reach. `code_action` touches only `self.state`
-    // (never `self.client`), so it runs without a live LSP socket.
-    use tower_lsp::lsp_types::{
+    // the mapper unit tests don't reach.
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
 
@@ -877,8 +1046,7 @@ async fn code_action_offers_the_located_replace_fix_end_to_end() {
         .expect("build_session ok")
         .expect("config present");
 
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
 
     let uri = Url::from_file_path(root.join("a.txt")).unwrap();
     let finding = Finding {
@@ -888,10 +1056,13 @@ async fn code_action_offers_the_located_replace_fix_end_to_end() {
         message: "forbidden".to_string(),
         line: Some(1),
         column: Some(3),
+        has_path: true,
+        baseline_key: None,
         policy_url: None,
         fixable: true,
         sensitive: false,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -915,11 +1086,7 @@ async fn code_action_offers_the_located_replace_fix_end_to_end() {
         work_done_progress_params: WorkDoneProgressParams::default(),
         partial_result_params: PartialResultParams::default(),
     };
-    let resp = backend
-        .code_action(params)
-        .await
-        .expect("code_action ok")
-        .expect("an action is offered");
+    let resp = backend.code_action(params).expect("an action is offered");
     assert_eq!(
         resp.len(),
         1,
@@ -944,9 +1111,9 @@ async fn code_action_offers_the_located_replace_fix_end_to_end() {
     assert_eq!(tes[0].range.end, Position::new(0, 6));
 }
 
-#[tokio::test]
-async fn code_action_omits_sensitive_replacement_bytes() {
-    use tower_lsp::lsp_types::{
+#[test]
+fn code_action_omits_sensitive_replacement_bytes() {
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
 
@@ -962,8 +1129,7 @@ async fn code_action_omits_sensitive_replacement_bytes() {
     let session = build_session(&root)
         .expect("build_session ok")
         .expect("config present");
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
     let uri = Url::from_file_path(root.join(".env")).unwrap();
     let finding = Finding {
         range: Range::new(Position::new(0, 6), Position::new(0, 12)),
@@ -972,10 +1138,13 @@ async fn code_action_omits_sensitive_replacement_bytes() {
         message: "sensitive evidence <redacted:000000000000>".to_string(),
         line: Some(1),
         column: Some(7),
+        has_path: true,
+        baseline_key: None,
         policy_url: None,
         fixable: true,
         sensitive: true,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -989,29 +1158,26 @@ async fn code_action_omits_sensitive_replacement_bytes() {
             .insert(uri.clone(), "TOKEN=secret\n".to_string());
         state.diagnostics.insert(uri.clone(), vec![finding]);
     }
-    let response = backend
-        .code_action(CodeActionParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            range: Range::new(Position::new(0, 6), Position::new(0, 12)),
-            context: CodeActionContext {
-                diagnostics: vec![],
-                only: None,
-                trigger_kind: None,
-            },
-            work_done_progress_params: WorkDoneProgressParams::default(),
-            partial_result_params: PartialResultParams::default(),
-        })
-        .await
-        .expect("code_action succeeds");
+    let response = backend.code_action(CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: Range::new(Position::new(0, 6), Position::new(0, 12)),
+        context: CodeActionContext {
+            diagnostics: vec![],
+            only: None,
+            trigger_kind: None,
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    });
     assert!(
         response.is_none(),
         "sensitive findings must not expose replacement bytes: {response:?}"
     );
 }
 
-#[tokio::test]
-async fn code_action_omits_a_sibling_fix_for_a_sensitive_input_file() {
-    use tower_lsp::lsp_types::{
+#[test]
+fn code_action_omits_a_sibling_fix_for_a_sensitive_input_file() {
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
 
@@ -1044,8 +1210,7 @@ rules:
     let session = build_session(&root)
         .expect("build_session ok")
         .expect("config present");
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
     let uri = Url::from_file_path(root.join(".env")).unwrap();
     let finding = Finding {
         range: Range::new(Position::new(0, 0), Position::new(0, 1)),
@@ -1054,10 +1219,13 @@ rules:
         message: "required pattern is missing".to_string(),
         line: Some(1),
         column: Some(1),
+        has_path: true,
+        baseline_key: None,
         policy_url: None,
         fixable: true,
         sensitive: false,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -1070,34 +1238,31 @@ rules:
         state.diagnostics.insert(uri.clone(), vec![finding]);
     }
 
-    let response = backend
-        .code_action(CodeActionParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
-            context: CodeActionContext {
-                diagnostics: vec![],
-                only: None,
-                trigger_kind: None,
-            },
-            work_done_progress_params: WorkDoneProgressParams::default(),
-            partial_result_params: PartialResultParams::default(),
-        })
-        .await
-        .expect("code_action succeeds");
+    let response = backend.code_action(CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+        context: CodeActionContext {
+            diagnostics: vec![],
+            only: None,
+            trigger_kind: None,
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    });
     assert!(
         response.is_none(),
         "a sibling fix must not serialize bytes from a sensitive input: {response:?}"
     );
 }
 
-#[tokio::test]
-async fn code_action_offers_a_structured_set_value_fix() {
+#[test]
+fn code_action_offers_a_structured_set_value_fix() {
     // Follow-up 4: the structured located fixers (`set_value`/`remove_value`/
     // `replace` on the `*_path_*` kinds) reach the editor through the SAME
     // `collects_located_edits` branch as `replace`. Drive `code_action` for a
     // real `json_path_equals` + `set_value` session: the response must carry a
     // quick-fix whose `TextEdit` rewrites just the value span.
-    use tower_lsp::lsp_types::{
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -1112,8 +1277,7 @@ async fn code_action_offers_a_structured_set_value_fix() {
     let session = build_session(&root)
         .expect("build_session ok")
         .expect("config present");
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
     let uri = Url::from_file_path(root.join("app.json")).unwrap();
     let finding = Finding {
         range: Range::new(Position::new(0, 9), Position::new(0, 13)),
@@ -1122,10 +1286,13 @@ async fn code_action_offers_a_structured_set_value_fix() {
         message: "value at path does not equal expected".to_string(),
         line: Some(1),
         column: Some(10),
+        has_path: true,
+        baseline_key: None,
         policy_url: None,
         fixable: true,
         sensitive: false,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -1149,11 +1316,7 @@ async fn code_action_offers_a_structured_set_value_fix() {
         work_done_progress_params: WorkDoneProgressParams::default(),
         partial_result_params: PartialResultParams::default(),
     };
-    let resp = backend
-        .code_action(params)
-        .await
-        .expect("code_action ok")
-        .expect("an action is offered");
+    let resp = backend.code_action(params).expect("an action is offered");
     let CodeActionOrCommand::CodeAction(action) = &resp[0] else {
         panic!("expected a CodeAction");
     };
@@ -1166,8 +1329,8 @@ async fn code_action_offers_a_structured_set_value_fix() {
     assert_eq!(tes[0].range.end, Position::new(0, 13));
 }
 
-#[tokio::test]
-async fn code_action_withholds_a_fix_the_pipeline_would_demote() {
+#[test]
+fn code_action_withholds_a_fix_the_pipeline_would_demote() {
     // Audit HIGH: the LSP must not offer a quick-fix the engine refuses. It
     // now routes located edits through `apply_file_edits` (the same verify /
     // overlap / tier pipeline `alint fix` uses) and offers only survivors. A
@@ -1175,7 +1338,7 @@ async fn code_action_withholds_a_fix_the_pipeline_would_demote() {
     // all-or-nothing (the `Absent` verify fails), so `alint fix` writes
     // nothing -- the code action must offer nothing, never a partial (here:
     // secret-leaking) removal.
-    use tower_lsp::lsp_types::{
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -1190,8 +1353,7 @@ async fn code_action_withholds_a_fix_the_pipeline_would_demote() {
     let session = build_session(&root)
         .expect("build_session ok")
         .expect("config present");
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
     let uri = Url::from_file_path(root.join("main.tf")).unwrap();
     // A top-level secret + two block secrets: the block members can't be
     // removed, so the whole batch demotes.
@@ -1203,10 +1365,13 @@ async fn code_action_withholds_a_fix_the_pipeline_would_demote() {
         message: "secret present".to_string(),
         line: Some(1),
         column: Some(1),
+        has_path: true,
+        baseline_key: None,
         policy_url: None,
         fixable: true,
         sensitive: false,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -1229,20 +1394,20 @@ async fn code_action_withholds_a_fix_the_pipeline_would_demote() {
         work_done_progress_params: WorkDoneProgressParams::default(),
         partial_result_params: PartialResultParams::default(),
     };
-    let resp = backend.code_action(params).await.expect("code_action ok");
+    let resp = backend.code_action(params);
     assert!(
         resp.is_none(),
         "a fix the pipeline demotes must not be offered; got: {resp:?}"
     );
 }
 
-#[tokio::test]
-async fn code_action_labels_an_unsafe_fix_and_does_not_prefer_it() {
+#[test]
+fn code_action_labels_an_unsafe_fix_and_does_not_prefer_it() {
     // An Unsafe fix (here `replace`, default Unsafe) IS offered as a quick-fix
     // (human-in-the-loop), but its title is labeled `(unsafe)` and it is NOT
     // marked preferred -- so clicking it is a visible, deliberate opt-in (the
     // LSP analogue of `--unsafe-fixes`), never an editor auto-apply.
-    use tower_lsp::lsp_types::{
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -1257,8 +1422,7 @@ async fn code_action_labels_an_unsafe_fix_and_does_not_prefer_it() {
     let session = build_session(&root)
         .expect("build_session ok")
         .expect("config present");
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
     let uri = Url::from_file_path(root.join("a.txt")).unwrap();
     let finding = Finding {
         range: Range::new(Position::new(0, 2), Position::new(0, 6)),
@@ -1267,10 +1431,13 @@ async fn code_action_labels_an_unsafe_fix_and_does_not_prefer_it() {
         message: "forbidden".to_string(),
         line: Some(1),
         column: Some(3),
+        has_path: true,
+        baseline_key: None,
         policy_url: None,
         fixable: true,
         sensitive: false,
         per_file: true,
+        is_pattern_hint: false,
         description: None,
         docs_url: None,
         related_information: Vec::new(),
@@ -1293,11 +1460,7 @@ async fn code_action_labels_an_unsafe_fix_and_does_not_prefer_it() {
         work_done_progress_params: WorkDoneProgressParams::default(),
         partial_result_params: PartialResultParams::default(),
     };
-    let resp = backend
-        .code_action(params)
-        .await
-        .expect("code_action ok")
-        .expect("an action is offered");
+    let resp = backend.code_action(params).expect("an action is offered");
     let CodeActionOrCommand::CodeAction(action) = &resp[0] else {
         panic!("expected a CodeAction");
     };
@@ -1307,6 +1470,127 @@ async fn code_action_labels_an_unsafe_fix_and_does_not_prefer_it() {
         Some(true),
         "an Unsafe fix must not be auto-preferred"
     );
+}
+
+/// The code actions the server offers on the last line of each of `files`
+/// under `root`'s config, for a `no-todo` and an `erase` finding there, as
+/// `<file>: <title>`.
+fn offered_fix_actions(root: &Path, files: &[&str]) -> Vec<String> {
+    use lsp_types::{
+        CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
+    };
+    let mut session = Some(build_session(root).unwrap().unwrap());
+    let (backend, _rx) = test_server();
+    let mut offered = Vec::new();
+    for file in files {
+        let uri = Url::from_file_path(root.join(file)).unwrap();
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let line = u32::try_from(text.lines().count() - 1).unwrap();
+        let range = Range::new(Position::new(line, 2), Position::new(line, 6));
+        let findings = [
+            ("no-todo", Some(line as usize + 1), Some(3)),
+            ("erase", None, None),
+        ]
+        .map(|(id, line, column)| Finding {
+            line,
+            column,
+            rule_id: id.to_string(),
+            range,
+            fixable: true,
+            ..finding(None)
+        });
+        {
+            let mut st = backend.state.lock();
+            st.resource_ops = ResourceOpSupport::all();
+            if let Some(session) = session.take() {
+                install_session(&mut st, root, &uri, session);
+            } else {
+                let key = st.doc_config.values().next().unwrap().clone();
+                st.doc_config.insert(uri.clone(), key);
+            }
+            st.open.insert(uri.clone());
+            st.documents.insert(uri.clone(), text);
+            st.diagnostics.insert(uri.clone(), findings.to_vec());
+        }
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri },
+            range,
+            context: CodeActionContext {
+                diagnostics: vec![],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let actions = backend.code_action(params).unwrap_or_default();
+        for action in actions {
+            let CodeActionOrCommand::CodeAction(action) = action else {
+                panic!("expected a CodeAction");
+            };
+            offered.push(format!("{file}: {}", action.title));
+        }
+    }
+    offered
+}
+
+/// A code action from a rule an `extends:`'d ruleset shaped never edits
+/// alint's configuration (a config file, anything under `.alint.d/`, a file
+/// the configuration came from), as `alint fix` never writes it for one; nor
+/// does any rule's action edit a Git directory. The same rule declared in the
+/// user's own config is offered on the config files (the positive control).
+#[test]
+fn code_action_from_an_extended_rule_never_edits_alint_configuration() {
+    let rules = "version: 1\nrules:\n  - id: no-todo\n    kind: file_content_forbidden\n    \
+                 paths: \"**/*\"\n    pattern: \"TODO\"\n    level: error\n    \
+                 fix: { replace: { replacement: \"DONE\" } }\n  - id: erase\n    \
+                 kind: file_absent\n    paths: \"**/*.yml\"\n    level: error\n    \
+                 fix: { file_remove: {} }\n";
+    let files = [
+        ".alint.yml",
+        ".alint.d/extra.yml",
+        "rules.yml",
+        ".git/config.yml",
+        "notes.yml",
+    ];
+    for extended in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        if extended {
+            std::fs::write(root.join("rules.yml"), rules).unwrap();
+            std::fs::write(
+                root.join(".alint.yml"),
+                "version: 1\nextends: [./rules.yml]\n# TODO\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(root.join(".alint.yml"), format!("{rules}# TODO\n")).unwrap();
+            std::fs::write(root.join("rules.yml"), "# TODO\n").unwrap();
+        }
+        std::fs::create_dir_all(root.join(".alint.d")).unwrap();
+        std::fs::write(root.join(".alint.d/extra.yml"), "# TODO\n").unwrap();
+        std::fs::write(root.join("notes.yml"), "# TODO\n").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config.yml"), "# TODO\n").unwrap();
+        let offered = offered_fix_actions(root, &files);
+        if extended {
+            assert_eq!(
+                offered,
+                [
+                    "notes.yml: alint: fix `no-todo` (unsafe)",
+                    "notes.yml: alint: fix `erase` (unsafe)"
+                ],
+                "an extended rule edits no alint configuration"
+            );
+        } else {
+            // Every file but the Git directory's.
+            assert_eq!(offered.len(), 8, "the user's own rule: {offered:#?}");
+            assert!(
+                !offered.iter().any(|action| action.starts_with(".git/")),
+                "{offered:#?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1345,10 +1629,10 @@ fn located_lsp_path_maps_a_real_replace_fixer_to_utf16_text_edits() {
         text.as_bytes(),
         root,
     );
-    let ws = located_edits_to_workspace_edit(&edits, text, Path::new("a.txt"), root)
+    let uri = Url::from_file_path(root.join("a.txt")).unwrap();
+    let ws = located_edits_to_workspace_edit(&edits, text, &uri)
         .expect("the located edits map to a workspace edit");
     let changes = ws.changes.expect("located edits use the changes map");
-    let uri = Url::from_file_path(root.join("a.txt")).unwrap();
     let tes = &changes[&uri];
     assert_eq!(tes.len(), 2, "both TODO occurrences become TextEdits");
     assert!(tes.iter().all(|te| te.new_text == "DONE"));
@@ -1389,10 +1673,10 @@ fn code_action_offers_every_match_for_a_path_matches_replace() {
         text.as_bytes(),
         root,
     );
-    let ws = located_edits_to_workspace_edit(&edits, text, Path::new("app.json"), root)
+    let uri = Url::from_file_path(root.join("app.json")).unwrap();
+    let ws = located_edits_to_workspace_edit(&edits, text, &uri)
         .expect("the located edits map to a workspace edit");
     let changes = ws.changes.expect("located edits use the changes map");
-    let uri = Url::from_file_path(root.join("app.json")).unwrap();
     assert_eq!(
         changes[&uri].len(),
         2,
@@ -1474,7 +1758,7 @@ fn exit_code_follows_the_lsp_spec() {
 
 #[test]
 fn workspace_folders_keeps_every_root() {
-    use tower_lsp::lsp_types::WorkspaceFolder;
+    use lsp_types::WorkspaceFolder;
     let a = repo_root().join("a");
     let b = repo_root().join("b");
     let params = InitializeParams {
@@ -1505,11 +1789,11 @@ fn config_for_document_ignores_files_outside_every_folder() {
     assert_eq!(config_for_document(&doc, &[repo_root()]), None);
 }
 
-#[tokio::test]
-async fn code_action_withholds_fixes_over_the_fix_size_limit() {
+#[test]
+fn code_action_withholds_fixes_over_the_fix_size_limit() {
     // The LSP ignored `fix_size_limit`: `alint fix` skips an oversized
     // file, so the editor must not offer to fix it either.
-    use tower_lsp::lsp_types::{
+    use lsp_types::{
         CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -1523,8 +1807,7 @@ async fn code_action_withholds_fixes_over_the_fix_size_limit() {
     .unwrap();
     let session = build_session(&root).unwrap().unwrap();
     assert_eq!(session.engine.fix_size_limit(), Some(4));
-    let (service, _socket) = LspService::new(test_backend);
-    let backend = service.inner();
+    let (backend, _rx) = test_server();
     let uri = Url::from_file_path(root.join("a.txt")).unwrap();
     let mut f = finding(None);
     f.rule_id = "no-todo".to_string();
@@ -1544,7 +1827,7 @@ async fn code_action_withholds_fixes_over_the_fix_size_limit() {
         work_done_progress_params: WorkDoneProgressParams::default(),
         partial_result_params: PartialResultParams::default(),
     };
-    let resp = backend.code_action(params).await.expect("code_action ok");
+    let resp = backend.code_action(params);
     assert!(resp.is_none(), "oversized buffer gets no fix: {resp:?}");
 }
 
@@ -1558,4 +1841,587 @@ fn build_session_rejects_a_missing_baseline() {
     .unwrap();
     let err = build_session(dir.path()).expect_err("missing baseline is a config error");
     assert!(err.contains("baseline"), "{err}");
+}
+
+#[test]
+fn no_duplicate_keys_runs_on_per_file_did_change_hot_path_with_related_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: no-dup-keys\n    kind: no_duplicate_keys\n    \
+         paths: \"**/*.yml\"\n    level: error\n",
+    )
+    .unwrap();
+    let file_path = root.join("ci.yml");
+    std::fs::write(&file_path, "jobs:\n  build:\n    runs-on: ubuntu\n").unwrap();
+    let session = build_session(&root).unwrap().unwrap();
+    let (backend, _rx) = test_server();
+    let uri = Url::from_file_path(&file_path).unwrap();
+    {
+        let mut st = backend.state.lock();
+        install_session(&mut st, &root, &uri, session);
+        st.open.insert(uri.clone());
+    }
+
+    // Unsaved buffer introduces a duplicate top-level `jobs:` key on line 4.
+    let dup_text = "jobs:\n  build:\n    runs-on: ubuntu\njobs:\n  test:\n    runs-on: ubuntu\n";
+    backend.state.lock().versions.insert(uri.clone(), 1);
+    backend.reeval_file(uri.clone(), dup_text.to_string(), 1);
+    {
+        let st = backend.state.lock();
+        let findings = st.diagnostics.get(&uri).expect("diagnostics published");
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        let f = &findings[0];
+        assert_eq!(f.rule_id, "no-dup-keys");
+        assert!(
+            f.per_file,
+            "no_duplicate_keys must run on the per-file hot path"
+        );
+        assert_eq!(f.range.start, Position::new(3, 0));
+        assert_eq!(f.range.end, Position::new(3, 4));
+        assert_eq!(f.related_information.len(), 1);
+        assert_eq!(
+            f.related_information[0].location.range.start,
+            Position::new(0, 0)
+        );
+    }
+
+    // Fixing the duplicate in the buffer clears diagnostics immediately.
+    let clean_text = "jobs:\n  build:\n    runs-on: ubuntu\n";
+    backend.state.lock().versions.insert(uri.clone(), 2);
+    backend.reeval_file(uri.clone(), clean_text.to_string(), 2);
+    {
+        let st = backend.state.lock();
+        let findings = st.diagnostics.get(&uri).map_or(&[][..], Vec::as_slice);
+        assert!(
+            findings.is_empty(),
+            "expected clean diagnostics: {findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn code_action_never_deletes_or_edits_config_for_path_sensitive_finding() {
+    use lsp_types::{
+        CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
+    };
+
+    // CARGO_PKG_NAME is always set by Cargo during `cargo test`.
+    let pkg = std::env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME set by cargo test");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let cfg_text = "version: 1\nrules:\n  - id: forbid-secret-file\n    kind: file_absent\n    \
+         paths: \"{{env.CARGO_PKG_NAME}}\"\n    level: error\n    fix: { file_remove: {} }\n  \
+         - id: forbid-secret-word\n    kind: file_content_forbidden\n    \
+         paths: \"{{env.CARGO_PKG_NAME}}\"\n    pattern: \"version\"\n    level: error\n    \
+         fix: { replace: { replacement: \"CORRUPTED\" } }\n";
+    std::fs::write(root.join(".alint.yml"), cfg_text).unwrap();
+    std::fs::write(root.join(&pkg), "version: 1\n").unwrap();
+
+    let cfg_uri = Url::from_file_path(root.join(".alint.yml")).unwrap();
+    let check = check_workspace(
+        std::slice::from_ref(&root),
+        &[(cfg_uri.clone(), Some(cfg_text.to_string()))],
+        &Settings {
+            trusted: true,
+            ..Settings::default()
+        },
+        &alint_rules::builtin_registry(),
+    );
+    let (backend, _rx) = test_server();
+    {
+        let mut st = backend.state.lock();
+        st.folders = vec![root.clone()];
+        st.resource_ops = ResourceOpSupport::all();
+        st.open.insert(cfg_uri.clone());
+        st.documents.insert(cfg_uri.clone(), cfg_text.to_string());
+        st.versions.insert(cfg_uri.clone(), 1);
+        let docs = vec![(cfg_uri.clone(), Some(cfg_text.to_string()), Some(1), None)];
+        let _ = apply_check(&mut st, &docs, check, &LspOptions::default());
+        let findings = st
+            .diagnostics
+            .get(&cfg_uri)
+            .expect("path-sensitive findings anchored on .alint.yml");
+        assert_eq!(findings.len(), 2, "{findings:#?}");
+        assert!(findings.iter().all(|f| f.sensitive && !f.has_path));
+        for f in findings {
+            let md = render_finding(f);
+            assert!(
+                md.contains("withheld from LSP for sensitive findings"),
+                "hover must note withheld fix: {md}"
+            );
+        }
+    }
+    let resp = backend.code_action(CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: cfg_uri },
+        range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+        context: CodeActionContext::default(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    });
+    assert!(
+        resp.is_none(),
+        "path_sensitive findings must never offer codeAction on .alint.yml: {resp:?}"
+    );
+}
+
+#[test]
+fn code_action_never_leaks_secret_path_via_create_file() {
+    use lsp_types::{
+        CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let cfg_text = "version: 1\nrules:\n  - id: require-secret-file\n    kind: file_exists\n    \
+         paths: \"{{env.CARGO_PKG_NAME}}\"\n    level: error\n    \
+         fix: { file_create: { content: \"x\\n\" } }\n";
+    std::fs::write(root.join(".alint.yml"), cfg_text).unwrap();
+
+    let cfg_uri = Url::from_file_path(root.join(".alint.yml")).unwrap();
+    let check = check_workspace(
+        std::slice::from_ref(&root),
+        &[(cfg_uri.clone(), Some(cfg_text.to_string()))],
+        &Settings {
+            trusted: true,
+            ..Settings::default()
+        },
+        &alint_rules::builtin_registry(),
+    );
+    let (backend, _rx) = test_server();
+    {
+        let mut st = backend.state.lock();
+        st.folders = vec![root.clone()];
+        st.resource_ops = ResourceOpSupport::all();
+        st.open.insert(cfg_uri.clone());
+        st.documents.insert(cfg_uri.clone(), cfg_text.to_string());
+        st.versions.insert(cfg_uri.clone(), 1);
+        let docs = vec![(cfg_uri.clone(), Some(cfg_text.to_string()), Some(1), None)];
+        let _ = apply_check(&mut st, &docs, check, &LspOptions::default());
+        assert!(
+            st.diagnostics
+                .get(&cfg_uri)
+                .is_some_and(|fs| fs.len() == 1 && fs[0].sensitive)
+        );
+    }
+    let resp = backend.code_action(CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: cfg_uri },
+        range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+        context: CodeActionContext::default(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    });
+    assert!(
+        resp.is_none(),
+        "path_sensitive create_file must never leak env path via LSP: {resp:?}"
+    );
+}
+
+#[test]
+fn byte_offset_to_position_and_located_edits_handle_leading_bom_and_reject_mid_scalar() {
+    let text = "\u{feff}a\u{1F600}TODO\n";
+    // Leading UTF-8 BOM (bytes 0..3) is zero-width, matching SourceRange.
+    assert_eq!(byte_offset_to_position(text, 0), Position::new(0, 0));
+    assert_eq!(byte_offset_to_position(text, 3), Position::new(0, 0));
+    let todo = text.find("TODO").unwrap();
+    assert_eq!(
+        byte_offset_to_position(text, todo),
+        Position::new(0, 3),
+        "'a'=1 unit + emoji=2 units => TODO starts at col 3, not 4"
+    );
+
+    let uri = Url::from_file_path(repo_root().join("a.txt")).unwrap();
+    let valid_edit = CollectedEdit {
+        edit: FixEdit::ReplaceRange {
+            path: PathBuf::from("a.txt"),
+            range: todo..todo + 4,
+            content: b"DONE".to_vec(),
+        },
+        applicability: Applicability::Safe,
+        verify: alint_core::EditVerifier::None,
+        isolation_group: None,
+    };
+    let ws = located_edits_to_workspace_edit(&[valid_edit], text, &uri).unwrap();
+    let te = &ws.changes.unwrap()[&uri][0];
+    assert_eq!(
+        te.range,
+        Range::new(Position::new(0, 3), Position::new(0, 7))
+    );
+
+    // Mid-UTF-8-scalar range (inside the 4-byte emoji) must be rejected cleanly.
+    let emoji_start = text.find('\u{1F600}').unwrap();
+    let mid_scalar = CollectedEdit {
+        edit: FixEdit::ReplaceRange {
+            path: PathBuf::from("a.txt"),
+            range: emoji_start + 1..emoji_start + 2,
+            content: b"x".to_vec(),
+        },
+        applicability: Applicability::Safe,
+        verify: alint_core::EditVerifier::None,
+        isolation_group: None,
+    };
+    assert!(
+        located_edits_to_workspace_edit(&[mid_scalar], text, &uri).is_none(),
+        "mid-scalar ReplaceRange must return None rather than corrupting UTF-8"
+    );
+}
+
+#[test]
+fn check_workspace_preserves_no_bom_when_editor_strips_bom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: bom\n    kind: no_bom\n    paths: '*.txt'\n    level: error\n",
+    )
+    .unwrap();
+    let file = root.join("bom.txt");
+    std::fs::write(&file, b"\xef\xbb\xbfhello\n").unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    // Editor opens the file and strips the BOM from the LSP buffer text.
+    let check = check_workspace(
+        std::slice::from_ref(&root),
+        &[(uri, Some("hello\n".to_string()))],
+        &Settings {
+            trusted: true,
+            ..Settings::default()
+        },
+        &alint_rules::builtin_registry(),
+    );
+    let (_, run) = check.runs.into_iter().next().expect("one config run");
+    let run = run.expect("config run succeeds");
+    let findings = run.by_path.get(&file).expect("no_bom finding preserved");
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].rule_id, "bom");
+}
+
+#[test]
+fn hover_and_code_action_match_zero_width_source_ranges() {
+    use lsp_types::{
+        CodeActionContext, PartialResultParams, TextDocumentIdentifier, TextDocumentPositionParams,
+        WorkDoneProgressParams,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(
+        root.join(".editorconfig"),
+        "root = true\n[*]\ninsert_final_newline = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: ec\n    kind: editorconfig_conforms\n    \
+         paths: '*.txt'\n    level: error\n  - id: eol\n    kind: final_newline\n    \
+         paths: '*.txt'\n    level: error\n    fix: { file_append_final_newline: {} }\n",
+    )
+    .unwrap();
+    let file = root.join("a.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let check = check_workspace(
+        std::slice::from_ref(&root),
+        &[(uri.clone(), Some("hello".to_string()))],
+        &Settings {
+            trusted: true,
+            ..Settings::default()
+        },
+        &alint_rules::builtin_registry(),
+    );
+    let (backend, _rx) = test_server();
+    let eof_pos = {
+        let mut st = backend.state.lock();
+        st.folders = vec![root.clone()];
+        st.open.insert(uri.clone());
+        st.documents.insert(uri.clone(), "hello".to_string());
+        st.versions.insert(uri.clone(), 1);
+        let docs = vec![(uri.clone(), Some("hello".to_string()), Some(1), None)];
+        let _ = apply_check(&mut st, &docs, check, &LspOptions::default());
+        let findings = st.diagnostics.get_mut(&uri).expect("editorconfig finding");
+        let ec = findings
+            .iter()
+            .find(|f| f.rule_id == "ec")
+            .expect("editorconfig_conforms finding");
+        assert_eq!(
+            ec.range.start, ec.range.end,
+            "missing final newline emits a zero-width SourceRange"
+        );
+        let eof = ec.range.start;
+        // Also collapse the fixable `eol` finding to the same zero-width EOF range
+        // to verify cursor-positioned `code_action` overlaps zero-width markers.
+        let eol = findings
+            .iter_mut()
+            .find(|f| f.rule_id == "eol")
+            .expect("file_ends_with_newline finding");
+        eol.range = Range::new(eof, eof);
+        eof
+    };
+
+    let hover = backend
+        .hover(HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: eof_pos,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        })
+        .expect("hover matches zero-width range");
+    let HoverContents::Markup(markup) = hover.contents else {
+        panic!("expected markdown hover");
+    };
+    assert!(markup.value.contains("`ec`"), "{markup:?}");
+
+    let actions = backend
+        .code_action(CodeActionParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(eof_pos, eof_pos),
+            context: CodeActionContext::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+        .expect("cursor-positioned code_action matches zero-width range");
+    assert_eq!(actions.len(), 1);
+}
+
+#[test]
+fn code_action_deduplicates_overlapping_findings_and_preserves_is_preferred() {
+    use lsp_types::{
+        CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: v-pins\n    kind: json_path_matches\n    \
+         paths: '*.json'\n    path: '$.deps.*'\n    matches: '^v'\n    level: error\n    \
+         fix: { replace: { pattern: '^', replacement: 'v', applicability: safe } }\n",
+    )
+    .unwrap();
+    let file = root.join("app.json");
+    let text = "{\n  \"deps\": {\n    \"a\": \"1.0\",\n    \"b\": \"2.0\"\n  }\n}\n";
+    std::fs::write(&file, text).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let check = check_workspace(
+        std::slice::from_ref(&root),
+        &[(uri.clone(), Some(text.to_string()))],
+        &Settings {
+            trusted: true,
+            ..Settings::default()
+        },
+        &alint_rules::builtin_registry(),
+    );
+    let (backend, _rx) = test_server();
+    {
+        let mut st = backend.state.lock();
+        st.folders = vec![root.clone()];
+        st.open.insert(uri.clone());
+        st.documents.insert(uri.clone(), text.to_string());
+        st.versions.insert(uri.clone(), 1);
+        let docs = vec![(uri.clone(), Some(text.to_string()), Some(1), None)];
+        let _ = apply_check(&mut st, &docs, check, &LspOptions::default());
+        assert_eq!(
+            st.diagnostics.get(&uri).map(Vec::len),
+            Some(2),
+            "expected two json_path_matches findings"
+        );
+    }
+
+    let actions = backend
+        .code_action(CodeActionParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(Position::new(0, 0), Position::new(6, 0)),
+            context: CodeActionContext::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+        .expect("single deduplicated quick-fix");
+    assert_eq!(actions.len(), 1, "must not duplicate actions per finding");
+    let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
+        panic!("expected CodeAction");
+    };
+    assert_eq!(action.is_preferred, Some(true));
+    assert_eq!(
+        action.diagnostics.as_ref().map(Vec::len),
+        Some(2),
+        "single action must attach both overlapping diagnostics"
+    );
+}
+
+#[test]
+fn code_action_honors_baseline_for_located_structured_fixer() {
+    use lsp_types::{
+        CodeActionContext, PartialResultParams, TextDocumentIdentifier, WorkDoneProgressParams,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let rule = "rules:\n  - id: v-pins\n    kind: json_path_matches\n    \
+                paths: '*.json'\n    path: '$.deps.*'\n    matches: '^v'\n    level: error\n    \
+                fix: { replace: { pattern: '^', replacement: 'v', applicability: safe } }\n";
+    std::fs::write(root.join(".alint.yml"), format!("version: 1\n{rule}")).unwrap();
+    let file = root.join("app.json");
+    // Grandfather `a: "1.0"` into the baseline.
+    std::fs::write(&file, "{\"deps\": {\"a\": \"1.0\"}}").unwrap();
+    let session = build_session(&root).unwrap().unwrap();
+    let initial_report = session.engine.run(&session.root, &session.index).unwrap();
+    let baseline = Baseline::from_fingerprints(
+        None,
+        initial_report.results.iter().flat_map(|r| {
+            r.violations.iter().map(|v| {
+                let bytes = std::fs::read(root.join(v.path.as_deref().unwrap())).unwrap();
+                alint_core::baseline::FingerprintedViolation {
+                    rule_id: r.rule_id.to_string(),
+                    path: v.path.as_deref().map(|p| p.display().to_string()),
+                    fingerprint: alint_core::baseline::fingerprint(&r.rule_id, v, Some(&bytes)),
+                    message: None,
+                    path_free_identity: false,
+                }
+            })
+        }),
+    );
+    std::fs::write(root.join(".alint-baseline.json"), baseline.to_jsonl()).unwrap();
+
+    // Now add baseline to config and add a second LIVE violation `b: "2.0"`.
+    std::fs::write(
+        root.join(".alint.yml"),
+        format!("version: 1\nbaseline: .alint-baseline.json\n{rule}"),
+    )
+    .unwrap();
+    let text = "{\"deps\": {\"a\": \"1.0\", \"b\": \"2.0\"}}";
+    std::fs::write(&file, text).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let check = check_workspace(
+        std::slice::from_ref(&root),
+        &[(uri.clone(), Some(text.to_string()))],
+        &Settings {
+            trusted: true,
+            ..Settings::default()
+        },
+        &alint_rules::builtin_registry(),
+    );
+    let (backend, _rx) = test_server();
+    let live_range = {
+        let mut st = backend.state.lock();
+        st.folders = vec![root.clone()];
+        st.open.insert(uri.clone());
+        st.documents.insert(uri.clone(), text.to_string());
+        st.versions.insert(uri.clone(), 1);
+        let docs = vec![(uri.clone(), Some(text.to_string()), Some(1), None)];
+        let _ = apply_check(&mut st, &docs, check, &LspOptions::default());
+        let findings = st.diagnostics.get(&uri).expect("only live finding present");
+        assert_eq!(findings.len(), 1, "grandfathered finding must be filtered");
+        assert!(findings[0].baseline_key.is_some());
+        findings[0].range
+    };
+
+    let actions = backend
+        .code_action(CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: live_range,
+            context: CodeActionContext::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+        .expect("live finding offers a quick-fix");
+    assert_eq!(actions.len(), 1);
+    let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
+        panic!("expected CodeAction");
+    };
+    let edits = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+    assert_eq!(
+        edits.len(),
+        1,
+        "must edit ONLY the live node, not the baselined one: {edits:#?}"
+    );
+    assert!(
+        edits[0].new_text.contains("v2.0"),
+        "expected edit for live node 2.0, got: {edits:#?}"
+    );
+}
+
+#[test]
+fn code_action_respects_client_resource_operations_capability() {
+    use lsp_types::{
+        ClientCapabilities, CodeActionContext, PartialResultParams, ResourceOperationKind,
+        TextDocumentIdentifier, WorkDoneProgressParams, WorkspaceClientCapabilities,
+        WorkspaceEditClientCapabilities, WorkspaceFolder,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let cfg_text = "version: 1\nrules:\n  - id: need-readme\n    kind: file_exists\n    \
+         paths: README.md\n    level: error\n    fix: { file_create: { content: \"# Hi\\n\" } }\n";
+    std::fs::write(root.join(".alint.yml"), cfg_text).unwrap();
+    let cfg_uri = Url::from_file_path(root.join(".alint.yml")).unwrap();
+
+    for advertised in [false, true] {
+        let (backend, _rx) = test_server();
+        let capabilities = if advertised {
+            ClientCapabilities {
+                workspace: Some(WorkspaceClientCapabilities {
+                    workspace_edit: Some(WorkspaceEditClientCapabilities {
+                        document_changes: Some(true),
+                        resource_operations: Some(vec![ResourceOperationKind::Create]),
+                        ..WorkspaceEditClientCapabilities::default()
+                    }),
+                    ..WorkspaceClientCapabilities::default()
+                }),
+                ..ClientCapabilities::default()
+            }
+        } else {
+            ClientCapabilities::default()
+        };
+        backend.initialize(&InitializeParams {
+            workspace_folders: Some(vec![WorkspaceFolder {
+                uri: Url::from_file_path(&root).unwrap(),
+                name: "repo".to_string(),
+            }]),
+            capabilities,
+            initialization_options: Some(serde_json::json!({ "trusted": true })),
+            ..InitializeParams::default()
+        });
+        let check = check_workspace(
+            std::slice::from_ref(&root),
+            &[(cfg_uri.clone(), Some(cfg_text.to_string()))],
+            &Settings {
+                trusted: true,
+                ..Settings::default()
+            },
+            &alint_rules::builtin_registry(),
+        );
+        {
+            let mut st = backend.state.lock();
+            st.open.insert(cfg_uri.clone());
+            st.documents.insert(cfg_uri.clone(), cfg_text.to_string());
+            st.versions.insert(cfg_uri.clone(), 1);
+            let docs = vec![(cfg_uri.clone(), Some(cfg_text.to_string()), Some(1), None)];
+            let _ = apply_check(&mut st, &docs, check, &LspOptions::default());
+        }
+        let resp = backend.code_action(CodeActionParams {
+            text_document: TextDocumentIdentifier {
+                uri: cfg_uri.clone(),
+            },
+            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+            context: CodeActionContext::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        });
+        if advertised {
+            assert!(
+                resp.is_some(),
+                "expected create_file action when advertised"
+            );
+        } else {
+            assert!(
+                resp.is_none(),
+                "create_file action must be omitted without resourceOperations: {resp:?}"
+            );
+        }
+    }
 }

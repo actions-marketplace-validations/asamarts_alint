@@ -70,6 +70,11 @@ pub(super) fn generate_rules_pages(
     // spelling so aliases resolve to their canonical branch.
     let schema = load_config_schema(&workspace.join(docs_paths::SCHEMA_JSON))?;
     let kind_branches = build_kind_branch_index(&schema);
+    // A kind only a `version: 2` config may use (`constraint`) has its branch
+    // in the draft version 2 schema alone.
+    let v2_schema = load_config_schema(&workspace.join(docs_paths::SCHEMA_V2_JSON))?;
+    let v2_branches = build_kind_branch_index(&v2_schema);
+    let schemas = [(&schema, &kind_branches), (&v2_schema, &v2_branches)];
 
     // ADR-0014: scenarios carrying a `docs:` block render their kind's worked
     // example from the real fixture (tree + config + a live `alint check` run).
@@ -103,7 +108,13 @@ pub(super) fn generate_rules_pages(
             continue;
         }
         if lc.starts_with("fix operations") {
-            emit_concept_page(target_dir, "fix-operations", "Fix operations", &h2.body)?;
+            emit_concept_page(
+                target_dir,
+                "fix-operations",
+                "Fix operations",
+                &h2.body,
+                released,
+            )?;
             continue;
         }
         if lc.starts_with("nested") {
@@ -112,6 +123,7 @@ pub(super) fn generate_rules_pages(
                 "nested-configs",
                 "Nested .alint.yml (monorepo layering)",
                 &h2.body,
+                released,
             )?;
             continue;
         }
@@ -129,8 +141,7 @@ pub(super) fn generate_rules_pages(
             &family_dir,
             &family_slug,
             &known_kinds,
-            &schema,
-            &kind_branches,
+            &schemas,
             &mut kind_to_family,
             &mut all_kinds,
             &mut missing_examples,
@@ -241,8 +252,10 @@ fn process_family_h3s(
     family_dir: &Path,
     family_slug: &str,
     known_kinds: &std::collections::HashSet<String>,
-    schema: &serde_json::Value,
-    kind_branches: &std::collections::HashMap<String, serde_json::Value>,
+    schemas: &[(
+        &serde_json::Value,
+        &std::collections::HashMap<String, serde_json::Value>,
+    )],
     kind_to_family: &mut std::collections::HashMap<String, String>,
     all_kinds: &mut Vec<KindEntry>,
     missing_examples: &mut Vec<String>,
@@ -361,12 +374,14 @@ fn process_family_h3s(
                     .collect()
             })
             .unwrap_or_default();
-        let summary = first_sentence(&clean_body);
         // Release-gate the prose the same way the Options table is gated:
         // drop `<!-- alint:since=X -->` blocks describing capability newer than
         // the released version. Computed once per H3 (a multi-kind heading's
-        // siblings share it). See ADR-0007 / documentation-drift.md P1.
+        // siblings share it). See ADR-0007 / documentation-drift.md P1. The
+        // summary is taken from the gated body, so an unreleased opening
+        // paragraph never becomes the index summary.
         let page_body = strip_unreleased_prose(&clean_body, released);
+        let summary = first_sentence(&page_body);
         for kind in &group_kinds {
             kind_order += 1;
             let siblings: Vec<&str> = group_kinds
@@ -374,9 +389,13 @@ fn process_family_h3s(
                 .filter(|k| *k != kind)
                 .map(String::as_str)
                 .collect();
-            let options_md = kind_branches
-                .get(kind)
-                .map(|branch| options_section(branch, schema, released));
+            // The first schema with the kind's branch: version 1's, then the
+            // draft version 2 schema's.
+            let options_md = schemas.iter().find_map(|(schema, branches)| {
+                branches
+                    .get(kind)
+                    .map(|branch| options_section(branch, schema, released))
+            });
             emit_rule_page(
                 family_dir,
                 kind,
@@ -394,12 +413,40 @@ fn process_family_h3s(
                 kind: kind.clone(),
                 family_title: h2.title.clone(),
                 family_slug: family_slug.to_string(),
-                summary: summary.clone(),
+                summary: index_summary(registry, kind, &summary),
                 categories: category_slugs.iter().copied().map(String::from).collect(),
             });
         }
     }
     Ok(())
+}
+
+/// A kind's summary as the rule indexes show it (the master index and each
+/// family's table): led by the config version it needs, as `rules list` marks
+/// it, when that is not version 1, so a reader of the index does not write it
+/// in a version 1 config.
+pub(crate) fn index_summary(
+    registry: &alint_core::RuleRegistry,
+    kind: &str,
+    summary: &str,
+) -> String {
+    match version_note(registry, kind) {
+        Some(note) => format!("_{note}._ {summary}"),
+        None => summary.to_string(),
+    }
+}
+
+/// `Version 2 only, experimental` for a kind only a config of `version: 2`
+/// (experimental) or later may use; nothing for a kind of version 1.
+pub(crate) fn version_note(registry: &alint_core::RuleRegistry, kind: &str) -> Option<String> {
+    let version = registry.min_config_version(kind);
+    let experimental = alint_dsl::EXPERIMENTAL_CONFIG_VERSIONS.contains(&version);
+    (version > 1).then(|| {
+        format!(
+            "Version {version} only{}",
+            if experimental { ", experimental" } else { "" }
+        )
+    })
 }
 
 #[derive(Clone)]
@@ -552,6 +599,8 @@ fn harvest_aliases(src: &str) -> std::collections::HashSet<String> {
 /// mistaken for an abbreviation and correctly ends the sentence. Markdown is
 /// left intact — the website rule index renders it directly; `kind_summary`
 /// (terminal) and `rule_meta_description` (SERP) strip it for their surfaces.
+/// A `<!-- alint:since=X -->` or `<!-- /alint:since -->` marker line is skipped,
+/// so a paragraph wrapped in a since-block never puts the marker in a summary.
 pub(super) fn first_sentence(body: &str) -> String {
     const ABBREV: &[&str] = &[
         "e.g", "i.e", "vs", "cf", "etc", "al", "resp", "approx", "fig", "no",
@@ -567,6 +616,9 @@ pub(super) fn first_sentence(body: &str) -> String {
             continue;
         }
         let trimmed = line.trim();
+        if trimmed.starts_with("<!-- alint:since=") || trimmed == "<!-- /alint:since -->" {
+            continue;
+        }
         if trimmed.is_empty() {
             if !paragraph.is_empty() {
                 break;
@@ -1266,7 +1318,13 @@ pub(crate) fn concept_view_id(slug: &str) -> Option<&'static str> {
 /// Emit a non-rule concept page (Fix operations, Nested
 /// configs). Lives under `concepts/` rather than `rules/` so
 /// the rules tree is purely about rule kinds.
-fn emit_concept_page(target_dir: &Path, slug: &str, title: &str, body: &str) -> Result<()> {
+fn emit_concept_page(
+    target_dir: &Path,
+    slug: &str,
+    title: &str,
+    body: &str,
+    released: Option<crate::rule_options_table::Version>,
+) -> Result<()> {
     let dir = target_dir.join("concepts");
     fs::create_dir_all(&dir)?;
     let mut page = String::new();
@@ -1292,7 +1350,8 @@ fn emit_concept_page(target_dir: &Path, slug: &str, title: &str, body: &str) -> 
         let _ = writeln!(&mut page, "<likec4-view view-id=\"{view}\"></likec4-view>");
         let _ = writeln!(&mut page);
     }
-    page.push_str(&promote_concept_headings(body.trim_start_matches('\n')));
+    let gated = strip_unreleased_prose(body, released);
+    page.push_str(&promote_concept_headings(gated.trim_start_matches('\n')));
     if !page.ends_with('\n') {
         page.push('\n');
     }

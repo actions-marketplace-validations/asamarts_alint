@@ -39,18 +39,8 @@ fn markerless_rule(
 }
 
 fn eval(r: &OrderedBlockRule, text: &str) -> Vec<Violation> {
-    let ctx = Context {
-        root: Path::new("/"),
-        index: &alint_core::FileIndex::from_entries(Vec::new()),
-        registry: None,
-        facts: None,
-        vars: None,
-        git_tracked: None,
-        git_blame: None,
-        analysis_time: None,
-        process_environment: None,
-        trace: None,
-    };
+    let index = alint_core::FileIndex::from_entries(Vec::new());
+    let ctx = Context::new(Path::new("/"), &index);
     r.evaluate_file(&ctx, Path::new("f.txt"), text.as_bytes())
         .unwrap()
 }
@@ -473,21 +463,74 @@ fn sorted_numeric_comparator() {
 }
 
 #[test]
-fn leading_int_parses_beyond_i64() {
-    // F3: u64-range identifiers (snowflakes / ns timestamps) must parse, so
-    // they sort numerically rather than falling back to a wrong lexical order.
+fn leading_int_parses_arbitrary_precision_integers() {
+    // F3 + D4#12: u64-range and >i128 identifiers parse without overflowing, so
+    // `Comparator::Numeric` defines a strict total order across all integers.
     assert_eq!(
         leading_int("9999999999999999999"),
-        Some(9_999_999_999_999_999_999)
+        Some((false, "9999999999999999999"))
     );
     assert_eq!(
         leading_int("100000000000000000000"),
-        Some(100_000_000_000_000_000_000)
+        Some((false, "100000000000000000000"))
     );
-    assert_eq!(leading_int("-42x"), Some(-42));
+    assert_eq!(leading_int("-42x"), Some((true, "42")));
+    assert_eq!(leading_int("-0"), Some((false, "0")));
+    assert_eq!(leading_int("007"), Some((false, "7")));
     assert!(leading_int("abc").is_none());
-    // A 40-digit integer overflows even i128 -> None (lexical fallback).
-    assert!(leading_int(&"9".repeat(40)).is_none());
+    let forty_nines = "9".repeat(40);
+    assert_eq!(
+        leading_int(&forty_nines),
+        Some((false, forty_nines.as_str()))
+    );
+}
+
+#[test]
+fn numeric_comparator_is_a_strict_total_order_on_mixed_and_huge_inputs() {
+    let inputs = [
+        "-99999999999999999999999999999999999999999",
+        "-10",
+        "-2",
+        "-0",
+        "0",
+        "2",
+        "10",
+        "99999999999999999999999999999999999999998",
+        "99999999999999999999999999999999999999999",
+        "alpha",
+        "beta",
+    ];
+    for a in inputs {
+        for b in inputs {
+            let ab = Comparator::Numeric.order(a, b);
+            let ba = Comparator::Numeric.order(b, a);
+            assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a:?} vs {b:?}");
+            for c in inputs {
+                let bc = Comparator::Numeric.order(b, c);
+                let ac = Comparator::Numeric.order(a, c);
+                if ab.is_le() && bc.is_le() {
+                    assert!(
+                        ac.is_le(),
+                        "transitivity failed for {a:?} <= {b:?} <= {c:?}"
+                    );
+                }
+            }
+        }
+    }
+    let unsorted = format!(
+        "# keep-sorted start\nalpha\n{0}9\n2\n{0}8\n-10\n# keep-sorted end\n",
+        "9".repeat(40)
+    );
+    let sorted = sort_fixer(Comparator::Numeric, false)
+        .sorted(&unsorted)
+        .unwrap();
+    assert_eq!(
+        sorted,
+        format!(
+            "# keep-sorted start\n-10\n2\n{0}8\n{0}9\nalpha\n# keep-sorted end\n",
+            "9".repeat(40)
+        )
+    );
 }
 
 #[test]
@@ -675,15 +718,7 @@ fn apply_sorts_the_file_on_disk() {
     let tmp = TempDir::new().unwrap();
     let t = "# keep-sorted start\ncharlie\nalpha\nbravo\n# keep-sorted end\n";
     std::fs::write(tmp.path().join("f.txt"), t).unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), false);
     let outcome = sort_fixer(Comparator::Lexical, false)
         .apply(&Violation::new("x").with_path(Path::new("f.txt")), &ctx)
         .unwrap();
@@ -700,15 +735,7 @@ fn apply_dry_run_leaves_disk_untouched() {
     let tmp = TempDir::new().unwrap();
     let t = "# keep-sorted start\nb\na\n# keep-sorted end\n";
     std::fs::write(tmp.path().join("f.txt"), t).unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: true,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), true);
     let outcome = sort_fixer(Comparator::Lexical, false)
         .apply(&Violation::new("x").with_path(Path::new("f.txt")), &ctx)
         .unwrap();
@@ -725,15 +752,7 @@ fn apply_skips_an_already_sorted_file() {
     let tmp = TempDir::new().unwrap();
     let t = "# keep-sorted start\na\nb\n# keep-sorted end\n";
     std::fs::write(tmp.path().join("f.txt"), t).unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), false);
     let outcome = sort_fixer(Comparator::Lexical, false)
         .apply(&Violation::new("x").with_path(Path::new("f.txt")), &ctx)
         .unwrap();
@@ -754,15 +773,7 @@ fn apply_declines_an_unclosed_finding_even_with_an_unsorted_block() {
     // An unsorted block: without the guard, apply(unclosed) would sort it.
     let t = "# keep-sorted start\nb\na\n# keep-sorted end\n";
     std::fs::write(tmp.path().join("f.txt"), t).unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), false);
     let outcome = sort_fixer(Comparator::Lexical, false)
         .apply(
             &Violation::new("x")
@@ -991,15 +1002,7 @@ fn insert_line_apply_declines_a_non_require_finding() {
     use tempfile::TempDir;
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("f.txt"), "b\na\n").unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), false);
     let outcome = insert_fixer(Comparator::Lexical)
         .apply(
             &Violation::new("x")
@@ -1023,15 +1026,7 @@ fn insert_line_apply_splices_on_disk() {
     use tempfile::TempDir;
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("CODEOWNERS"), "*.md @docs\n*.rs @rust\n").unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), false);
     let outcome = insert_fixer(Comparator::Lexical)
         .apply(
             &Violation::new("x")
@@ -1151,15 +1146,7 @@ fn sort_apply_reports_the_require_specific_skip_reason() {
     use tempfile::TempDir;
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("f.txt"), "b\na\n").unwrap();
-    let ctx = FixContext {
-        root: tmp.path(),
-        dry_run: false,
-        fix_size_limit: None,
-        allow_out_of_root: false,
-        compose: None,
-        stage_ops: None,
-        process_environment: None,
-    };
+    let ctx = FixContext::new(tmp.path(), false);
     let outcome = sort_fixer(Comparator::Lexical, false)
         .apply(
             &Violation::new("required line \"m\" is missing")

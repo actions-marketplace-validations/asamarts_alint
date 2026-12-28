@@ -21,7 +21,7 @@ if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 VER="${TAG#v}"                        # 0.16.0
-IMAGE="ghcr.io/asamarts/alint"
+IMAGE="ghcr.io/zeropier/alint"
 DOCKER="${DOCKER:-docker}"
 RETRY_MAX="${RETRY_MAX:-6}"
 RETRY_SLEEP="${RETRY_SLEEP:-30}"
@@ -118,10 +118,65 @@ smoke_policy_test() {
 # signature actually verified (the workflow installs cosign v3 for this leg),
 # and the log is kept so the caller can prove the verification ran instead of
 # being silently skipped.
+# Track temporary files/dirs created during smoke runs and clean them up on exit.
+SMOKE_TMP_PATHS=()
+cleanup_smoke_tmp() {
+  local p
+  for p in "${SMOKE_TMP_PATHS[@]}"; do
+    [[ -n "$p" ]] && rm -rf "$p"
+  done
+}
+trap cleanup_smoke_tmp EXIT
+
 INSTALL_LOG="$(mktemp)"
+SMOKE_TMP_PATHS+=("$INSTALL_LOG")
 install_via_script() {
   curl -fsSL https://alint.org/install.sh \
     | ALINT_VERSION="$TAG" ALINT_REQUIRE_VERIFY="$REQUIRE_VERIFY" bash 2>&1 | tee "$INSTALL_LOG"
+}
+
+# From v0.22.1 the npm binary ships in a per-platform package that the shim
+# names as an optionalDependency (ADR-0031). Install into a fresh project, as
+# most users do: npx must run alint, the platform package must be the one the
+# shim runs, npm must verify every package's registry signature and provenance
+# attestation, and an install without optional dependencies must say how to fix
+# itself rather than fail obscurely.
+FIRST_NPM_PLATFORM_RELEASE="0.22.1"
+smoke_npm_project() {
+  local proj omitted audit platform_pkg attested
+  proj="$(mktemp -d)"
+  omitted="$(mktemp -d)"
+  SMOKE_TMP_PATHS+=("$proj" "$omitted")
+  (cd "$proj" && npm init -y >/dev/null && retry npm install --no-fund --no-audit "@asamarts/alint@${VER}")
+  (cd "$proj" && assert_version npx --no-install alint --version)
+  if ! version_ge "$VER" "$FIRST_NPM_PLATFORM_RELEASE"; then
+    echo "  [smoke] note: ${TAG} predates the npm platform packages (first: v${FIRST_NPM_PLATFORM_RELEASE})"
+    return 0
+  fi
+  platform_pkg="@asamarts/alint-$(node -p 'process.platform + "-" + process.arch')"
+  if [[ "$(cd "$proj" && node -p "require('${platform_pkg}/package.json').version" 2>/dev/null)" != "$VER" ]]; then
+    echo "  [smoke] FAIL: ${platform_pkg}@${VER} is not installed beside @asamarts/alint" >&2
+    return 1
+  fi
+  echo "  [smoke] OK: ${platform_pkg}@${VER} carries the binary"
+  if ! audit="$(cd "$proj" && npm audit signatures 2>&1)"; then
+    echo "  [smoke] FAIL: npm audit signatures: ${audit}" >&2
+    return 1
+  fi
+  attested="$(printf '%s\n' "$audit" | sed -nE 's/^([0-9]+) packages? ha(s|ve) (a )?verified attestations?.*/\1/p')"
+  if [[ "${attested:-0}" -lt 2 ]]; then
+    echo "  [smoke] FAIL: expected verified attestations for the shim and ${platform_pkg}: ${audit}" >&2
+    return 1
+  fi
+  echo "  [smoke] OK: npm verified ${attested} provenance attestations"
+  (cd "$omitted" && npm init -y >/dev/null && retry npm install --no-fund --no-audit --omit=optional "@asamarts/alint@${VER}")
+  local out rc=0
+  out="$(cd "$omitted" && npx --no-install alint --version 2>&1)" || rc=$?
+  if [[ "$rc" -ne 1 || "$out" != *"--omit=optional"* ]]; then
+    echo "  [smoke] FAIL: --omit=optional install: exit ${rc}, expected 1 with the reinstall hint: ${out}" >&2
+    return 1
+  fi
+  echo "  [smoke] OK: an install without optional dependencies explains the fix"
 }
 
 echo "==> smoke: channel=${CHANNEL} tag=${TAG} ver=${VER} floating=${SMOKE_FLOATING:-0}"
@@ -160,6 +215,7 @@ case "$CHANNEL" in
     assert_version alint --version
     smoke_policy_test alint
     check_floating "$(npm view "@asamarts/alint" version 2>/dev/null)"
+    smoke_npm_project
     ;;
   docker)
     retry "$DOCKER" pull "${IMAGE}:${VER}"
@@ -179,16 +235,16 @@ case "$CHANNEL" in
       exit 0
     fi
     # Homebrew 6.x refuses formulae from an "untrusted" third-party tap in
-    # non-interactive CI ("Refusing to load formula asamarts/alint/alint from
-    # untrusted tap asamarts/alint"; the `brew install` never lands alint, so the
+    # non-interactive CI ("Refusing to load formula zeropier/alint/alint from
+    # untrusted tap zeropier/alint"; the `brew install` never lands alint, so the
     # later `alint --version` is command-not-found -> exit 127). The gate is TAP
     # TRUST -- v0.15.2's env-var attempt (NO_INSTALL_FROM_API + an allowlist) did
     # NOT clear it, because trust is a separate mechanism with no env override.
     # `brew trust --tap` records the tap in ~/.homebrew/trust.json so the install
     # is allowed; NO_INSTALL_FROM_API keeps brew reading from the tapped clone.
     export HOMEBREW_NO_INSTALL_FROM_API=1
-    brew tap asamarts/alint 2>/dev/null || true
-    brew trust --tap asamarts/alint || echo "  [smoke] note: 'brew trust --tap' failed/absent on $(brew --version 2>/dev/null | head -1)"
+    brew tap zeropier/alint 2>/dev/null || true
+    brew trust --tap zeropier/alint || echo "  [smoke] note: 'brew trust --tap' failed/absent on $(brew --version 2>/dev/null | head -1)"
     echo "  [smoke] brew=$(brew --version 2>/dev/null | head -1)"
     hb_n=1
     while true; do
@@ -219,14 +275,40 @@ case "$CHANNEL" in
     # toolchain. See docs/design/distribution-pypi.md.
     export PATH="${HOME}/.local/bin:${PATH}"
     if ! command -v uvx >/dev/null 2>&1; then
-      retry bash -c 'curl -fsSL https://astral.sh/uv/install.sh | sh'
+      uv_ver="0.13.10"
+      case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64)
+          uv_asset="uv-x86_64-unknown-linux-gnu.tar.gz"
+          uv_sha256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          ;;
+        Linux-aarch64|Linux-arm64)
+          uv_asset="uv-aarch64-unknown-linux-gnu.tar.gz"
+          uv_sha256="14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2"
+          ;;
+        *)
+          echo "  [smoke] FAIL: uvx not installed and no pinned uv tarball for $(uname -s)-$(uname -m)" >&2
+          exit 1
+          ;;
+      esac
+      uv_tmp="$(mktemp -d)"
+      SMOKE_TMP_PATHS+=("$uv_tmp")
+      mkdir -p "${HOME}/.local/bin"
+      retry curl -fsSL -o "${uv_tmp}/${uv_asset}" \
+        "https://github.com/astral-sh/uv/releases/download/${uv_ver}/${uv_asset}"
+      echo "${uv_sha256}  ${uv_tmp}/${uv_asset}" | sha256sum -c -
+      tar -xzf "${uv_tmp}/${uv_asset}" -C "${uv_tmp}"
+      uv_dir="${uv_tmp}/${uv_asset%.tar.gz}"
+      install -m 0755 "${uv_dir}/uv" "${HOME}/.local/bin/uv"
+      install -m 0755 "${uv_dir}/uvx" "${HOME}/.local/bin/uvx"
     fi
     retry uvx "alint@${VER}" --version
     assert_version uvx "alint@${VER}" --version
-    python3 -m venv /tmp/alint-pypi-smoke
-    retry /tmp/alint-pypi-smoke/bin/pip install --quiet "alint==${VER}"
-    assert_version /tmp/alint-pypi-smoke/bin/alint --version
-    smoke_policy_test /tmp/alint-pypi-smoke/bin/alint
+    pypi_venv="$(mktemp -d)"
+    SMOKE_TMP_PATHS+=("$pypi_venv")
+    python3 -m venv "$pypi_venv"
+    retry "$pypi_venv/bin/pip" install --quiet "alint==${VER}"
+    assert_version "$pypi_venv/bin/alint" --version
+    smoke_policy_test "$pypi_venv/bin/alint"
     # Unversioned resolve must serve VER when smoking the latest (no-op otherwise).
     check_floating "$(uvx alint --version 2>&1 | awk '/^alint [0-9]/ { print $2; exit }')"
     ;;

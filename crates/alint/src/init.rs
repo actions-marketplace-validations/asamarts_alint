@@ -8,7 +8,6 @@
 //! `.alint.yml`. The split keeps detection unit-testable against
 //! a tempdir without going through the CLI.
 
-use std::fs;
 use std::path::Path;
 
 /// What `detect` figured out about the repo at the path it was
@@ -18,6 +17,7 @@ use std::path::Path;
 pub struct Detection {
     pub languages: Vec<Language>,
     pub workspace: Option<WorkspaceFlavor>,
+    pub monorepo_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub enum Language {
     Python,
     Go,
     Java,
+    Dotnet,
+    Php,
 }
 
 impl Language {
@@ -37,6 +39,8 @@ impl Language {
             Self::Python => "alint://bundled/python@v1",
             Self::Go => "alint://bundled/go@v1",
             Self::Java => "alint://bundled/java@v1",
+            Self::Dotnet => "alint://bundled/dotnet@v1",
+            Self::Php => "alint://bundled/php@v1",
         }
     }
 
@@ -47,6 +51,8 @@ impl Language {
             Self::Python => "Python",
             Self::Go => "Go",
             Self::Java => "Java",
+            Self::Dotnet => ".NET",
+            Self::Php => "PHP",
         }
     }
 }
@@ -104,6 +110,12 @@ pub fn detect(root: &Path, with_monorepo: bool) -> Detection {
     {
         languages.push(Language::Java);
     }
+    if has_dotnet_root_manifest(root) {
+        languages.push(Language::Dotnet);
+    }
+    if root.join("composer.json").is_file() {
+        languages.push(Language::Php);
+    }
 
     let workspace = if with_monorepo {
         detect_workspace(root)
@@ -114,14 +126,57 @@ pub fn detect(root: &Path, with_monorepo: bool) -> Detection {
     Detection {
         languages,
         workspace,
+        monorepo_requested: with_monorepo,
     }
+}
+
+fn has_dotnet_root_manifest(root: &Path) -> bool {
+    if [
+        "global.json",
+        "Directory.Build.props",
+        "Directory.Packages.props",
+    ]
+    .iter()
+    .any(|f| root.join(f).is_file())
+    {
+        return true;
+    }
+    std::fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("csproj")
+                            || ext.eq_ignore_ascii_case("fsproj")
+                            || ext.eq_ignore_ascii_case("vbproj")
+                            || ext.eq_ignore_ascii_case("sln")
+                            || ext.eq_ignore_ascii_case("slnx")
+                    })
+        })
+    })
+}
+
+fn read_root_manifest(root: &Path, name: &str) -> Option<String> {
+    let rel = Path::new(name);
+    if alint_core::resolve_named_read(root, rel) != alint_core::NamedRead::InRoot {
+        return None;
+    }
+    let bytes = alint_core::bounded_file::read_regular_capped(
+        &root.join(rel),
+        alint_core::MAX_STRUCTURED_BYTES as u64,
+    )
+    .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn detect_workspace(root: &Path) -> Option<WorkspaceFlavor> {
     // Cargo: root Cargo.toml has a `[workspace]` table. Read +
     // grep — full TOML parsing is overkill for a string-shape
     // check.
-    if let Ok(content) = fs::read_to_string(root.join("Cargo.toml"))
+    if let Some(content) = read_root_manifest(root, "Cargo.toml")
         && content
             .lines()
             .any(|l| l.trim_start().starts_with("[workspace]"))
@@ -137,7 +192,7 @@ fn detect_workspace(root: &Path) -> Option<WorkspaceFlavor> {
     // Yarn / npm: root package.json contains a `"workspaces"`
     // field. Same string-shape check rather than full JSON
     // parsing.
-    if let Ok(content) = fs::read_to_string(root.join("package.json"))
+    if let Some(content) = read_root_manifest(root, "package.json")
         && content.contains("\"workspaces\"")
     {
         return Some(WorkspaceFlavor::Yarn);
@@ -164,7 +219,7 @@ pub fn render(detection: &Detection) -> String {
     out.push_str("# See https://alint.org for the full ruleset reference.\n");
     out.push('\n');
     out.push_str("version: 1\n");
-    if detection.workspace.is_some() {
+    if detection.workspace.is_some() || detection.monorepo_requested {
         // `nested_configs: true` lets each subdirectory layer
         // its own `.alint.yml` on top of this one — the canonical
         // shape for workspace-tier monorepos where individual
@@ -188,6 +243,8 @@ pub fn render(detection: &Detection) -> String {
         out.push_str("  - ");
         out.push_str(flavor.ruleset());
         out.push('\n');
+    } else if detection.monorepo_requested {
+        out.push_str("  - alint://bundled/monorepo@v1\n");
     }
     out
 }
@@ -375,6 +432,7 @@ mod tests {
         let det = Detection {
             languages: vec![Language::Rust, Language::Node],
             workspace: None,
+            monorepo_requested: false,
         };
         let out = render(&det);
         assert!(out.contains("rust@v1"));
@@ -387,6 +445,7 @@ mod tests {
         let det = Detection {
             languages: vec![Language::Rust],
             workspace: Some(WorkspaceFlavor::Cargo),
+            monorepo_requested: true,
         };
         let out = render(&det);
         assert!(out.contains("nested_configs: true"));
@@ -406,6 +465,7 @@ mod tests {
             let rendered = render(&Detection {
                 languages: Vec::new(),
                 workspace: Some(flavor),
+                monorepo_requested: true,
             });
             std::fs::write(&config_path, rendered).unwrap();
             let registry = alint_rules::builtin_registry();
@@ -440,6 +500,7 @@ mod tests {
         let det = Detection {
             languages: vec![Language::Rust],
             workspace: Some(WorkspaceFlavor::Cargo),
+            monorepo_requested: true,
         };
         let out = render(&det);
         assert!(out.contains("# Detected: Rust, Cargo workspace."));
@@ -450,5 +511,25 @@ mod tests {
         let det = Detection::default();
         let out = render(&det);
         assert!(!out.contains("# Detected:"));
+    }
+
+    #[test]
+    fn detects_dotnet_php_and_monorepo_flag_without_manifest() {
+        let tmp = td();
+        touch(tmp.path(), "App.csproj", "<Project />\n");
+        touch(tmp.path(), "composer.json", "{}\n");
+        let det = detect(tmp.path(), true);
+        assert!(det.languages.contains(&Language::Dotnet));
+        assert!(det.languages.contains(&Language::Php));
+        assert_eq!(det.workspace, None);
+        assert!(det.monorepo_requested);
+        let rendered = render(&det);
+        assert!(rendered.contains("alint://bundled/dotnet@v1"), "{rendered}");
+        assert!(rendered.contains("alint://bundled/php@v1"), "{rendered}");
+        assert!(rendered.contains("nested_configs: true"), "{rendered}");
+        assert!(
+            rendered.contains("alint://bundled/monorepo@v1"),
+            "{rendered}"
+        );
     }
 }

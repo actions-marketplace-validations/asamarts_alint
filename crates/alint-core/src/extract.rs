@@ -1,9 +1,9 @@
 //! Shared structured / line / regex extraction for the
 //! manifest-driven cross-file rules (`registry_paths_resolve`,
 //! `cross_file`, `file_graph`) and core-side predicates. One place so
-//! the one-of decode (`serde_yaml` can't decode an externally-tagged
-//! enum from a `{ key: value }` map; an untagged enum can't tell the
-//! structured `JSONPath` string variants apart) and the non-literal skip
+//! the one-of decode (an externally-tagged YAML enum cannot be decoded cleanly
+//! from a `{ key: value }` map with string variants; an untagged enum can't tell
+//! the structured `JSONPath` string variants apart) and the non-literal skip
 //! can't drift between consumers.
 
 use std::fmt;
@@ -13,7 +13,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json_path::JsonPath;
 
+use crate::relation::Segment;
+use crate::relation::key_paths::{EntryAt, EntryTable, PathId, PathStack};
 use crate::structured_format::Format;
+
+mod json_members;
+mod yaml_rows;
+pub(crate) use json_members::{JsonSyntax, TREE_MEMBER};
+use yaml_rows::yaml_entry_table;
 
 /// Runtime extraction mode, resolved from [`ExtractSpec`].
 #[derive(Clone)]
@@ -34,6 +41,10 @@ pub struct StructuredExtract {
     pub format: Format,
     pub query: String,
     pub path: JsonPath,
+    /// When `true` and `format == Format::Json`, parse using strict RFC 8259
+    /// JSON (rejecting comments, trailing commas, leading UTF-8 BOM, and
+    /// empty/whitespace-only files; ADR-0050 D7).
+    pub strict: bool,
 }
 
 impl fmt::Debug for Extract {
@@ -43,6 +54,7 @@ impl fmt::Debug for Extract {
                 .debug_tuple("Structured")
                 .field(&extract.format)
                 .field(&extract.query)
+                .field(&extract.strict)
                 .finish(),
             Self::Lines(options) => f.debug_tuple("Lines").field(options).finish(),
             Self::Regex(pattern) => f.debug_tuple("Regex").field(pattern).finish(),
@@ -56,6 +68,7 @@ impl fmt::Debug for StructuredExtract {
         f.debug_struct("StructuredExtract")
             .field("format", &self.format)
             .field("query", &self.query)
+            .field("strict", &self.strict)
             .finish_non_exhaustive()
     }
 }
@@ -65,12 +78,34 @@ impl Extract {
         format: Format,
         query: impl Into<String>,
     ) -> std::result::Result<Self, String> {
+        Self::structured_strict(format, query, false)
+    }
+
+    /// Build a structured extractor with optional strict RFC 8259 JSON mode
+    /// (ADR-0050 D7).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `strict` is set for a non-JSON format or if `query`
+    /// is not a valid RFC 9535 `JSONPath`.
+    pub fn structured_strict(
+        format: Format,
+        query: impl Into<String>,
+        strict: bool,
+    ) -> std::result::Result<Self, String> {
+        if strict && format != Format::Json {
+            return Err(format!(
+                "`strict: true` is only supported for JSON extraction, not {}",
+                format.label()
+            ));
+        }
         let query = query.into();
         let path = JsonPath::parse(&query).map_err(|e| format!("bad JSONPath {query:?}: {e}"))?;
         Ok(Self::Structured(StructuredExtract {
             format,
             query,
             path,
+            strict,
         }))
     }
 
@@ -82,39 +117,152 @@ impl Extract {
     }
 }
 
+/// Reject an explicit `null` on an optional [`ExtractSpec`] field so serde and
+/// JSON Schema agree (`{ json: null, strict: true }` and `{ yaml: "$.a", strict: null }`
+/// are both rejected).
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "an optional extract key written as null; give it a value, or leave the key out",
+        )),
+    }
+}
+
+fn no_default(schema: &mut schemars::Schema) {
+    schema.remove("default");
+}
+
 /// Exactly one of: toml/json/yaml/xml/dotenv/properties/ini/hcl (RFC 9535 `JSONPath` string), lines (object;
 /// optional `comment` prefix, default `#`), regex (string; capture group 1 is
 /// the value), `whole_file` (object `{}`; the entire file content as one value,
 /// for byte-level `cross_file` comparison; the non-literal skip does not apply).
+/// `json:` may additionally carry `strict: true` for RFC 8259 JSON parsing.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "extract_spec", extend("minProperties" = 1, "maxProperties" = 1))]
+#[schemars(
+    rename = "extract_spec",
+    extend(
+        "minProperties" = 1,
+        "maxProperties" = 2,
+        "if" = { "required": ["strict"] },
+        "then" = { "required": ["json"], "minProperties": 2, "maxProperties": 2 },
+        "else" = { "minProperties": 1, "maxProperties": 1 },
+    )
+)]
 pub struct ExtractSpec {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     toml: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     json: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     yaml: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     xml: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     dotenv: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     properties: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     ini: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     hcl: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "LinesOpts", transform = no_default)]
     lines: Option<LinesOpts>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String", transform = no_default)]
     regex: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "WholeFileOpts", transform = no_default)]
     whole_file: Option<WholeFileOpts>,
+    /// When `true` alongside `json:`, parse using strict RFC 8259 JSON
+    /// (rejecting comments, trailing commas, leading UTF-8 BOM, and empty
+    /// files). Rejected with any non-`json` extractor.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "bool", transform = no_default)]
+    strict: Option<bool>,
 }
 
 impl ExtractSpec {
+    pub(crate) fn for_each_template<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
+        for q in [
+            self.toml.as_deref(),
+            self.json.as_deref(),
+            self.yaml.as_deref(),
+            self.xml.as_deref(),
+            self.dotenv.as_deref(),
+            self.properties.as_deref(),
+            self.ini.as_deref(),
+            self.hcl.as_deref(),
+            self.regex.as_deref(),
+            self.lines.as_ref().map(|l| l.comment.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(q);
+        }
+    }
+
+    pub(crate) fn render_templates(&self, tokens: &crate::template::PathTokens) -> Self {
+        Self {
+            toml: self
+                .toml
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            json: self
+                .json
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            yaml: self
+                .yaml
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            xml: self
+                .xml
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            dotenv: self
+                .dotenv
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            properties: self
+                .properties
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            ini: self
+                .ini
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            hcl: self
+                .hcl
+                .as_deref()
+                .map(|q| crate::template::render_path_jsonpath(q, tokens)),
+            lines: self.lines.as_ref().map(|l| LinesOpts {
+                comment: crate::template::render_path(&l.comment, tokens),
+            }),
+            regex: self
+                .regex
+                .as_deref()
+                .map(|r| crate::template::render_path_regex(r, tokens)),
+            whole_file: self.whole_file.clone(),
+            strict: self.strict,
+        }
+    }
+
     pub fn resolve(self) -> std::result::Result<Extract, String> {
         let set: Vec<&str> = [
             ("toml", self.toml.is_some()),
@@ -132,6 +280,13 @@ impl ExtractSpec {
         .into_iter()
         .filter_map(|(n, on)| on.then_some(n))
         .collect();
+        if self.strict.is_some() && set.as_slice() != ["json"] {
+            return Err(
+                "`extract.strict` is only valid alongside `json:`; remove `strict:` for \
+                 non-JSON extractors"
+                    .to_string(),
+            );
+        }
         match set.as_slice() {
             [] => Err(
                 "`extract` must set exactly one of toml/json/yaml/xml/dotenv/properties/ini/hcl/lines/regex/whole_file (none set)"
@@ -141,7 +296,7 @@ impl ExtractSpec {
                 if let Some(q) = self.toml {
                     Extract::structured(Format::Toml, q)
                 } else if let Some(q) = self.json {
-                    Extract::structured(Format::Json, q)
+                    Extract::structured_strict(Format::Json, q, self.strict.unwrap_or(false))
                 } else if let Some(q) = self.yaml {
                     Extract::structured(Format::Yaml, q)
                 } else if let Some(q) = self.xml {
@@ -176,7 +331,12 @@ impl From<Extract> for ExtractSpec {
         match e {
             Extract::Structured(extract) => match extract.format {
                 Format::Toml => s.toml = Some(extract.query),
-                Format::Json => s.json = Some(extract.query),
+                Format::Json => {
+                    s.json = Some(extract.query);
+                    if extract.strict {
+                        s.strict = Some(true);
+                    }
+                }
                 Format::Yaml => s.yaml = Some(extract.query),
                 Format::Xml => s.xml = Some(extract.query),
                 Format::Dotenv => s.dotenv = Some(extract.query),
@@ -380,8 +540,14 @@ fn extract_entry_rows_with(
     max_rows: Option<usize>,
 ) -> std::result::Result<Vec<StructuredEntryRow>, EntryRowsError> {
     match format {
-        Format::Json => json_entry_rows(text, max_rows),
-        Format::Yaml => yaml_entry_rows(text, reject_yaml_features, max_rows),
+        Format::Json | Format::Yaml => Ok(structured_rows(&nested_entry_table(
+            format,
+            text,
+            reject_yaml_features,
+            max_rows,
+            false,
+            false,
+        )?)),
         Format::Dotenv => dotenv_entry_rows(text, max_rows),
         Format::Ini => ini_entry_rows(text, max_rows),
         Format::Properties => properties_entry_rows(text, max_rows),
@@ -389,10 +555,148 @@ fn extract_entry_rows_with(
     }
 }
 
-pub(crate) fn json_parse_options() -> jsonc_parser::ParseOptions {
+/// [`extract_entry_rows_strict_yaml_bounded`]'s members as an [`EntryTable`],
+/// each key path held once, for the relation adapters: a row holds its own
+/// key and spans, never a copy of its parent's path.
+pub(crate) fn entry_table(
+    format: Format,
+    text: &str,
+    max_rows: usize,
+) -> std::result::Result<EntryTable, EntryRowsError> {
+    entry_table_strict(format, text, max_rows, false)
+}
+
+/// Like [`entry_table`], enforcing strict RFC 8259 JSON parsing when
+/// `format == Format::Json && strict_json` (ADR-0050 D7).
+pub(crate) fn entry_table_strict(
+    format: Format,
+    text: &str,
+    max_rows: usize,
+    strict_json: bool,
+) -> std::result::Result<EntryTable, EntryRowsError> {
+    match format {
+        Format::Json | Format::Yaml => {
+            nested_entry_table(format, text, true, Some(max_rows), false, strict_json)
+        }
+        Format::Ini => ini_entry_table(text, Some(max_rows)),
+        Format::Dotenv | Format::Properties => {
+            // A flat format's rows have no section nesting.
+            let rows = extract_entry_rows_with(format, text, true, Some(max_rows))?;
+            let mut table = EntryTable::default();
+            for row in rows {
+                let parent = row.parent.iter().fold(PathId::ROOT, |at, segment| {
+                    table.paths.child(at, entry_segment(segment))
+                });
+                let path = table.paths.child(parent, Segment::Key(row.key.into()));
+                table.rows.push(EntryAt {
+                    path,
+                    key_span: row.key_span,
+                    value_span: row.value_span,
+                });
+            }
+            Ok(table)
+        }
+        Format::Toml | Format::Xml | Format::Hcl => Err(EntryRowsError::UnsupportedFormat(format)),
+    }
+}
+
+/// A JSON or YAML document's members, and their values when `values`.
+fn nested_entry_table(
+    format: Format,
+    text: &str,
+    reject_yaml_features: bool,
+    max_rows: Option<usize>,
+    values: bool,
+    strict_json: bool,
+) -> std::result::Result<EntryTable, EntryRowsError> {
+    match format {
+        Format::Json => json_entry_table(text, max_rows, values, strict_json),
+        Format::Yaml => yaml_entry_table(text, reject_yaml_features, max_rows, values),
+        _ => Err(EntryRowsError::UnsupportedFormat(format)),
+    }
+}
+
+/// The public rows of a table: each copies its parent's path, as the public
+/// functions always have.
+fn structured_rows(table: &EntryTable) -> Vec<StructuredEntryRow> {
+    table
+        .rows
+        .iter()
+        .map(|row| {
+            let mut segments = table.paths.segments(row.path);
+            let key = match segments.pop() {
+                Some(Segment::Key(key)) => key.to_string(),
+                _ => unreachable!("an entry's path ends in its key"),
+            };
+            StructuredEntryRow {
+                parent: segments
+                    .into_iter()
+                    .map(|segment| match segment {
+                        Segment::Key(key) => EntryPathSegment::Key(key.to_string()),
+                        Segment::Index(index) => EntryPathSegment::Index(*index),
+                    })
+                    .collect(),
+                key,
+                key_span: row.key_span,
+                value_span: row.value_span,
+            }
+        })
+        .collect()
+}
+
+fn entry_segment(segment: &EntryPathSegment) -> Segment {
+    match segment {
+        EntryPathSegment::Key(key) => Segment::Key(key.as_str().into()),
+        EntryPathSegment::Index(index) => Segment::Index(*index),
+    }
+}
+
+/// What one entry row's value holds, for a value-bearing relation's entry
+/// rows ([`extract_entry_values_bounded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EntryValue {
+    /// A scalar: null, a boolean, a number as the source wrote it, or a
+    /// string.
+    Scalar(crate::relation::Value),
+    Object,
+    Array,
+    /// A TOML date or time.
+    Datetime,
+    /// A YAML scalar whose core-schema tag cannot read it (`!!int abc`).
+    Unreadable,
+}
+
+/// [`entry_table`] for JSON and YAML, with what each row's value holds
+/// beside it (`values[i]` is `rows[i]`'s value).
+///
+/// The number lexemes kept: JSON keeps every number as written (`1.10`,
+/// `1e3`, `-0`); YAML keeps every plain scalar the core schema reads as a
+/// number as written (`1.10`, `0x1F`, `0o17`, `+5`, `.inf`), and a quoted
+/// one is a string.
+#[cfg(test)]
+pub(crate) fn extract_entry_values_bounded(
+    format: Format,
+    text: &str,
+    max_rows: usize,
+) -> std::result::Result<EntryTable, EntryRowsError> {
+    extract_entry_values_bounded_strict(format, text, max_rows, false)
+}
+
+pub(crate) fn extract_entry_values_bounded_strict(
+    format: Format,
+    text: &str,
+    max_rows: usize,
+    strict_json: bool,
+) -> std::result::Result<EntryTable, EntryRowsError> {
+    let table = nested_entry_table(format, text, true, Some(max_rows), true, strict_json)?;
+    debug_assert_eq!(table.rows.len(), table.values.len());
+    Ok(table)
+}
+
+pub(crate) fn json_parse_options(strict: bool) -> jsonc_parser::ParseOptions {
     jsonc_parser::ParseOptions {
-        allow_comments: true,
-        allow_trailing_commas: true,
+        allow_comments: !strict,
+        allow_trailing_commas: !strict,
         allow_loose_object_property_names: false,
         allow_missing_commas: false,
         allow_single_quoted_strings: false,
@@ -404,27 +708,244 @@ pub(crate) fn json_parse_options() -> jsonc_parser::ParseOptions {
     }
 }
 
-fn entry_capacity(
-    rows: &[StructuredEntryRow],
+pub(crate) fn entry_capacity(
+    rows: usize,
     max_rows: Option<usize>,
 ) -> std::result::Result<(), EntryRowsError> {
     if let Some(limit) = max_rows
-        && rows.len() >= limit
+        && rows >= limit
     {
         return Err(EntryRowsError::Limit { limit });
     }
     Ok(())
 }
 
-fn json_entry_rows(
+/// Root-level structural classification for `key_parity` `strip_root: true`,
+/// computed in O(1) memory without materializing a full `serde_json::Value`
+/// tree (#597).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripRootShape {
+    /// Empty or comment-only document (valid 0-key locale).
+    EmptyDocument,
+    /// Top-level empty object `{}` (valid 0-key locale).
+    EmptyObject,
+    /// Non-empty object whose first root key is itself a non-empty object.
+    Object,
+    /// Top-level `null` document (not an object).
+    TopLevelNull,
+    /// Top-level array document (not an object).
+    TopLevelArray,
+    /// Top-level scalar document (not an object).
+    TopLevelValue,
+    /// Single top-level key whose value is an empty object (`fr: {}`, `{"fr": {}}`, `[fr]`).
+    SingleRootEmptyObject,
+    /// Single top-level key whose value is `null` (`fr:`, `{"fr": null}`).
+    SingleRootNull,
+    /// Single top-level key whose value is an array (`fr: []`, `{"fr": []}`, `[[fr]]`).
+    SingleRootArray,
+    /// Single top-level key whose value is a non-null scalar (`fr: "x"`, `fr: 123`).
+    SingleRootValue,
+}
+
+/// Classify a JSON, YAML, or TOML document's top-level / single-root value
+/// shape in O(1) memory without constructing a `serde_json::Value` tree.
+/// Callers pass documents that have already passed structured decoding.
+#[doc(hidden)]
+#[must_use]
+pub fn strip_root_shape(format: Format, text: &str) -> StripRootShape {
+    match format {
+        Format::Json => json_strip_root_shape(text),
+        Format::Yaml => yaml_rows::yaml_strip_root_shape(text),
+        Format::Toml => toml_strip_root_shape(text),
+        _ => StripRootShape::SingleRootValue,
+    }
+}
+
+fn skip_jsonc_ws_and_comments(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() {
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+        } else if bytes.get(at..at + 2) == Some(b"//") {
+            at += 2;
+            while at < bytes.len() && bytes[at] != b'\n' && bytes[at] != b'\r' {
+                at += 1;
+            }
+        } else if bytes.get(at..at + 2) == Some(b"/*") {
+            at += 2;
+            while at + 1 < bytes.len() && &bytes[at..at + 2] != b"*/" {
+                at += 1;
+            }
+            at = (at + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+fn json_strip_root_shape(text: &str) -> StripRootShape {
+    let stripped = text.trim_start_matches('\u{feff}');
+    let bytes = stripped.as_bytes();
+    let at = skip_jsonc_ws_and_comments(bytes, 0);
+    let Some(&first) = bytes.get(at) else {
+        return StripRootShape::EmptyDocument;
+    };
+    match first {
+        b'[' => StripRootShape::TopLevelArray,
+        b'n' => StripRootShape::TopLevelNull,
+        b'{' => {
+            let mut cursor = skip_jsonc_ws_and_comments(bytes, at + 1);
+            match bytes.get(cursor).copied() {
+                Some(b'}') | None => return StripRootShape::EmptyObject,
+                Some(b'"') => {
+                    cursor += 1;
+                    while cursor < bytes.len() {
+                        match bytes[cursor] {
+                            b'\\' => cursor = (cursor + 2).min(bytes.len()),
+                            b'"' => {
+                                cursor += 1;
+                                break;
+                            }
+                            _ => cursor += 1,
+                        }
+                    }
+                }
+                _ => return StripRootShape::SingleRootValue,
+            }
+            cursor = skip_jsonc_ws_and_comments(bytes, cursor);
+            if bytes.get(cursor) != Some(&b':') {
+                return StripRootShape::SingleRootValue;
+            }
+            cursor = skip_jsonc_ws_and_comments(bytes, cursor + 1);
+            match bytes.get(cursor).copied() {
+                Some(b'{') => {
+                    let after_open = skip_jsonc_ws_and_comments(bytes, cursor + 1);
+                    if bytes.get(after_open) == Some(&b'}') {
+                        // Only `SingleRootEmptyObject` when this is the sole
+                        // member of the top-level object (`{"k": {}}` or with a
+                        // JSONC trailing comma `{"k": {},}`). A second member
+                        // (e.g. `{"a": {}, "b": 1}` or duplicate `{"en": {}, "en": "bad"}`)
+                        // is NOT a single-root empty object.
+                        let mut after_val = skip_jsonc_ws_and_comments(bytes, after_open + 1);
+                        if bytes.get(after_val) == Some(&b',') {
+                            after_val = skip_jsonc_ws_and_comments(bytes, after_val + 1);
+                        }
+                        if bytes.get(after_val) == Some(&b'}') {
+                            StripRootShape::SingleRootEmptyObject
+                        } else {
+                            StripRootShape::Object
+                        }
+                    } else {
+                        StripRootShape::Object
+                    }
+                }
+                Some(b'[') => StripRootShape::SingleRootArray,
+                Some(b'n') => StripRootShape::SingleRootNull,
+                _ => StripRootShape::SingleRootValue,
+            }
+        }
+        _ => StripRootShape::TopLevelValue,
+    }
+}
+
+fn toml_strip_root_shape(text: &str) -> StripRootShape {
+    let stripped = text.trim_start_matches('\u{feff}');
+    if stripped
+        .trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+        .is_empty()
+    {
+        return StripRootShape::EmptyDocument;
+    }
+    if let Ok(doc) = toml_edit::Document::parse(stripped) {
+        let root = doc.as_table();
+        let mut iter = root.iter();
+        let Some((_, first)) = iter.next() else {
+            return StripRootShape::EmptyDocument;
+        };
+        if iter.next().is_some() {
+            return StripRootShape::Object;
+        }
+        return match first {
+            toml_edit::Item::Table(t) => {
+                if t.is_empty() {
+                    StripRootShape::SingleRootEmptyObject
+                } else {
+                    StripRootShape::Object
+                }
+            }
+            toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
+                if t.is_empty() {
+                    StripRootShape::SingleRootEmptyObject
+                } else {
+                    StripRootShape::Object
+                }
+            }
+            toml_edit::Item::ArrayOfTables(_)
+            | toml_edit::Item::Value(toml_edit::Value::Array(_)) => StripRootShape::SingleRootArray,
+            _ => StripRootShape::SingleRootValue,
+        };
+    }
+    let bytes = stripped.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+        } else if bytes[at] == b'#' {
+            while at < bytes.len() && bytes[at] != b'\n' {
+                at += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if at >= bytes.len() {
+        return StripRootShape::EmptyDocument;
+    }
+    if bytes.get(at..at + 2) == Some(b"[[") {
+        return StripRootShape::SingleRootArray;
+    }
+    if bytes[at] == b'[' {
+        return StripRootShape::SingleRootEmptyObject;
+    }
+    StripRootShape::SingleRootValue
+}
+
+fn json_entry_table(
     text: &str,
     max_rows: Option<usize>,
-) -> std::result::Result<Vec<StructuredEntryRow>, EntryRowsError> {
+    values: bool,
+    strict: bool,
+) -> std::result::Result<EntryTable, EntryRowsError> {
+    // Reuse the check-side size/depth/dialect guards before the lossless pass.
+    #[cfg(test)]
+    tests::JSON_GUARDS.with(|guards| guards.set(guards.get() + 1));
+    Format::Json
+        .parse_with_strict_json(text, strict)
+        .map_err(EntryRowsError::Parse)?;
+    json_ast_entry_table(text, max_rows, values, strict)
+}
+
+/// [`json_entry_table`] of a text its guards passed.
+fn json_ast_entry_table(
+    text: &str,
+    max_rows: Option<usize>,
+    values: bool,
+    strict: bool,
+) -> std::result::Result<EntryTable, EntryRowsError> {
     use jsonc_parser::{CollectOptions, CommentCollectionStrategy, parse_to_ast};
 
-    // Reuse the check-side size/depth/dialect guards before the lossless pass.
-    Format::Json.parse(text).map_err(EntryRowsError::Parse)?;
-    let stripped = text.trim_start_matches('\u{feff}');
+    let stripped = if strict {
+        text
+    } else {
+        if text
+            .trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+            .is_empty()
+        {
+            return Ok(EntryTable::default());
+        }
+        text.trim_start_matches('\u{feff}')
+    };
     let offset = text.len() - stripped.len();
     let ast = parse_to_ast(
         stripped,
@@ -432,121 +953,177 @@ fn json_entry_rows(
             comments: CommentCollectionStrategy::Off,
             tokens: false,
         },
-        &json_parse_options(),
+        &json_parse_options(strict),
     )
     .map_err(|error| EntryRowsError::Parse(error.to_string()))?;
-    let mut rows = Vec::new();
+    let mut walk = JsonWalk {
+        offset,
+        max_rows,
+        values,
+        table: EntryTable::default(),
+        stack: PathStack::default(),
+    };
     if let Some(value) = ast.value.as_ref() {
-        collect_json_rows(value, &mut Vec::new(), offset, &mut rows, max_rows)?;
+        walk.value(value)?;
     }
-    Ok(rows)
+    Ok(walk.table)
 }
 
-fn collect_json_rows(
-    value: &jsonc_parser::ast::Value<'_>,
-    parent: &mut Vec<EntryPathSegment>,
+/// One walk over a JSON document's syntax tree, a row per object member.
+struct JsonWalk {
     offset: usize,
-    rows: &mut Vec<StructuredEntryRow>,
     max_rows: Option<usize>,
-) -> std::result::Result<(), EntryRowsError> {
-    use jsonc_parser::ast::{ObjectPropName, Value};
-    use jsonc_parser::common::Ranged as _;
+    values: bool,
+    table: EntryTable,
+    stack: PathStack,
+}
+
+impl JsonWalk {
+    fn value(
+        &mut self,
+        value: &jsonc_parser::ast::Value<'_>,
+    ) -> std::result::Result<(), EntryRowsError> {
+        use jsonc_parser::ast::{ObjectPropName, Value};
+        use jsonc_parser::common::Ranged as _;
+
+        let offset = self.offset;
+        match value {
+            Value::Object(object) => {
+                for property in &object.properties {
+                    let (key, range) = match &property.name {
+                        ObjectPropName::String(literal) => {
+                            (literal.value.as_ref(), literal.range())
+                        }
+                        ObjectPropName::Word(literal) => (literal.value, literal.range()),
+                    };
+                    entry_capacity(self.table.rows.len(), self.max_rows)?;
+                    let value_range = property.value.range();
+                    let parent = self.stack.path(&mut self.table.paths);
+                    let path = self.table.paths.child(parent, Segment::Key(key.into()));
+                    self.table.rows.push(EntryAt {
+                        path,
+                        key_span: ByteSpan::new(range.start + offset, range.end + offset),
+                        value_span: Some(ByteSpan::new(
+                            value_range.start + offset,
+                            value_range.end + offset,
+                        )),
+                    });
+                    if self.values {
+                        self.table.values.push(json_entry_value(&property.value));
+                    }
+                    self.stack.enter_path(path);
+                    self.value(&property.value)?;
+                    self.stack.leave();
+                }
+            }
+            Value::Array(array) => {
+                for (index, element) in array.elements.iter().enumerate() {
+                    self.stack.enter(Segment::Index(index));
+                    self.value(element)?;
+                    self.stack.leave();
+                }
+            }
+            Value::StringLit(_)
+            | Value::NumberLit(_)
+            | Value::BooleanLit(_)
+            | Value::NullKeyword(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// What a JSON value holds; a number keeps its lexeme.
+fn json_entry_value(value: &jsonc_parser::ast::Value<'_>) -> EntryValue {
+    use crate::relation::{Number, Value as RowValue};
+    use jsonc_parser::ast::Value;
 
     match value {
-        Value::Object(object) => {
-            for property in &object.properties {
-                let (key, range) = match &property.name {
-                    ObjectPropName::String(literal) => (literal.value.to_string(), literal.range()),
-                    ObjectPropName::Word(literal) => (literal.value.to_string(), literal.range()),
-                };
-                entry_capacity(rows, max_rows)?;
-                let value_range = property.value.range();
-                rows.push(StructuredEntryRow {
-                    parent: parent.clone(),
-                    key: key.clone(),
-                    key_span: ByteSpan::new(range.start + offset, range.end + offset),
-                    value_span: Some(ByteSpan::new(
-                        value_range.start + offset,
-                        value_range.end + offset,
-                    )),
-                });
-                parent.push(EntryPathSegment::Key(key));
-                collect_json_rows(&property.value, parent, offset, rows, max_rows)?;
-                parent.pop();
-            }
+        Value::Object(_) => EntryValue::Object,
+        Value::Array(_) => EntryValue::Array,
+        Value::StringLit(literal) => {
+            EntryValue::Scalar(RowValue::String(literal.value.as_ref().into()))
         }
-        Value::Array(array) => {
-            for (index, element) in array.elements.iter().enumerate() {
-                parent.push(EntryPathSegment::Index(index));
-                collect_json_rows(element, parent, offset, rows, max_rows)?;
-                parent.pop();
-            }
-        }
-        Value::StringLit(_)
-        | Value::NumberLit(_)
-        | Value::BooleanLit(_)
-        | Value::NullKeyword(_) => {}
+        // The parser accepted it as a number, so the lexeme is not empty.
+        Value::NumberLit(literal) => Number::from_lexeme(literal.value)
+            .map_or(EntryValue::Unreadable, |number| {
+                EntryValue::Scalar(RowValue::Number(number))
+            }),
+        Value::BooleanLit(literal) => EntryValue::Scalar(RowValue::Bool(literal.value)),
+        Value::NullKeyword(_) => EntryValue::Scalar(RowValue::Null),
     }
-    Ok(())
 }
 
 fn dotenv_entry_rows(
     text: &str,
     max_rows: Option<usize>,
 ) -> std::result::Result<Vec<StructuredEntryRow>, EntryRowsError> {
-    let (document, offset) = crate::dotenv::parse_document(text).map_err(EntryRowsError::Parse)?;
+    let document = crate::dotenv::parse_document(text).map_err(EntryRowsError::Parse)?;
     let mut rows = Vec::new();
     for entry in document.entries() {
-        entry_capacity(&rows, max_rows)?;
+        entry_capacity(rows.len(), max_rows)?;
         let key = entry.key().to_string();
         let key_span = entry.key_span();
         rows.push(StructuredEntryRow {
             parent: Vec::new(),
             key,
-            key_span: ByteSpan::new(key_span.start + offset, key_span.end + offset),
+            key_span: ByteSpan::new(key_span.start, key_span.end),
             value_span: entry
                 .value_span()
-                .map(|span| ByteSpan::new(span.start + offset, span.end + offset)),
+                .map(|span| ByteSpan::new(span.start, span.end)),
         });
     }
     Ok(rows)
-}
-
-const fn next_line_start(newline: usize, len: usize) -> usize {
-    if newline < len { newline + 1 } else { len }
 }
 
 fn ini_entry_rows(
     text: &str,
     max_rows: Option<usize>,
 ) -> std::result::Result<Vec<StructuredEntryRow>, EntryRowsError> {
+    ini_entry_table(text, max_rows).map(|table| structured_rows(&table))
+}
+
+/// Parse an INI document directly into a prefix-sharing [`EntryTable`],
+/// storing each `[section]` name once as a [`PathId`] rather than cloning it
+/// onto every row before `PathBudget` / `KeyPathBytesPerDecode` runs (#569).
+fn ini_entry_table(
+    text: &str,
+    max_rows: Option<usize>,
+) -> std::result::Result<EntryTable, EntryRowsError> {
     Format::Ini.parse(text).map_err(EntryRowsError::Parse)?;
+    if text
+        .trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+        .is_empty()
+    {
+        return Ok(EntryTable::default());
+    }
     let stripped = text.trim_start_matches('\u{feff}');
     let base = text.len() - stripped.len();
     let bytes = stripped.as_bytes();
-    let mut rows: Vec<StructuredEntryRow> = Vec::new();
-    let mut section: Option<String> = None;
+    let mut table = EntryTable::default();
+    let mut section_path = PathId::ROOT;
     let mut current_row: Option<usize> = None;
     let mut current_indent = 0;
     let mut at = 0;
     while at < bytes.len() {
-        let newline = bytes[at..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |index| at + index);
-        let content_end = if newline > at && bytes[newline - 1] == b'\r' {
-            newline - 1
+        let mut line_end = at;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+            line_end += 1;
+        }
+        let next_at = if line_end >= bytes.len() {
+            bytes.len()
+        } else if bytes[line_end] == b'\r' && bytes.get(line_end + 1) == Some(&b'\n') {
+            line_end + 2
         } else {
-            newline
+            line_end + 1
         };
-        let raw = &stripped[at..content_end];
+        let raw = &stripped[at..line_end];
         let indent = raw
             .bytes()
             .take_while(|byte| matches!(byte, b' ' | b'\t'))
             .count();
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
-            at = next_line_start(newline, bytes.len());
+            at = next_at;
             continue;
         }
         if let Some(row) = current_row
@@ -554,20 +1131,22 @@ fn ini_entry_rows(
         {
             // A continued INI value is discontiguous after trimming indentation;
             // retaining no span is safer than claiming a partial value token.
-            rows[row].value_span = None;
-            at = next_line_start(newline, bytes.len());
+            table.rows[row].value_span = None;
+            at = next_at;
             continue;
         }
         let trim_start = raw.len() - raw.trim_start().len();
         if let Some(rest) = trimmed.strip_prefix('[') {
             let name = rest
                 .strip_suffix(']')
-                .expect("validated INI section")
+                .ok_or_else(|| EntryRowsError::Parse("unclosed INI section header".to_string()))?
                 .trim();
-            section = Some(name.to_string());
+            section_path = table.paths.child(PathId::ROOT, Segment::Key(name.into()));
             current_row = None;
         } else {
-            let separator = trimmed.find(['=', ':']).expect("validated INI assignment");
+            let separator = trimmed
+                .find(['=', ':'])
+                .ok_or_else(|| EntryRowsError::Parse("expected INI key = value".to_string()))?;
             let before = &trimmed[..separator];
             let key_lead = before.len() - before.trim_start().len();
             let key = before.trim();
@@ -576,620 +1155,39 @@ fn ini_entry_rows(
             let value = after.trim();
             let key_start = base + at + trim_start + key_lead;
             let value_start = base + at + trim_start + separator + 1 + value_lead;
-            entry_capacity(&rows, max_rows)?;
-            rows.push(StructuredEntryRow {
-                parent: section.iter().cloned().map(EntryPathSegment::Key).collect(),
-                key: key.to_string(),
+            entry_capacity(table.rows.len(), max_rows)?;
+            let path = table.paths.child(section_path, Segment::Key(key.into()));
+            table.rows.push(EntryAt {
+                path,
                 key_span: ByteSpan::new(key_start, key_start + key.len()),
                 value_span: Some(ByteSpan::new(value_start, value_start + value.len())),
             });
-            current_row = Some(rows.len() - 1);
+            current_row = Some(table.rows.len() - 1);
             current_indent = indent;
         }
-        at = next_line_start(newline, bytes.len());
+        at = next_at;
     }
-    Ok(rows)
+    Ok(table)
 }
 
 fn properties_entry_rows(
     text: &str,
     max_rows: Option<usize>,
 ) -> std::result::Result<Vec<StructuredEntryRow>, EntryRowsError> {
-    let stripped = text.trim_start_matches('\u{feff}');
-    let base = text.len() - stripped.len();
-    let decoded_keys = properties_decoded_keys(stripped, max_rows)?;
-    if decoded_keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let expected_rows = decoded_keys.len();
-
-    let bytes = stripped.as_bytes();
-    let mut rows = Vec::with_capacity(expected_rows);
-    let mut decoded = decoded_keys.into_iter();
-    let mut at = 0;
-    while at < bytes.len() {
-        let (physical_end, physical_next) = properties_physical_line(bytes, at);
-        let first_content = bytes[at..physical_end]
-            .iter()
-            .position(|byte| !matches!(byte, b' ' | b'\t' | 0x0c))
-            .map(|indent| at + indent);
-        if first_content.is_none_or(|cursor| matches!(bytes[cursor], b'#' | b'!')) {
-            // Java-properties comments are always one physical line. In
-            // particular, a trailing backslash in a comment is not a
-            // continuation marker.
-            at = physical_next;
-            continue;
-        }
-        let (logical_end, next) = properties_logical_line(bytes, at);
-        let Some(logical_end) = logical_end else {
-            // The dependency discards a logical line whose final physical line
-            // ends in an unpaired continuation backslash.
-            at = next;
-            continue;
-        };
-        let mut cursor = at;
-        while cursor < logical_end && matches!(bytes[cursor], b' ' | b'\t' | 0x0c) {
-            cursor += 1;
-        }
-        let key_start = cursor;
-        while cursor < logical_end {
-            match bytes[cursor] {
-                b'\\' if cursor + 1 < logical_end => {
-                    cursor += 1;
-                    match bytes[cursor] {
-                        b'\r' => {
-                            cursor += 1;
-                            if cursor < logical_end && bytes[cursor] == b'\n' {
-                                cursor += 1;
-                            }
-                            while cursor < logical_end
-                                && matches!(bytes[cursor], b' ' | b'\t' | 0x0c)
-                            {
-                                cursor += 1;
-                            }
-                        }
-                        b'\n' => {
-                            cursor += 1;
-                            while cursor < logical_end
-                                && matches!(bytes[cursor], b' ' | b'\t' | 0x0c)
-                            {
-                                cursor += 1;
-                            }
-                        }
-                        _ => cursor += 1,
-                    }
-                }
-                b'=' | b':' | b' ' | b'\t' | 0x0c => break,
-                _ => cursor += 1,
-            }
-        }
-        let key_end = cursor;
-        while cursor < logical_end && matches!(bytes[cursor], b' ' | b'\t' | 0x0c) {
-            cursor += 1;
-        }
-        if cursor < logical_end && matches!(bytes[cursor], b'=' | b':') {
-            cursor += 1;
-        }
-        while cursor < logical_end && matches!(bytes[cursor], b' ' | b'\t' | 0x0c) {
-            cursor += 1;
-        }
-        let key = decoded.next().ok_or_else(|| {
-            EntryRowsError::Parse("properties entry/span count diverged".to_string())
-        })?;
-        entry_capacity(&rows, max_rows)?;
+    let mut rows = Vec::new();
+    crate::properties::for_each_entry(text, max_rows, false, |entry| {
         rows.push(StructuredEntryRow {
             parent: Vec::new(),
-            key,
-            key_span: ByteSpan::new(base + key_start, base + key_end),
-            value_span: Some(ByteSpan::new(base + cursor, base + logical_end)),
+            key: entry.key,
+            key_span: ByteSpan::new(entry.key_span.start, entry.key_span.end),
+            value_span: Some(ByteSpan::new(entry.value_span.start, entry.value_span.end)),
         });
-        at = next;
-    }
-    if decoded.next().is_some() || rows.len() != expected_rows {
-        return Err(EntryRowsError::Parse(
-            "properties entry/span count diverged".to_string(),
-        ));
-    }
+    })
+    .map_err(|error| match error {
+        crate::properties::PropertiesError::Parse(msg) => EntryRowsError::Parse(msg),
+        crate::properties::PropertiesError::Limit { limit } => EntryRowsError::Limit { limit },
+    })?;
     Ok(rows)
-}
-fn properties_decoded_keys(
-    text: &str,
-    max_rows: Option<usize>,
-) -> std::result::Result<Vec<String>, EntryRowsError> {
-    if text.len() > crate::structured_format::MAX_STRUCTURED_BYTES {
-        return Err(EntryRowsError::Parse(format!(
-            "input exceeds the maximum supported size for a structured document ({} bytes)",
-            crate::structured_format::MAX_STRUCTURED_BYTES
-        )));
-    }
-    let mut keys = Vec::new();
-    let mut limit_hit = false;
-    java_properties::PropertiesIter::new_with_encoding(text.as_bytes(), encoding_rs::UTF_8)
-        .read_into(|key, _| {
-            if let Some(limit) = max_rows
-                && keys.len() >= limit
-            {
-                limit_hit = true;
-                return;
-            }
-            keys.push(key);
-        })
-        .map_err(|error| EntryRowsError::Parse(error.to_string()))?;
-    if limit_hit {
-        return Err(EntryRowsError::Limit {
-            limit: max_rows.unwrap_or_default(),
-        });
-    }
-    Ok(keys)
-}
-
-fn properties_logical_line(bytes: &[u8], start: usize) -> (Option<usize>, usize) {
-    let mut line_start = start;
-    loop {
-        let (content_end, next) = properties_physical_line(bytes, line_start);
-        let trailing_backslashes = bytes[line_start..content_end]
-            .iter()
-            .rev()
-            .take_while(|byte| **byte == b'\\')
-            .count();
-        if trailing_backslashes % 2 == 0 {
-            return (Some(content_end), next);
-        }
-        if next == bytes.len() {
-            // `java-properties` synthesizes one final empty physical line
-            // after a real line terminator, so only an unterminated odd
-            // backslash is an incomplete logical line.
-            return if content_end < bytes.len() {
-                (Some(content_end), next)
-            } else {
-                (None, next)
-            };
-        }
-        line_start = next;
-    }
-}
-
-fn properties_physical_line(bytes: &[u8], start: usize) -> (usize, usize) {
-    let mut end = start;
-    while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n') {
-        end += 1;
-    }
-    let next = if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
-        end + 2
-    } else if end < bytes.len() {
-        end + 1
-    } else {
-        end
-    };
-    (end, next)
-}
-
-fn yaml_entry_rows(
-    text: &str,
-    reject_yaml_features: bool,
-    max_rows: Option<usize>,
-) -> std::result::Result<Vec<StructuredEntryRow>, EntryRowsError> {
-    use saphyr_parser::{Event, Parser};
-
-    let stripped = text.trim_start_matches('\u{feff}');
-    let offset = text.len() - stripped.len();
-    if stripped.len() > crate::structured_format::MAX_STRUCTURED_BYTES {
-        return Err(EntryRowsError::Parse(format!(
-            "input exceeds the maximum supported size for a structured document ({} bytes)",
-            crate::structured_format::MAX_STRUCTURED_BYTES
-        )));
-    }
-    // Keep the lexical flow guard ahead of saphyr's scanner: deeply nested flow
-    // collections are super-linear before the parser can emit their starts.
-    let yaml_guards = crate::yaml_depth::scan_guards(stripped);
-    if !yaml_guards.flow_within_limit() {
-        return Err(EntryRowsError::Parse(
-            "YAML flow nesting exceeds the supported limit".to_string(),
-        ));
-    }
-
-    // Iterate the parser's non-recursive event interface rather than `load`,
-    // whose receiver walk recursively descends collections. This bounds block
-    // and flow collections, including compact `- -` / `- key:` forms, before
-    // this module performs any recursive traversal.
-    let mut events = Vec::new();
-    let mut collection_depth = 0usize;
-    for parsed in Parser::new_from_str(stripped) {
-        let (event, span) = parsed.map_err(|error| EntryRowsError::Parse(error.to_string()))?;
-        match &event {
-            Event::SequenceStart(..) | Event::MappingStart(..) => {
-                collection_depth += 1;
-                if collection_depth > crate::yaml_depth::MAX_YAML_FLOW_DEPTH {
-                    return Err(EntryRowsError::Parse(
-                        "YAML nesting exceeds the supported limit".to_string(),
-                    ));
-                }
-            }
-            Event::SequenceEnd | Event::MappingEnd => {
-                collection_depth = collection_depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-        events.push((event, span));
-    }
-    let documents = events
-        .iter()
-        .filter(|(event, _)| matches!(event, Event::DocumentStart(_)))
-        .count();
-    if documents > 1 {
-        return Err(EntryRowsError::Parse(
-            "multi-document YAML is not supported for entry extraction".to_string(),
-        ));
-    }
-    // This guard drives a recursive discard-only deserializer when aliases are
-    // present, so run it only after collection depth is known safe and before
-    // traversing or materializing the parser result.
-    if !yaml_guards.expansion_within_limit(stripped) {
-        return Err(EntryRowsError::Parse(
-            "YAML alias expansion exceeds the maximum supported size".to_string(),
-        ));
-    }
-
-    let byte_offsets = YamlByteOffsets::new(stripped, &events);
-    let mut index = events
-        .iter()
-        .position(|(event, _)| {
-            matches!(
-                event,
-                Event::Scalar(..)
-                    | Event::SequenceStart(..)
-                    | Event::MappingStart(..)
-                    | Event::Alias(..)
-            )
-        })
-        .unwrap_or(events.len());
-    let mut rows = Vec::new();
-    let mut parent = Vec::new();
-    if index < events.len() {
-        parse_yaml_node(
-            &events,
-            &mut index,
-            &byte_offsets,
-            offset,
-            &mut parent,
-            &mut rows,
-            true,
-            stripped,
-            reject_yaml_features,
-            max_rows,
-        )?;
-    }
-    Ok(rows)
-}
-
-enum YamlByteOffsets {
-    Ascii(usize),
-    Utf8(Vec<(usize, usize)>),
-}
-
-impl YamlByteOffsets {
-    fn new(text: &str, events: &[(saphyr_parser::Event<'_>, saphyr_parser::Span)]) -> Self {
-        use saphyr_parser::Event;
-
-        // Delay endpoint allocation until the first non-ASCII character. Before
-        // that point character and byte indices are identical, so an all-ASCII
-        // document needs no mapping allocation and a UTF-8 document is still
-        // mapped in one pass over its source.
-        let mut endpoints: Option<Vec<(usize, usize)>> = None;
-        let mut needed = 0;
-        let mut character_len = 0;
-        for (character, (byte, value)) in text.char_indices().enumerate() {
-            if endpoints.is_none() && !value.is_ascii() {
-                let mut discovered = Vec::with_capacity(events.len() * 2);
-                for (event, span) in events {
-                    match event {
-                        Event::Scalar(
-                            _,
-                            saphyr_parser::ScalarStyle::Literal
-                            | saphyr_parser::ScalarStyle::Folded,
-                            ..,
-                        ) => {}
-                        Event::Scalar(..) | Event::Alias(..) => {
-                            discovered.push((span.start.index(), usize::MAX));
-                            discovered.push((span.end.index(), usize::MAX));
-                        }
-                        Event::SequenceStart(..) | Event::MappingStart(..) => {
-                            discovered.push((span.start.index(), usize::MAX));
-                        }
-                        Event::SequenceEnd | Event::MappingEnd => {
-                            discovered.push((span.end.index(), usize::MAX));
-                        }
-                        _ => {}
-                    }
-                }
-                discovered.sort_unstable_by_key(|(endpoint, _)| *endpoint);
-                discovered.dedup_by_key(|(endpoint, _)| *endpoint);
-                while discovered
-                    .get(needed)
-                    .is_some_and(|(endpoint, _)| *endpoint <= character)
-                {
-                    discovered[needed].1 = discovered[needed].0;
-                    needed += 1;
-                }
-                endpoints = Some(discovered);
-            }
-            if let Some(endpoints) = endpoints.as_mut() {
-                while endpoints
-                    .get(needed)
-                    .is_some_and(|(endpoint, _)| *endpoint == character)
-                {
-                    endpoints[needed].1 = byte;
-                    needed += 1;
-                }
-            }
-            character_len = character + 1;
-        }
-        let Some(mut endpoints) = endpoints else {
-            return Self::Ascii(text.len());
-        };
-        while endpoints
-            .get(needed)
-            .is_some_and(|(endpoint, _)| *endpoint == character_len)
-        {
-            endpoints[needed].1 = text.len();
-            needed += 1;
-        }
-        Self::Utf8(endpoints)
-    }
-
-    fn byte(&self, character: usize) -> Option<usize> {
-        match self {
-            Self::Ascii(len) => (character <= *len).then_some(character),
-            Self::Utf8(endpoints) => endpoints
-                .binary_search_by_key(&character, |(endpoint, _)| *endpoint)
-                .ok()
-                .and_then(|index| {
-                    let byte = endpoints[index].1;
-                    (byte != usize::MAX).then_some(byte)
-                }),
-        }
-    }
-}
-
-struct YamlNode {
-    scalar: Option<String>,
-    span: Option<ByteSpan>,
-    style: Option<saphyr_parser::ScalarStyle>,
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn parse_yaml_node(
-    events: &[(saphyr_parser::Event<'_>, saphyr_parser::Span)],
-    index: &mut usize,
-    byte_offsets: &YamlByteOffsets,
-    offset: usize,
-    parent: &mut Vec<EntryPathSegment>,
-    rows: &mut Vec<StructuredEntryRow>,
-    emit: bool,
-    text: &str,
-    reject_yaml_features: bool,
-    max_rows: Option<usize>,
-) -> std::result::Result<YamlNode, EntryRowsError> {
-    use saphyr_parser::Event;
-
-    let Some((event, event_span)) = events.get(*index) else {
-        return Err(EntryRowsError::Parse(
-            "unexpected end of YAML event stream".to_string(),
-        ));
-    };
-    match event {
-        Event::Scalar(value, style, ..) => {
-            *index += 1;
-            Ok(YamlNode {
-                scalar: Some(value.to_string()),
-                span: yaml_scalar_span(*event_span, *style, byte_offsets, offset, text),
-                style: Some(*style),
-            })
-        }
-        Event::Alias(_) => {
-            if reject_yaml_features {
-                return Err(EntryRowsError::Parse(
-                    "YAML aliases are not supported for key extraction".to_string(),
-                ));
-            }
-            *index += 1;
-            Ok(YamlNode {
-                scalar: None,
-                span: yaml_token_span(*event_span, byte_offsets, offset, text, false),
-                style: None,
-            })
-        }
-        Event::SequenceStart(..) => {
-            let start = *event_span;
-            *index += 1;
-            let mut item = 0;
-            while !matches!(events.get(*index), Some((Event::SequenceEnd, _))) {
-                parent.push(EntryPathSegment::Index(item));
-                parse_yaml_node(
-                    events,
-                    index,
-                    byte_offsets,
-                    offset,
-                    parent,
-                    rows,
-                    emit,
-                    text,
-                    reject_yaml_features,
-                    max_rows,
-                )?;
-                parent.pop();
-                item += 1;
-            }
-            let end = events[*index].1;
-            *index += 1;
-            Ok(YamlNode {
-                scalar: None,
-                span: yaml_flow_container_span(start, end, byte_offsets, offset, text, b'[', b']'),
-                style: None,
-            })
-        }
-        Event::MappingStart(..) => {
-            let start = *event_span;
-            *index += 1;
-            while !matches!(events.get(*index), Some((Event::MappingEnd, _))) {
-                let key = parse_yaml_node(
-                    events,
-                    index,
-                    byte_offsets,
-                    offset,
-                    parent,
-                    rows,
-                    false,
-                    text,
-                    reject_yaml_features,
-                    max_rows,
-                )?;
-                if let Some(key_text) = key.scalar {
-                    if reject_yaml_features
-                        && key_text == "<<"
-                        && key.style == Some(saphyr_parser::ScalarStyle::Plain)
-                    {
-                        return Err(EntryRowsError::Parse(
-                            "YAML merge keys are not supported for key extraction".to_string(),
-                        ));
-                    }
-                    if emit {
-                        entry_capacity(rows, max_rows)?;
-                    }
-                    let row_index = if emit {
-                        key.span.map(|key_span| {
-                            rows.push(StructuredEntryRow {
-                                parent: parent.clone(),
-                                key: key_text.clone(),
-                                key_span,
-                                value_span: None,
-                            });
-                            rows.len() - 1
-                        })
-                    } else {
-                        None
-                    };
-                    parent.push(EntryPathSegment::Key(key_text));
-                    let value = parse_yaml_node(
-                        events,
-                        index,
-                        byte_offsets,
-                        offset,
-                        parent,
-                        rows,
-                        emit,
-                        text,
-                        reject_yaml_features,
-                        max_rows,
-                    )?;
-                    parent.pop();
-                    if let Some(row_index) = row_index {
-                        rows[row_index].value_span = value.span;
-                    }
-                } else {
-                    parse_yaml_node(
-                        events,
-                        index,
-                        byte_offsets,
-                        offset,
-                        parent,
-                        rows,
-                        emit,
-                        text,
-                        reject_yaml_features,
-                        max_rows,
-                    )?;
-                }
-            }
-            let end = events[*index].1;
-            *index += 1;
-            Ok(YamlNode {
-                scalar: None,
-                span: yaml_flow_container_span(start, end, byte_offsets, offset, text, b'{', b'}'),
-                style: None,
-            })
-        }
-        _ => Err(EntryRowsError::Parse(format!(
-            "unexpected YAML event {event:?}"
-        ))),
-    }
-}
-
-fn yaml_flow_container_span(
-    start: saphyr_parser::Span,
-    end: saphyr_parser::Span,
-    byte_offsets: &YamlByteOffsets,
-    offset: usize,
-    text: &str,
-    open: u8,
-    close: u8,
-) -> Option<ByteSpan> {
-    let start = byte_offsets.byte(start.start.index())?;
-    if text.as_bytes().get(start) != Some(&open) {
-        // Block container event spans are token boundaries, not complete node
-        // spans (indentless sequences can even start after their first dash).
-        // Decline them rather than claiming a partial or whitespace-padded value.
-        return None;
-    }
-    let parser_end = byte_offsets.byte(end.end.index())?;
-    let close_at = text
-        .as_bytes()
-        .get(start..parser_end)?
-        .iter()
-        .rposition(|byte| *byte == close)?
-        + start;
-    if !text[close_at + 1..parser_end].trim().is_empty() {
-        return None;
-    }
-    Some(ByteSpan::new(start + offset, close_at + 1 + offset))
-}
-
-fn yaml_scalar_span(
-    span: saphyr_parser::Span,
-    style: saphyr_parser::ScalarStyle,
-    byte_offsets: &YamlByteOffsets,
-    offset: usize,
-    text: &str,
-) -> Option<ByteSpan> {
-    if matches!(
-        style,
-        saphyr_parser::ScalarStyle::Literal | saphyr_parser::ScalarStyle::Folded
-    ) {
-        // Saphyr's scalar event does not span the complete indicator plus body.
-        return None;
-    }
-    yaml_token_span(span, byte_offsets, offset, text, true)
-}
-
-fn yaml_token_span(
-    span: saphyr_parser::Span,
-    byte_offsets: &YamlByteOffsets,
-    offset: usize,
-    text: &str,
-    clamp_quoted: bool,
-) -> Option<ByteSpan> {
-    let start = byte_offsets.byte(span.start.index())?;
-    let mut end = byte_offsets.byte(span.end.index())?;
-    if start == end {
-        // Implicit empty mapping values are represented by a zero-width scalar
-        // event at the `:` boundary; that is not a value token.
-        return None;
-    }
-    if clamp_quoted && let Some(open @ (b'"' | b'\'')) = text.as_bytes().get(start).copied() {
-        let mut at = start + 1;
-        while at < end {
-            match text.as_bytes()[at] {
-                b'\\' if open == b'"' => at += 2,
-                b'\'' if open == b'\'' && text.as_bytes().get(at + 1) == Some(&b'\'') => at += 2,
-                byte if byte == open => {
-                    end = at + 1;
-                    break;
-                }
-                _ => at += 1,
-            }
-        }
-    }
-    Some(ByteSpan::new(start + offset, end + offset))
 }
 
 /// Extract values over `text`. Structured modes retain non-string match types
@@ -1199,7 +1197,23 @@ pub fn extract_values(
     extract: &Extract,
     text: &str,
 ) -> std::result::Result<ExtractedValues, String> {
-    extract_values_with_limit(extract, text, None).map_err(|error| error.to_string())
+    extract_values_with_limit(None, extract, text, None).map_err(|error| error.to_string())
+}
+
+/// [`extract_values`] using `ctx`'s per-run structured-tree cache for
+/// structured formats so multiple rules reading `path` share one parse (#548).
+///
+/// # Errors
+///
+/// Returns the same parse or regex error message as [`extract_values`].
+pub fn extract_values_with_context(
+    ctx: &crate::Context<'_>,
+    path: &std::path::Path,
+    extract: &Extract,
+    text: &str,
+) -> std::result::Result<ExtractedValues, String> {
+    extract_values_with_limit(Some((ctx, path)), extract, text, None)
+        .map_err(|error| error.to_string())
 }
 
 /// Extract at most `max_values` values, failing before allocating the value
@@ -1211,18 +1225,19 @@ pub fn extract_values_bounded(
     text: &str,
     max_values: usize,
 ) -> std::result::Result<ExtractedValues, String> {
-    extract_values_with_limit(extract, text, Some(max_values)).map_err(|error| error.to_string())
+    extract_values_with_limit(None, extract, text, Some(max_values))
+        .map_err(|error| error.to_string())
 }
 
-/// [`extract_values_bounded`] with the failure class preserved, for callers
-/// that must distinguish a parse failure from a limit hit (the relation
-/// adapters do; `AdapterError` carries both).
-pub(crate) fn extract_values_bounded_typed(
+/// [`extract_values_bounded`] with the failure class preserved, using `ctx`'s
+/// per-run structured-tree cache when available (#548).
+pub(crate) fn extract_values_bounded_typed_with_context(
+    ctx: Option<(&crate::Context<'_>, &std::path::Path)>,
     extract: &Extract,
     text: &str,
     max_values: usize,
 ) -> std::result::Result<ExtractedValues, ExtractFailure> {
-    extract_values_with_limit(extract, text, Some(max_values))
+    extract_values_with_limit(ctx, extract, text, Some(max_values))
 }
 
 /// Why a bounded extraction could not produce values.
@@ -1235,12 +1250,13 @@ pub(crate) enum ExtractFailure {
 }
 
 fn extract_values_with_limit(
+    cache_ctx: Option<(&crate::Context<'_>, &std::path::Path)>,
     extract: &Extract,
     text: &str,
     max_values: Option<usize>,
 ) -> std::result::Result<ExtractedValues, ExtractFailure> {
     let values = match extract {
-        Extract::Structured(extract) => structured(extract, text, max_values)?,
+        Extract::Structured(extract) => structured(cache_ctx, extract, text, max_values)?,
         Extract::Lines(opts) => {
             let mut values = ExtractedValues::default();
             for line in crate::physical_lines(text)
@@ -1302,11 +1318,20 @@ fn extract_limit_error(max_values: usize) -> ExtractFailure {
 }
 
 fn structured(
+    cache_ctx: Option<(&crate::Context<'_>, &std::path::Path)>,
     extract: &StructuredExtract,
     text: &str,
     max_values: Option<usize>,
 ) -> std::result::Result<ExtractedValues, ExtractFailure> {
-    let value = extract.format.parse(text).map_err(ExtractFailure::Parse)?;
+    let value = match cache_ctx {
+        Some((ctx, path)) => {
+            ctx.parse_structured_strict(path, extract.format, text, extract.strict)
+        }
+        None => extract
+            .format
+            .parse_shared_with_strict_json(text, extract.strict),
+    }
+    .map_err(ExtractFailure::Parse)?;
     let mut values = ExtractedValues::default();
     for value in extract.path.query(&value).iter() {
         ensure_extract_capacity(&values, max_values)?;
@@ -1323,7 +1348,14 @@ fn structured(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    std::thread_local! {
+        /// How many times the guards have parsed a JSON text before its
+        /// entries were walked, on this thread.
+        pub(crate) static JSON_GUARDS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
     use super::{
         EntryPathSegment, EntryRowsError, Extract, extract_entry_rows, extract_entry_rows_bounded,
         extract_entry_rows_strict_yaml, extract_entry_rows_strict_yaml_bounded,
@@ -1374,7 +1406,7 @@ mod tests {
     #[test]
     fn whole_file_resolves_and_yields_full_text() {
         let spec: super::ExtractSpec =
-            yaml_serde::from_str("whole_file: {}").expect("parse whole_file spec");
+            crate::yaml::from_str("whole_file: {}").expect("parse whole_file spec");
         let extract = spec.resolve().expect("resolve whole_file");
         assert!(matches!(extract, super::Extract::WholeFile));
         let text = "line one\nline two\n";
@@ -1393,7 +1425,7 @@ mod tests {
     #[test]
     fn whole_file_conflicts_with_another_source() {
         let spec: super::ExtractSpec =
-            yaml_serde::from_str("whole_file: {}\nregex: '(x)'").expect("parse spec");
+            crate::yaml::from_str("whole_file: {}\nregex: '(x)'").expect("parse spec");
         assert!(spec.resolve().is_err(), "two sources must be rejected");
     }
 
@@ -1402,7 +1434,7 @@ mod tests {
         // The `xml:` extract mode reuses `Format::Xml.parse` -- an XML leaf comes
         // back as its string value, exactly like the other structured modes.
         let spec: super::ExtractSpec =
-            yaml_serde::from_str("xml: \"$.Project.PropertyGroup.Version\"")
+            crate::yaml::from_str("xml: \"$.Project.PropertyGroup.Version\"")
                 .expect("parse xml spec");
         let extract = spec.resolve().expect("resolve xml");
         assert!(matches!(
@@ -1449,7 +1481,7 @@ mod tests {
     fn xml_and_toml_both_set_is_rejected() {
         // The one-of guard still holds with the new `xml` field in the mix.
         let spec: super::ExtractSpec =
-            yaml_serde::from_str("xml: \"$.a\"\ntoml: \"$.b\"").expect("parse two-set spec");
+            crate::yaml::from_str("xml: \"$.a\"\ntoml: \"$.b\"").expect("parse two-set spec");
         assert!(
             spec.resolve().is_err(),
             "two structured modes must be rejected"
@@ -1624,7 +1656,7 @@ mod tests {
 
     #[test]
     fn dotenv_entry_rows_use_lossless_budgets_and_repeated_bom_offsets() {
-        let text = "\u{feff}\u{feff}KEY=🚀\n";
+        let text = "\u{feff}\u{feff}\u{feff}KEY=🚀\n";
         let rows = extract_entry_rows(Format::Dotenv, text).unwrap();
         assert_eq!(span_text(text, rows[0].key_span), "KEY");
         assert_eq!(span_text(text, rows[0].value_span.unwrap()), "🚀");
@@ -1709,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn properties_comments_never_continue_and_dangling_logical_lines_are_dropped() {
+    fn properties_comments_never_continue_and_eof_trailing_backslashes_are_kept() {
         let text = "# comment\\\nreal=one\n  ! another comment\\\nnext=two\n";
         let rows = extract_entry_rows(Format::Properties, text).unwrap();
         assert_eq!(
@@ -1719,13 +1751,12 @@ mod tests {
         assert_eq!(span_text(text, rows[0].value_span.unwrap()), "one");
         assert_eq!(span_text(text, rows[1].value_span.unwrap()), "two");
 
-        for dangling in [
-            "kept=ok\ndropped=value\\",
-            "kept=ok\ndropped=first\\\n  second\\",
-        ] {
-            let rows = extract_entry_rows(Format::Properties, dangling).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].key, "kept");
+        for trailing_eof in ["kept=ok\neof=value\\", "kept=ok\neof=first\\\n  second\\"] {
+            let rows = extract_entry_rows(Format::Properties, trailing_eof).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+                ["kept", "eof"]
+            );
         }
 
         let terminated_continuation =
@@ -1737,6 +1768,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kept", "continued"]
         );
+
+        let empty_eof_bs = "k=\\\n";
+        let rows = extract_entry_rows(Format::Properties, empty_eof_bs).unwrap();
+        assert_eq!(span_text(empty_eof_bs, rows[0].value_span.unwrap()), "\\");
     }
 
     #[test]
@@ -1845,6 +1880,30 @@ mod tests {
         );
     }
 
+    /// A key with no token span (a block scalar's, or an empty one) is a row
+    /// at where its text starts, never a dropped one: `key_parity` and a
+    /// relation would otherwise miss it without a word.
+    #[test]
+    fn yaml_keys_without_a_token_span_are_rows_where_they_start() {
+        let text = "deps:\n  ? |\n    block\n  : 1\n  plain: 2\n  ? >\n    folded\n  : 3\n";
+        let rows = extract_entry_rows_strict_yaml(Format::Yaml, text).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+            ["deps", "block\n", "plain", "folded\n"]
+        );
+        for (row, indicator) in [(&rows[1], "|"), (&rows[3], ">")] {
+            assert_eq!(row.parent, [EntryPathSegment::Key("deps".into())]);
+            assert!(row.key_span.is_empty(), "{row:?}");
+            assert!(text[row.key_span.start..].starts_with(indicator), "{row:?}");
+        }
+        let empty = extract_entry_rows_strict_yaml(Format::Yaml, "? \n: 1\nb: 2\n").unwrap();
+        assert_eq!(
+            empty.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+            ["", "b"]
+        );
+        assert!(empty[0].key_span.is_empty());
+    }
+
     #[test]
     fn yaml_entry_rows_only_report_complete_exact_value_tokens() {
         let text = r"'it''s': 'can''t'
@@ -1900,6 +1959,20 @@ flow: [é, 🚀]
         let amplified = format!("base: &base \"{anchor}\"\ncopies: [{aliases}]\n");
         let error = extract_entry_rows(Format::Yaml, &amplified).unwrap_err();
         assert!(error.to_string().contains("alias expansion"), "{error}");
+
+        // Cyclic aliases are refused by the alias guard; malformed YAML such as
+        // an empty verbatim tag (`!<>`) is refused directly by ayaml at parse time.
+        let cycle_err = extract_entry_rows(Format::Yaml, "a: &a [*a]\nb: v\n").unwrap_err();
+        assert!(
+            cycle_err.to_string().contains("cannot be bounded"),
+            "{cycle_err}"
+        );
+        let syntax_err =
+            extract_entry_rows(Format::Yaml, "x: !<> y\nm: &m {a: 1}\nn: *m\n").unwrap_err();
+        assert!(
+            matches!(syntax_err, EntryRowsError::Parse(_)),
+            "{syntax_err}"
+        );
     }
 
     #[test]
@@ -1939,5 +2012,76 @@ flow: [é, 🚀]
             extract_entry_rows(Format::Yaml, "before: visible\0after: hidden\n"),
             Err(EntryRowsError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn ini_and_json_handle_lone_cr_and_interleaved_bom_whitespace() {
+        let rows = extract_entry_rows(Format::Ini, "[s]\rk=v\ra=1\rb=2").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            ["k", "a", "b"]
+        );
+        assert_eq!(rows[0].parent, [EntryPathSegment::Key("s".into())]);
+        assert_eq!(
+            span_text("[s]\rk=v\ra=1\rb=2", rows[0].value_span.unwrap()),
+            "v"
+        );
+
+        for format in [Format::Ini, Format::Json] {
+            let rows = extract_entry_rows(format, " \u{feff} \t ").unwrap();
+            assert!(rows.is_empty(), "{format:?} whitespace+BOM should be empty");
+        }
+        // JSONC line comment ending in lone `\r` must not eat the next member.
+        let jsonc = "{\"a\": 1, // comment\r\"b\": 2}";
+        let rows = extract_entry_rows(Format::Json, jsonc).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn strip_root_shape_checks_multi_key_and_duplicate_roots_for_json_and_toml() {
+        use crate::extract::{StripRootShape, strip_root_shape};
+        assert_eq!(
+            strip_root_shape(Format::Json, r#"{"en": {}, "fr": {}}"#),
+            StripRootShape::Object
+        );
+        assert_eq!(
+            strip_root_shape(Format::Json, r#"{"en": {}, "en": {}}"#),
+            StripRootShape::Object
+        );
+        assert_eq!(
+            strip_root_shape(Format::Json, r#"{"en": {}}"#),
+            StripRootShape::SingleRootEmptyObject
+        );
+        assert_eq!(
+            strip_root_shape(Format::Json, r#"{"en": {},}"#),
+            StripRootShape::SingleRootEmptyObject
+        );
+        assert_eq!(
+            strip_root_shape(Format::Toml, "[en]\n[fr]\n"),
+            StripRootShape::Object
+        );
+        assert_eq!(
+            strip_root_shape(Format::Toml, "[en]\nk = 1\n"),
+            StripRootShape::Object
+        );
+        assert_eq!(
+            strip_root_shape(Format::Toml, "[en]\n"),
+            StripRootShape::SingleRootEmptyObject
+        );
+    }
+
+    #[test]
+    fn strict_yaml_entry_rows_distinguish_tagged_merge_keys() {
+        // Explicit `!!str` on `<<` makes it a literal string key, not a merge key.
+        let rows = extract_entry_rows_strict_yaml(Format::Yaml, "!!str <<: 1\n").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "<<");
+        // Explicit `!!merge` on quoted `"<<"` IS a merge key and rejected in strict mode.
+        let err =
+            extract_entry_rows_strict_yaml(Format::Yaml, "!!merge \"<<\": {a: 1}\n").unwrap_err();
+        assert!(err.to_string().contains("merge keys"), "{err}");
     }
 }

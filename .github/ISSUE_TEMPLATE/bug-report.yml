@@ -9,7 +9,7 @@ body:
         Thanks for taking the time to file a bug report.
 
         For security vulnerabilities, **do not** file a public issue —
-        see [SECURITY.md](https://github.com/asamarts/alint/blob/main/SECURITY.md).
+        see [SECURITY.md](https://github.com/zeropier/alint/blob/main/SECURITY.md).
 
   - type: input
     id: version
@@ -83,7 +83,7 @@ body:
     attributes:
       label: Pre-flight checks
       options:
-        - label: I searched [open + closed issues](https://github.com/asamarts/alint/issues?q=is%3Aissue) and didn't find this bug
+        - label: I searched [open + closed issues](https://github.com/zeropier/alint/issues?q=is%3Aissue) and didn't find this bug
           required: true
         - label: I'm running the latest version (or have a reason not to be)
           required: true

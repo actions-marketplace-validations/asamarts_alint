@@ -1,7 +1,7 @@
 # alint for JetBrains IDEs
 
 In-editor diagnostics, hover-to-explain, and quick-fixes for
-[alint](https://github.com/asamarts/alint) across the JetBrains suite
+[alint](https://github.com/zeropier/alint) across the JetBrains suite
 (IntelliJ IDEA, PyCharm, GoLand, WebStorm, RustRover, CLion, Rider,
 Android Studio).
 
@@ -19,6 +19,23 @@ lets the IDE render the results. All linting logic lives in alint.
    `cargo install alint`, `npm i -g @asamarts/alint`, Docker, or the
    install script.
 
+## Workspace trust
+
+Until the server is told a workspace is trusted, it runs nothing the
+repository's `.alint.yml` could start: command rules, rules that run Git
+and `custom:` facts are skipped, a remote `extends:` is not fetched,
+`allow_out_of_root:` is refused, and `{{env.*}}` values are left unset.
+Every other rule lints. See
+[Workspace trust](https://alint.org/docs/cli/lsp/#workspace-trust).
+
+The plugin sends the IDE's trusted-project state in `initializationOptions`
+(`"trusted": true` when the project is trusted, `"trusted": false` in Safe Mode),
+restarts `alint lsp` automatically whenever the project's trust changes, and
+reconnects open editor tabs. Note that IntelliJ does not publish a project-trust
+event when directories are edited under **Settings -> Build, Execution,
+Deployment -> Trusted Locations**; restart the language server (or reopen the
+project) after changing Trusted Locations for an already-open project.
+
 ## Building locally
 
 The plugin builds cleanly with the committed Gradle wrapper and a
@@ -31,11 +48,12 @@ cd editors/jetbrains
 ```
 
 The build is exercised by the `editors` CI job (it also typechecks the
-VS Code extension and wasm-builds the Zed one). A headless `runIde`
-smoke has confirmed the plugin loads in a real IntelliJ 2024.2 alongside
-LSP4IJ with no errors; what's left to verify by hand is the server
-actually attaching and surfacing diagnostics when you open a file in a
-project (`./gradlew runIde`, then open a repo with a `.alint.yml`).
+VS Code extension and wasm-builds the Zed one). Headless integration
+tests (`AlintLspIntegrationTest.kt`) run the plugin against a real
+`alint lsp` binary in both trusted and untrusted project states,
+verifying live diagnostics, trust-state reloads, and open-tab
+reconnection. You can also launch an interactive sandbox IDE with
+`./gradlew runIde` and open a repository with a `.alint.yml`.
 
 ## Publishing
 

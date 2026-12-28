@@ -128,6 +128,30 @@
       "blurb": "The groundwork for cross-file constraints: an internal relation layer with typed values and source locations, a new key_parity rule that keeps locale and environment files in step across JSON, YAML, TOML, dotenv, INI, Java properties, Android string resources, and .resx, a second implementation of one existing check that must match it exactly, and a first draft of the plugin contract."
     },
     {
+      "version": "0.22",
+      "title": "Completing the relation-layer port",
+      "kind": "release",
+      "blurb": "The relation layer becomes the only implementation of the equals relation in cross_file and the old code is deleted, with zero differences on the end-to-end suite and the case-study corpus, the performance budgets held, and the code that only the new equals runs kept within a fixed line budget. The next general-linter phase starts only if this release meets those gates."
+    },
+    {
+      "version": "0.23",
+      "title": "Selectors and a first constraint slice",
+      "kind": "release",
+      "blurb": "The first part of version 2 of the config format, as an experimental opt-in: named file selections and a report-only constraint rule, enough to check that locale files, dependency versions and toolchain pins agree across a repository without a dedicated rule. Also ships --untrusted and --no-spawn modes, extensive trust-boundary hardening, the qualified ayaml 0.2.2 pure-Rust YAML parser, and the last planned library API break before 1.0."
+    },
+    {
+      "version": "0.24",
+      "title": "saphyr exit, Phase 3 completion, owned walker, and LSP rewrite",
+      "kind": "release",
+      "blurb": "Completes general-linter phase 3 (reference, count, compare, multi-field group_by, array-of-objects extraction, semver range satisfaction, duplicate-key detection, strict JSON, and bundled v2 rulesets, with version: 2 soaking one more release), removes saphyr from default release builds and upgrades to ayaml 1.0.0 with a bounded shared parse cache, replaces tower-lsp with lsp-server and ignore's walker with an owned parallel walker, and drains the v0.23 backlog across security, cross-platform parity, and supply-chain diet."
+    },
+    {
+      "version": "0.25",
+      "title": "`version: 2` GA, DSL completion, pre-P2 API cleanup, and CI/Windows hardening",
+      "kind": "release",
+      "blurb": "Graduates version: 2 configurations to General Availability (opening remote, nested, and inline v2 sources, full constraint tracing and previews, all nine relation limits, embedded and published v2 schema, and offline schema export), closes the remaining Tier 1 and Tier 2 general-linting DSL and corpus-stratum gaps (key/array order, Markdown frontmatter, anti/left joins, v2 reader parity across all eight config formats, and satisfies broadcast/semver.subset), completes pre-P2 alint-core API cleanup, brings dogfooding to zero warnings with an enforcing Callgrind perf gate, and adds Windows support to the official GitHub Action."
+    },
+    {
       "version": "1.0",
       "title": "Stability",
       "kind": "release",

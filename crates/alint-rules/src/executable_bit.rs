@@ -56,13 +56,17 @@ impl Rule for ExecutableBitRule {
         use std::os::unix::fs::PermissionsExt;
 
         let mut violations = Vec::new();
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
             let full = ctx.root.join(&entry.path);
-            let Ok(meta) = std::fs::metadata(&full) else {
-                continue;
+            let meta = match std::fs::metadata(&full) {
+                Ok(m) => m,
+                Err(e) => {
+                    violations.push(crate::io::io_error_violation(&entry.path, &e));
+                    continue;
+                }
             };
             let mode = meta.permissions().mode();
             let is_exec = mode & 0o111 != 0;

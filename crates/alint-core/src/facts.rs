@@ -93,9 +93,9 @@ impl<'de> Deserialize<'de> for FactSpec {
         D: serde::Deserializer<'de>,
     {
         use serde::de::Error as _;
-        let mut map = yaml_serde::Mapping::deserialize(deserializer)?;
+        let mut map = ayaml::Mapping::deserialize(deserializer)?;
         let id = match map.remove("id") {
-            Some(yaml_serde::Value::String(id)) => id,
+            Some(ayaml::Value::String(id)) => id,
             Some(_) => return Err(D::Error::custom("fact `id` must be a string")),
             None => return Err(D::Error::missing_field("id")),
         };
@@ -123,7 +123,7 @@ impl<'de> Deserialize<'de> for FactSpec {
                 }
             )));
         }
-        let kind = yaml_serde::from_value(yaml_serde::Value::Mapping(map))
+        let kind = crate::yaml_decode::from_value(ayaml::Value::Mapping(map))
             .map_err(|e| D::Error::custom(format!("fact {id:?}: {e}")))?;
         Ok(Self { id, kind })
     }
@@ -267,6 +267,61 @@ impl FactValues {
     }
 }
 
+/// Validate a config's `facts:` specifications (globs, regexes, and structured
+/// extractors) without walking the filesystem or spawning commands.
+pub fn validate_facts(facts: &[FactSpec]) -> Result<()> {
+    for spec in facts {
+        match &spec.kind {
+            FactKind::AnyFileExists { any_file_exists } => {
+                let patterns = any_file_exists.as_slice();
+                if literal_paths(patterns).is_none() {
+                    let _ = Scope::from_patterns(patterns)?;
+                }
+            }
+            FactKind::AllFilesExist { all_files_exist } => {
+                for pattern in all_files_exist.as_slice() {
+                    if crate::template::literal_glob_path(pattern).is_none() {
+                        let _ = Scope::from_patterns(std::slice::from_ref(pattern))?;
+                    }
+                }
+            }
+            FactKind::CountFiles { count_files } => {
+                if crate::template::literal_glob_path(count_files).is_none() {
+                    let _ = Scope::from_patterns(std::slice::from_ref(count_files))?;
+                }
+            }
+            FactKind::FileContentMatches {
+                file_content_matches,
+            } => {
+                let patterns = file_content_matches.paths.as_slice();
+                if literal_paths(patterns).is_none() {
+                    let _ = Scope::from_patterns(patterns)?;
+                }
+                let _ = Regex::new(&file_content_matches.pattern).map_err(|e| {
+                    Error::Other(format!(
+                        "fact pattern /{}/: {e}",
+                        file_content_matches.pattern
+                    ))
+                })?;
+                if let Some(extract_spec) = file_content_matches.extract.as_deref() {
+                    let extract = extract_spec
+                        .clone()
+                        .resolve()
+                        .map_err(|e| Error::Other(format!("fact extract: {e}")))?;
+                    if !matches!(extract, Extract::Structured(_)) {
+                        return Err(Error::Other(
+                            "fact extract must use one of json/yaml/toml/xml/dotenv/properties/ini/hcl"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            FactKind::GitBranch { .. } | FactKind::Custom { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate a whole fact list against a prebuilt `FileIndex`. Invoked by
 /// `Engine::run` before any rule evaluates, inheriting the host process
 /// environment for backward-compatible production behavior.
@@ -283,9 +338,21 @@ pub fn evaluate_facts_with_environment(
     index: &FileIndex,
     process_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<FactValues> {
+    evaluate_facts_with_cache(facts, root, index, process_environment, None)
+}
+
+/// Evaluate facts while optionally populating a run-scoped structured-tree
+/// cache so rules reading the same files reuse parsed trees (#548).
+pub(crate) fn evaluate_facts_with_cache(
+    facts: &[FactSpec],
+    root: &Path,
+    index: &FileIndex,
+    process_environment: Option<&std::collections::BTreeMap<String, String>>,
+    structured_cache: Option<&crate::structured_cache::StructuredCache>,
+) -> Result<FactValues> {
     let mut out = FactValues::new();
     for spec in facts {
-        let value = evaluate_one(spec, root, index, process_environment)?;
+        let value = evaluate_one(spec, root, index, process_environment, structured_cache)?;
         out.insert(spec.id.clone(), value);
     }
     Ok(out)
@@ -309,8 +376,10 @@ fn literal_paths(patterns: &[String]) -> Option<Vec<PathBuf>> {
 fn file_content_matches_entry(
     entry: &FileEntry,
     root: &Path,
+    index: &FileIndex,
     regex: &Regex,
     extract: Option<&Extract>,
+    structured_cache: Option<&crate::structured_cache::StructuredCache>,
 ) -> bool {
     // Cap the read (M3): a fact content-predicate must not read a multi-GB
     // in-scope file unbounded. Gates on the walk-time size and bounds the actual
@@ -325,8 +394,14 @@ fn file_content_matches_entry(
     let Some(extract) = extract else {
         return regex.is_match(text);
     };
-    extract_values(extract, text)
-        .is_ok_and(|values| values.strings.iter().any(|value| regex.is_match(value)))
+    let extracted = if let Some(cache) = structured_cache {
+        let mut ctx = crate::Context::new(root, index);
+        ctx.structured_cache = Some(crate::structured_cache::StructuredCacheRef::Run(cache));
+        crate::extract::extract_values_with_context(&ctx, &entry.path, extract, text)
+    } else {
+        extract_values(extract, text)
+    };
+    extracted.is_ok_and(|values| values.strings.iter().any(|value| regex.is_match(value)))
 }
 
 fn evaluate_one(
@@ -334,6 +409,7 @@ fn evaluate_one(
     root: &Path,
     index: &FileIndex,
     process_environment: Option<&std::collections::BTreeMap<String, String>>,
+    structured_cache: Option<&crate::structured_cache::StructuredCache>,
 ) -> Result<FactValue> {
     match &spec.kind {
         FactKind::AnyFileExists { any_file_exists } => {
@@ -342,7 +418,9 @@ fn evaluate_one(
                 paths.iter().any(|path| index.contains_file(path))
             } else {
                 let scope = Scope::from_patterns(patterns)?;
-                index.files().any(|entry| scope.matches(&entry.path, index))
+                scope
+                    .candidate_files(index)
+                    .any(|entry| scope.matches(&entry.path, index))
             };
             Ok(FactValue::Bool(found))
         }
@@ -352,7 +430,9 @@ fn evaluate_one(
                     index.contains_file(Path::new(&path))
                 } else {
                     let scope = Scope::from_patterns(std::slice::from_ref(pattern))?;
-                    index.files().any(|entry| scope.matches(&entry.path, index))
+                    scope
+                        .candidate_files(index)
+                        .any(|entry| scope.matches(&entry.path, index))
                 };
                 if !found {
                     return Ok(FactValue::Bool(false));
@@ -365,8 +445,8 @@ fn evaluate_one(
                 usize::from(index.contains_file(Path::new(&path)))
             } else {
                 let scope = Scope::from_patterns(std::slice::from_ref(count_files))?;
-                index
-                    .files()
+                scope
+                    .candidate_files(index)
                     .filter(|entry| scope.matches(&entry.path, index))
                     .count()
             };
@@ -374,46 +454,7 @@ fn evaluate_one(
         }
         FactKind::FileContentMatches {
             file_content_matches: spec,
-        } => {
-            let patterns = spec.paths.as_slice();
-            let literal_paths = literal_paths(patterns);
-            // Preserve validation precedence: a malformed glob is reported
-            // before a malformed content regex, as it was on the scan path.
-            let scope = literal_paths
-                .is_none()
-                .then(|| Scope::from_patterns(patterns))
-                .transpose()?;
-            let regex = Regex::new(&spec.pattern)
-                .map_err(|e| Error::Other(format!("fact pattern /{}/: {e}", spec.pattern)))?;
-            let extract = spec
-                .extract
-                .as_deref()
-                .cloned()
-                .map(ExtractSpec::resolve)
-                .transpose()
-                .map_err(|e| Error::Other(format!("fact extract: {e}")))?
-                .map(|extract| match extract {
-                    Extract::Structured(_) => Ok(extract),
-                    _ => Err(Error::Other(
-                        "fact extract must use one of json/yaml/toml/xml/dotenv/properties/ini/hcl"
-                            .to_string(),
-                    )),
-                })
-                .transpose()?;
-            let any = if let Some(paths) = literal_paths {
-                paths
-                    .iter()
-                    .filter_map(|path| index.find_file(path))
-                    .any(|entry| file_content_matches_entry(entry, root, &regex, extract.as_ref()))
-            } else {
-                let scope = scope.expect("non-literal patterns compile a scope");
-                index
-                    .files()
-                    .filter(|entry| scope.matches(&entry.path, index))
-                    .any(|entry| file_content_matches_entry(entry, root, &regex, extract.as_ref()))
-            };
-            Ok(FactValue::Bool(any))
-        }
+        } => evaluate_file_content_matches(spec, root, index, structured_cache),
         FactKind::GitBranch { git_branch: _ } => Ok(FactValue::String(read_git_branch(root))),
         FactKind::Custom { custom } => Ok(FactValue::String(run_custom(
             custom,
@@ -421,6 +462,70 @@ fn evaluate_one(
             process_environment,
         ))),
     }
+}
+
+fn evaluate_file_content_matches(
+    spec: &FileContentMatchesFact,
+    root: &Path,
+    index: &FileIndex,
+    structured_cache: Option<&crate::structured_cache::StructuredCache>,
+) -> Result<FactValue> {
+    let patterns = spec.paths.as_slice();
+    let literal_paths = literal_paths(patterns);
+    // Preserve validation precedence: a malformed glob is reported before a
+    // malformed content regex, as it was on the scan path.
+    let scope = literal_paths
+        .is_none()
+        .then(|| Scope::from_patterns(patterns))
+        .transpose()?;
+    let regex = Regex::new(&spec.pattern)
+        .map_err(|e| Error::Other(format!("fact pattern /{}/: {e}", spec.pattern)))?;
+    let extract = spec
+        .extract
+        .as_deref()
+        .cloned()
+        .map(ExtractSpec::resolve)
+        .transpose()
+        .map_err(|e| Error::Other(format!("fact extract: {e}")))?
+        .map(|extract| match extract {
+            Extract::Structured(_) => Ok(extract),
+            _ => Err(Error::Other(
+                "fact extract must use one of json/yaml/toml/xml/dotenv/properties/ini/hcl"
+                    .to_string(),
+            )),
+        })
+        .transpose()?;
+    let any = if let Some(paths) = literal_paths {
+        paths
+            .iter()
+            .filter_map(|path| index.find_file(path))
+            .any(|entry| {
+                file_content_matches_entry(
+                    entry,
+                    root,
+                    index,
+                    &regex,
+                    extract.as_ref(),
+                    structured_cache,
+                )
+            })
+    } else {
+        let scope = scope.expect("non-literal patterns compile a scope");
+        scope
+            .candidate_files(index)
+            .filter(|entry| scope.matches(&entry.path, index))
+            .any(|entry| {
+                file_content_matches_entry(
+                    entry,
+                    root,
+                    index,
+                    &regex,
+                    extract.as_ref(),
+                    structured_cache,
+                )
+            })
+    };
+    Ok(FactValue::Bool(any))
 }
 
 /// How long a `custom` fact's process may run before it is killed and the
@@ -497,14 +602,23 @@ pub fn reject_custom_facts_in(facts: &[FactSpec], source: &str) -> Result<()> {
     Ok(())
 }
 
+/// The most of `.git/HEAD` the `git_branch` fact reads: far more than a
+/// `ref:` line takes.
+const MAX_HEAD_BYTES: u64 = 64 * 1024;
+
 /// Best-effort branch resolution: read `<root>/.git/HEAD` and
 /// extract the branch from a `ref: refs/heads/<branch>` line.
 /// Detached HEADs, bare SHAs, worktree pointers, missing files,
-/// non-UTF-8 content — every edge case returns `""`. Downstream
-/// `when:` coercion treats that as falsy.
+/// non-UTF-8 content, and a `HEAD` that is not a regular file of at
+/// most [`MAX_HEAD_BYTES`] (a symlink to `/dev/zero` or a FIFO) — every
+/// edge case returns `""`. Downstream `when:` coercion treats that as
+/// falsy.
 fn read_git_branch(root: &Path) -> String {
     let head = root.join(".git").join("HEAD");
-    let Ok(content) = std::fs::read_to_string(&head) else {
+    let Some(content) = crate::bounded_file::read_regular_capped(&head, MAX_HEAD_BYTES)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    else {
         return String::new();
     };
     content
@@ -535,7 +649,7 @@ mod tests {
     }
 
     fn parse(yaml: &str) -> Vec<FactSpec> {
-        yaml_serde::from_str(yaml).unwrap()
+        crate::yaml::from_str(yaml).unwrap()
     }
 
     /// `FactKind::ALL_NAMES` is the source of truth for the `facts.json`
@@ -913,6 +1027,52 @@ mod tests {
         assert_eq!(v.get("branch"), Some(&FactValue::String(String::new())));
     }
 
+    /// `HEAD` is read only when it is a regular file of at most
+    /// `MAX_HEAD_BYTES`: a `ref:` line padded past it, and a FIFO, which
+    /// would block the read, name no branch.
+    #[cfg(unix)]
+    #[test]
+    fn git_branch_reads_only_a_regular_head_within_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        let head = tmp.path().join(".git/HEAD");
+        let facts = parse("- id: branch\n  git_branch: {}\n");
+        let branch = |root: PathBuf| {
+            let facts = facts.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(evaluate_facts(&facts, &root, &idx(&[])).unwrap());
+            });
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("within the deadline")
+                .get("branch")
+                .cloned()
+        };
+        let line = "ref: refs/heads/main";
+        let within = format!("{line}{}\n", " ".repeat(64 * 1024 - line.len() - 1));
+        std::fs::write(&head, &within).unwrap();
+        assert_eq!(
+            branch(tmp.path().to_path_buf()),
+            Some(FactValue::String("main".to_string()))
+        );
+        std::fs::write(&head, format!("{within} ")).unwrap();
+        assert_eq!(
+            branch(tmp.path().to_path_buf()),
+            Some(FactValue::String(String::new()))
+        );
+        std::fs::remove_file(&head).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&head)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert_eq!(
+            branch(tmp.path().to_path_buf()),
+            Some(FactValue::String(String::new()))
+        );
+    }
+
     #[test]
     fn git_branch_missing_git_dir_is_empty_string() {
         use tempfile::tempdir;
@@ -1037,10 +1197,16 @@ mod tests {
             facts,
             rules: Vec::new(),
             fix_size_limit: None,
+            limits: crate::ConfigLimits::default(),
             nested_configs: false,
             allow_out_of_root: crate::AllowOutOfRoot::default(),
             baseline: None,
+            baseline_from_environment: false,
             compatibility: Vec::new(),
+            environment_values: Vec::new(),
+            config_files: Vec::new(),
+            environment_config_files: Vec::new(),
+            relation_plan: None,
         };
         let err = reject_custom_facts(&config, "./base.yml").unwrap_err();
         assert!(err.to_string().contains("custom"), "{err}");
@@ -1060,10 +1226,16 @@ mod tests {
             facts,
             rules: Vec::new(),
             fix_size_limit: None,
+            limits: crate::ConfigLimits::default(),
             nested_configs: false,
             allow_out_of_root: crate::AllowOutOfRoot::default(),
             baseline: None,
+            baseline_from_environment: false,
             compatibility: Vec::new(),
+            environment_values: Vec::new(),
+            config_files: Vec::new(),
+            environment_config_files: Vec::new(),
+            relation_plan: None,
         };
         assert!(reject_custom_facts(&config, "./base.yml").is_ok());
     }

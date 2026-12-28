@@ -6,8 +6,8 @@ see [`METHODOLOGY.md`](METHODOLOGY.md) for the hardware contract and why
 cross-machine comparisons need like-for-like.
 
 This is the consolidated 5-scenario series (S1 layout / S2 content /
-S3 relational-graph / S4 workspace; the fix-mode SFIX scenario has no
-published data until the v0.17 fix engine ships). The pre-consolidation
+S3 relational-graph / S4 workspace, plus the fix-mode SFIX scenario,
+published from v0.17.0 when the fix engine shipped). The pre-consolidation
 14-scenario history is frozen at [`legacy/HISTORY.md`](legacy/HISTORY.md).
 
 > **Invalid historical competitor rows.** The v0.5.7 ls-lint rows never loaded
@@ -44,32 +44,38 @@ before merging — see [`../../RELEASING.md`](../../RELEASING.md).
 ## Cross-version headline trajectory
 
 1M/full cells across all four check scenarios. S4 (workspace bundle) is the
-realistic-monorepo release anchor every publish captures. Its explicit workload
-column marks revision resets; timings on opposite sides of a reset are
-incomparable. S3 is the heaviest, graph-dominated scenario; S1/S2 track the
-walk-bound and per-file-content paths.
+realistic-monorepo release anchor every publish captures. S3 is the heaviest,
+graph-dominated scenario; S1/S2 track the walk-bound and per-file-content paths.
+Each scenario's workload column marks its revision resets with a bold
+`rN ← reset from rM`; timings on opposite sides of a reset are incomparable.
 
-| Version | Date | 1M S1 full | 1M S2 full | 1M S3 full | S4 workload | 1M S4 full | Headline change |
-|---|---|---:|---:|---:|---|---:|---|
-| **v0.20.1** | 2026-10-23 | 4.08 s ± 0.06 | 18.16 s ± 0.63 | 480.6 s ± 8.4 | r3 | 15.55 s ± 0.32 | A performance and diagnostics patch: rule path checks, nested-rule kinds and several other hot paths are cheaper, and alint now warns when a content pattern's `^` or `$` anchors to the whole file where a line was almost certainly meant (#343). |
-| v0.20.0 | 2026-10-21 | 4.22 s ± 0.08 | 18.95 s ± 0.81 | 474.7 s ± 2.7 | **r3 ← reset from r2** | 16.28 s ± 0.33 | General-linter phase 1b closes the policy-authoring loop with a public, hermetic policy-test runner, selected-rule production traces with bounded redaction-safe previews, and per-source configuration compatibility requirements. |
-| v0.19.0 | 2026-10-18 | 4.11 s ± 0.03 | 18.80 s ± 0.12 | 475.6 s ± 3.6 | **r2 ← reset from r1** | 18.73 s ± 0.66 | General-linter phase 0/1a makes the rule registry authoritative for capabilities and generated schemas, fails incomplete analysis loudly, preserves source relationships and duplicate structured rows, and adds seven standalone policy kinds plus opt-in versioning and toolchain bundles. |
-| v0.18.4 | 2026-10-15 | 4.01 s ± 0.07 | 18.38 s ± 0.04 | 475.2 s ± 2.0 | r1 | 16.17 s ± 0.03 | A performance and correctness patch. |
-| v0.18.2 | 2026-10-13 | 4.02 s ± 0.03 | 18.43 s ± 0.04 | 474.8 s ± 1.2 | r1 | 16.28 s ± 0.10 | A security and correctness patch: alint's terminal output now escapes every invisible character its own rules flag, `.env` parsing and editing moves to the new `adotenv` crate (fixing a `set_value` edit that silently never applied), and a leading BOM no longer shifts columns or widths. |
-| v0.18.1 | 2026-10-12 | 4.12 s ± 0.06 | 18.12 s ± 0.02 | 475.3 s ± 1.3 | r1 | 16.07 s ± 0.02 | A performance and installer patch. |
-| v0.18.0 | 2026-10-11 | 4.03 s ± 0.08 | 19.51 s ± 0.07 | 475.1 s ± 1.7 | r1 | 16.60 s ± 0.01 | A security and correctness release from a whole-repository audit and an adversarial re-review of its fixes. |
-| v0.17.0 | 2026-10-01 | 4.07 s ± 0.05 | 18.75 s ± 0.06 | 475.3 s ± 3.0 | r1 | 16.56 s ± 0.23 | This release adds `alint fix`, an auto-fix engine that applies or suggests edits across 26 fix operations. |
-| v0.16.0 | 2026-09-02 | 4.05 s ± 0.07 | 18.33 s ± 0.03 | 474.7 s ± 0.8 | r1 | 16.46 s ± 0.17 | This release completes the config-format coverage arc and hardens every config parser against crafted-file denial-of-service. |
-| v0.15.0 | 2026-08-16 | 4.18 s ± 0.09 | 18.51 s ± 0.08 | 474.4 s ± 1.4 | r1 | 16.47 s ± 0.04 | v0.15 makes rules legible and monorepos first-class. |
-| v0.14.2 | 2026-08-06 | 4.13 s ± 0.05 | 19.10 s ± 0.41 | 473.6 s ± 1.5 | r1 | 16.34 s ± 0.01 | A fixes-and-hardening patch on top of 0.14.1. |
-| v0.14.1 | 2026-07-24 | 4.22 s ± 0.09 | 21.40 s ± 3.62 | 473.7 s ± 2.2 | r1 | 16.44 s ± 0.04 | A performance patch. |
-| v0.14.0 | 2026-07-18 | 4.14 s ± 0.05 | 23.01 s ± 3.17 | 477.0 s ± 0.6 | r1 | 18.15 s ± 0.72 | The adoption release. **Baseline mode** (`alint baseline` + `alint check --baseline`) grandfathers a repo's existing violations behind a content-fingerprinted snapshot, so `alint check` reports and gates only on *new* findings — alint becomes a blocking merge gate on an established codebase without a flag-day cleanup, and for SARIF the suppressed findings are *marked, not deleted*, so GitHub Code Scanning dismisses them instead of flapping fixed-then-reopened. |
-| v0.13.0 | 2026-06-17 | 4.14 s ± 0.05 | 25.04 s ± 1.53 | 486.5 s ± 2.0 | r1 | 19.26 s ± 0.46 | This release turns the documented surface into generated, drift-proof contracts. |
-| v0.12.0 | 2026-06-07 | 4.61 s ± 0.40 | 25.44 s ± 2.67 | 488.6 s ± 1.5 | r1 | 21.99 s ± 0.65 | The case-study-driven rule-kind expansion, paired with a security cycle that hardens path handling into a real boundary. |
-| v0.11.0 | 2026-05-28 | 4.27 s ± 0.15 | 26.53 s ± 1.19 | n/a | r1 | 23.38 s ± 0.18 | The LSP + editor-integration release. |
-| v0.10.2 | 2026-05-21 | 4.07 s ± 0.08 | 17.93 s ± 0.40 | n/a | r1 | 15.82 s ± 0.24 | Targeted follow-up to v0.10.1. |
-| v0.10.1 | 2026-05-20 | 4.03 s ± 0.04 | 17.64 s ± 0.04 | n/a | r1 | 15.96 s ± 0.03 | Small post-release follow-up to v0.10.0. |
-| v0.10.0 | 2026-05-20 | 4.06 s ± 0.08 | 17.75 s ± 0.02 | n/a | r1 | 16.03 s ± 0.05 | The "case-study coverage push" minor. |
+| Version | Date | S1 workload | 1M S1 full | S2 workload | 1M S2 full | S3 workload | 1M S3 full | S4 workload | 1M S4 full | Headline change |
+|---|---|---|---:|---|---:|---|---:|---|---:|---|
+| **v0.24.0** | 2026-12-02 | r2 | 4.02 s ± 0.05 | r2 | 5.25 s ± 0.02 | r2 | 484.5 s ± 13.7 | r4 | 9.18 s ± 0.23 | v0.24.0 completes Phase 3 of the general-linter program, finishes the pure-Rust YAML transition on `ayaml` 1.0.0 with `saphyr` removed from default release builds, replaces `ignore`'s walker and `tower-lsp` with owned synchronous implementations, and drains the v0.23 security, parity, and supply-chain backlog. |
+| v0.23.0 | 2026-11-22 | r2 | 4.08 s ± 0.04 | r2 | 5.26 s ± 0.01 | r2 | 485.4 s ± 20.5 | r4 | 8.72 s ± 0.21 | v0.23.0 launches Phase 3 of the general-linter program, hardens alint's trust boundaries end to end, switches YAML parsing to pure-Rust `ayaml` 0.2.2, and ships the last planned library API break before 1.0. |
+| v0.22.0 | 2026-11-07 | r2 | 4.24 s ± 0.11 | r2 | 5.29 s ± 0.03 | r2 | 490.4 s ± 13.8 | r4 | 8.83 s ± 0.49 | v0.22 completes general-linter phase 2. |
+| v0.21.2 | 2026-11-06 | r2 | 4.22 s ± 0.04 | r2 | 5.36 s ± 0.08 | r2 | 475.2 s ± 1.1 | r4 | 8.42 s ± 0.03 | A fix release: `fix --dry-run` and `fix --diff` agree with `fix` on creates in more layouts, and values read from the environment stay out of more of what alint prints. |
+| v0.21.1 | 2026-11-05 | r2 | 4.05 s ± 0.03 | r2 | 5.20 s ± 0.00 | r2 | 477.5 s ± 2.1 | r4 | 8.35 s ± 0.03 | A fix release: ignore files stop at the repository boundary as git's do, `fix --dry-run` agrees with `fix` in many more layouts, and configuration errors are readable again without showing values read from the environment. |
+| v0.21.0 | 2026-11-01 | **r2 ← reset from r1** | 4.14 s ± 0.10 | **r2 ← reset from r1** | 5.30 s ± 0.04 | **r2 ← reset from r1** | 476.4 s ± 3.6 | **r4 ← reset from r3** | 8.61 s ± 0.07 | General-linter phase 2 adds `key_parity` on a new internal relation layer. |
+| v0.20.1 | 2026-10-23 | r1 | 4.08 s ± 0.06 | r1 | 18.16 s ± 0.63 | r1 | 480.6 s ± 8.4 | r3 | 15.55 s ± 0.32 | A performance and diagnostics patch: rule path checks, nested-rule kinds and several other hot paths are cheaper, and alint now warns when a content pattern's `^` or `$` anchors to the whole file where a line was almost certainly meant (#343). |
+| v0.20.0 | 2026-10-21 | r1 | 4.22 s ± 0.08 | r1 | 18.95 s ± 0.81 | r1 | 474.7 s ± 2.7 | **r3 ← reset from r2** | 16.28 s ± 0.33 | General-linter phase 1b closes the policy-authoring loop with a public, hermetic policy-test runner, selected-rule production traces with bounded redaction-safe previews, and per-source configuration compatibility requirements. |
+| v0.19.0 | 2026-10-18 | r1 | 4.11 s ± 0.03 | r1 | 18.80 s ± 0.12 | r1 | 475.6 s ± 3.6 | **r2 ← reset from r1** | 18.73 s ± 0.66 | General-linter phase 0/1a makes the rule registry authoritative for capabilities and generated schemas, fails incomplete analysis loudly, preserves source relationships and duplicate structured rows, and adds seven standalone policy kinds plus opt-in versioning and toolchain bundles. |
+| v0.18.4 | 2026-10-15 | r1 | 4.01 s ± 0.07 | r1 | 18.38 s ± 0.04 | r1 | 475.2 s ± 2.0 | r1 | 16.17 s ± 0.03 | A performance and correctness patch. |
+| v0.18.2 | 2026-10-13 | r1 | 4.02 s ± 0.03 | r1 | 18.43 s ± 0.04 | r1 | 474.8 s ± 1.2 | r1 | 16.28 s ± 0.10 | A security and correctness patch: alint's terminal output now escapes every invisible character its own rules flag, `.env` parsing and editing moves to the new `adotenv` crate (fixing a `set_value` edit that silently never applied), and a leading BOM no longer shifts columns or widths. |
+| v0.18.1 | 2026-10-12 | r1 | 4.12 s ± 0.06 | r1 | 18.12 s ± 0.02 | r1 | 475.3 s ± 1.3 | r1 | 16.07 s ± 0.02 | A performance and installer patch. |
+| v0.18.0 | 2026-10-11 | r1 | 4.03 s ± 0.08 | r1 | 19.51 s ± 0.07 | r1 | 475.1 s ± 1.7 | r1 | 16.60 s ± 0.01 | A security and correctness release from a whole-repository audit and an adversarial re-review of its fixes. |
+| v0.17.0 | 2026-10-01 | r1 | 4.07 s ± 0.05 | r1 | 18.75 s ± 0.06 | r1 | 475.3 s ± 3.0 | r1 | 16.56 s ± 0.23 | This release adds `alint fix`, an auto-fix engine that applies or suggests edits across 26 fix operations. |
+| v0.16.0 | 2026-09-02 | r1 | 4.05 s ± 0.07 | r1 | 18.33 s ± 0.03 | r1 | 474.7 s ± 0.8 | r1 | 16.46 s ± 0.17 | This release completes the config-format coverage arc and hardens every config parser against crafted-file denial-of-service. |
+| v0.15.0 | 2026-08-16 | r1 | 4.18 s ± 0.09 | r1 | 18.51 s ± 0.08 | r1 | 474.4 s ± 1.4 | r1 | 16.47 s ± 0.04 | v0.15 makes rules legible and monorepos first-class. |
+| v0.14.2 | 2026-08-06 | r1 | 4.13 s ± 0.05 | r1 | 19.10 s ± 0.41 | r1 | 473.6 s ± 1.5 | r1 | 16.34 s ± 0.01 | A fixes-and-hardening patch on top of 0.14.1. |
+| v0.14.1 | 2026-07-24 | r1 | 4.22 s ± 0.09 | r1 | 21.40 s ± 3.62 | r1 | 473.7 s ± 2.2 | r1 | 16.44 s ± 0.04 | A performance patch. |
+| v0.14.0 | 2026-07-18 | r1 | 4.14 s ± 0.05 | r1 | 23.01 s ± 3.17 | r1 | 477.0 s ± 0.6 | r1 | 18.15 s ± 0.72 | The adoption release. **Baseline mode** (`alint baseline` + `alint check --baseline`) grandfathers a repo's existing violations behind a content-fingerprinted snapshot, so `alint check` reports and gates only on *new* findings — alint becomes a blocking merge gate on an established codebase without a flag-day cleanup, and for SARIF the suppressed findings are *marked, not deleted*, so GitHub Code Scanning dismisses them instead of flapping fixed-then-reopened. |
+| v0.13.0 | 2026-06-17 | r1 | 4.14 s ± 0.05 | r1 | 25.04 s ± 1.53 | r1 | 486.5 s ± 2.0 | r1 | 19.26 s ± 0.46 | This release turns the documented surface into generated, drift-proof contracts. |
+| v0.12.0 | 2026-06-07 | r1 | 4.61 s ± 0.40 | r1 | 25.44 s ± 2.67 | r1 | 488.6 s ± 1.5 | r1 | 21.99 s ± 0.65 | The case-study-driven rule-kind expansion, paired with a security cycle that hardens path handling into a real boundary. |
+| v0.11.0 | 2026-05-28 | r1 | 4.27 s ± 0.15 | r1 | 26.53 s ± 1.19 | n/a | n/a | r1 | 23.38 s ± 0.18 | The LSP + editor-integration release. |
+| v0.10.2 | 2026-05-21 | r1 | 4.07 s ± 0.08 | r1 | 17.93 s ± 0.40 | n/a | n/a | r1 | 15.82 s ± 0.24 | Targeted follow-up to v0.10.1. |
+| v0.10.1 | 2026-05-20 | r1 | 4.03 s ± 0.04 | r1 | 17.64 s ± 0.04 | n/a | n/a | r1 | 15.96 s ± 0.03 | Small post-release follow-up to v0.10.0. |
+| v0.10.0 | 2026-05-20 | r1 | 4.06 s ± 0.08 | r1 | 17.75 s ± 0.02 | n/a | n/a | r1 | 16.03 s ± 0.05 | The "case-study coverage push" minor. |
 
 Pre-consolidation history (the 14-scenario bench-host series v0.10.0-v0.16.0, and
 the retired 3900X series before it) lives in
@@ -80,13 +86,19 @@ the retired 3900X series before it) lives in
 
 ## S1 — Layout & path
 
-Walker + `GlobSet` + path/metadata rules with little or no content read — the cheapest dispatch path and the `ls-lint` / shell (`find` + GNU grep) competitive anchor. Consolidates the old filename-hygiene, `scope_filter`-shape, and existence/size scenarios; a subset carries `scope_filter: { has_ancestor }` so the non-per-file-rule scope_filter dispatch shape stays covered. Catches walker / glob / scope-match regressions.
+Walker + `GlobSet` + path/metadata rules with little or no content read — the cheapest dispatch path and the `ls-lint` / shell (`find` + GNU grep) competitive anchor. Consolidates the old filename-hygiene, `scope_filter`-shape, and existence/size scenarios; a subset carries `scope_filter: { has_ancestor }` so the non-per-file-rule scope_filter dispatch shape stays covered. Catches walker / glob / scope-match regressions. Workload revision 2 in v0.21.0 keeps the rules and regenerates the tree's Rust sources as clean text: each ends with a newline and no line starts or ends with a space. Revision 1 (v0.10.0 through v0.20.1) generated them without either guarantee; compare timings only within one revision.
 
 ### S1 — full
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 10 ms ± 1 | 43 ms ± 1 | 378 ms ± 11 | 4.08 s ± 0.06 |
+| **v0.24.0** | r2 | 8 ms ± 0 | 40 ms ± 1 | 370 ms ± 5 | 4.02 s ± 0.05 |
+| v0.23.0 | r2 | 11 ms ± 1 | 43 ms ± 1 | 382 ms ± 11 | 4.08 s ± 0.04 |
+| v0.22.0 | r2 | 10 ms ± 1 | 44 ms ± 2 | 386 ms ± 9 | 4.24 s ± 0.11 |
+| v0.21.2 | r2 | 10 ms ± 1 | 45 ms ± 2 | 384 ms ± 7 | 4.22 s ± 0.04 |
+| v0.21.1 | r2 | 10 ms ± 1 | 44 ms ± 2 | 379 ms ± 4 | 4.05 s ± 0.03 |
+| v0.21.0 | **r2 ← reset from r1** | 10 ms ± 1 | 43 ms ± 2 | 388 ms ± 14 | 4.14 s ± 0.10 |
+| v0.20.1 | r1 | 10 ms ± 1 | 43 ms ± 1 | 378 ms ± 11 | 4.08 s ± 0.06 |
 | v0.20.0 | r1 | 10 ms ± 1 | 44 ms ± 3 | 398 ms ± 15 | 4.22 s ± 0.08 |
 | v0.19.0 | r1 | 11 ms ± 1 | 44 ms ± 2 | 394 ms ± 12 | 4.11 s ± 0.03 |
 | v0.18.4 | r1 | 10 ms ± 1 | 44 ms ± 3 | 385 ms ± 9 | 4.01 s ± 0.07 |
@@ -110,7 +122,13 @@ Walker + `GlobSet` + path/metadata rules with little or no content read — the 
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 13 ms ± 1 | 51 ms ± 1 | 441 ms ± 10 | 4.70 s ± 0.09 |
+| **v0.24.0** | r2 | 11 ms ± 0 | 52 ms ± 1 | 466 ms ± 5 | 5.11 s ± 0.09 |
+| v0.23.0 | r2 | 13 ms ± 1 | 55 ms ± 1 | 473 ms ± 7 | 5.08 s ± 0.01 |
+| v0.22.0 | r2 | 14 ms ± 1 | 52 ms ± 1 | 450 ms ± 9 | 4.90 s ± 0.11 |
+| v0.21.2 | r2 | 13 ms ± 1 | 53 ms ± 1 | 449 ms ± 9 | 4.80 s ± 0.03 |
+| v0.21.1 | r2 | 12 ms ± 1 | 52 ms ± 2 | 440 ms ± 4 | 4.74 s ± 0.02 |
+| v0.21.0 | **r2 ← reset from r1** | 13 ms ± 1 | 52 ms ± 1 | 446 ms ± 12 | 4.68 s ± 0.02 |
+| v0.20.1 | r1 | 13 ms ± 1 | 51 ms ± 1 | 441 ms ± 10 | 4.70 s ± 0.09 |
 | v0.20.0 | r1 | 20 ms ± 1 | 52 ms ± 2 | 447 ms ± 14 | 4.73 s ± 0.08 |
 | v0.19.0 | r1 | 13 ms ± 1 | 54 ms ± 2 | 459 ms ± 5 | 5.01 s ± 0.07 |
 | v0.18.4 | r1 | 21 ms ± 1 | 53 ms ± 1 | 448 ms ± 12 | 4.92 s ± 0.01 |
@@ -132,13 +150,19 @@ Walker + `GlobSet` + path/metadata rules with little or no content read — the 
 
 ## S2 — Per-file content
 
-Per-file dispatch fan-out: every `**/*.rs` file is read once and hit by the whole content mix — per-line kinds, forbidden-pattern scans, `ordered_block` / `import_gate`, and structured XML against a single `.csproj` overlay. Consolidates the old dense content-fan-out and v0.10 per-file scenarios. The perf signal is how flat the per-rule cost stays as the mix grows.
+Per-file dispatch fan-out: every `**/*.rs` file is read once and hit by the whole content mix — per-line kinds, forbidden-pattern scans, `ordered_block` / `import_gate`, and structured XML against a single `.csproj` overlay. Consolidates the old dense content-fan-out and v0.10 per-file scenarios. The perf signal is how flat the per-rule cost stays as the mix grows. Workload revision 2 in v0.21.0 keeps the rules and regenerates the tree's Rust sources as clean text: each ends with a newline and no line starts or ends with a space. Under revision 1 (v0.10.0 through v0.20.1), `final_newline` reported one finding per source and the whitespace rules tens of thousands more (about 86,000 at 100k), so those timings measured findings rather than ordinary linting. Compare timings only within one revision.
 
 ### S2 — full
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 23 ms ± 1 | 168 ms ± 3 | 1.71 s ± 0.04 | 18.16 s ± 0.63 |
+| **v0.24.0** | r2 | 11 ms ± 0 | 56 ms ± 2 | 502 ms ± 4 | 5.25 s ± 0.02 |
+| v0.23.0 | r2 | 14 ms ± 1 | 58 ms ± 1 | 510 ms ± 1 | 5.26 s ± 0.01 |
+| v0.22.0 | r2 | 14 ms ± 1 | 58 ms ± 2 | 522 ms ± 7 | 5.29 s ± 0.03 |
+| v0.21.2 | r2 | 13 ms ± 1 | 59 ms ± 2 | 524 ms ± 8 | 5.36 s ± 0.08 |
+| v0.21.1 | r2 | 13 ms ± 1 | 58 ms ± 1 | 504 ms ± 1 | 5.20 s ± 0.00 |
+| v0.21.0 | **r2 ← reset from r1** | 13 ms ± 0 | 59 ms ± 2 | 526 ms ± 7 | 5.30 s ± 0.04 |
+| v0.20.1 | r1 | 23 ms ± 1 | 168 ms ± 3 | 1.71 s ± 0.04 | 18.16 s ± 0.63 |
 | v0.20.0 | r1 | 24 ms ± 1 | 178 ms ± 5 | 1.79 s ± 0.04 | 18.95 s ± 0.81 |
 | v0.19.0 | r1 | 24 ms ± 1 | 178 ms ± 6 | 1.81 s ± 0.06 | 18.80 s ± 0.12 |
 | v0.18.4 | r1 | 24 ms ± 1 | 174 ms ± 5 | 1.75 s ± 0.04 | 18.38 s ± 0.04 |
@@ -162,7 +186,13 @@ Per-file dispatch fan-out: every `**/*.rs` file is read once and hit by the whol
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 16 ms ± 1 | 59 ms ± 1 | 498 ms ± 9 | 5.13 s ± 0.03 |
+| **v0.24.0** | r2 | 13 ms ± 0 | 55 ms ± 1 | 462 ms ± 5 | 4.81 s ± 0.01 |
+| v0.23.0 | r2 | 15 ms ± 1 | 56 ms ± 1 | 468 ms ± 3 | 4.87 s ± 0.04 |
+| v0.22.0 | r2 | 16 ms ± 1 | 56 ms ± 1 | 444 ms ± 7 | 4.68 s ± 0.09 |
+| v0.21.2 | r2 | 15 ms ± 1 | 54 ms ± 1 | 442 ms ± 8 | 4.61 s ± 0.07 |
+| v0.21.1 | r2 | 15 ms ± 1 | 53 ms ± 1 | 431 ms ± 2 | 4.55 s ± 0.01 |
+| v0.21.0 | **r2 ← reset from r1** | 15 ms ± 1 | 53 ms ± 1 | 431 ms ± 5 | 4.52 s ± 0.01 |
+| v0.20.1 | r1 | 16 ms ± 1 | 59 ms ± 1 | 498 ms ± 9 | 5.13 s ± 0.03 |
 | v0.20.0 | r1 | 23 ms ± 1 | 60 ms ± 1 | 507 ms ± 9 | 5.30 s ± 0.09 |
 | v0.19.0 | r1 | 15 ms ± 1 | 61 ms ± 1 | 492 ms ± 1 | 5.21 s ± 0.01 |
 | v0.18.4 | r1 | 23 ms ± 1 | 59 ms ± 1 | 503 ms ± 9 | 5.14 s ± 0.01 |
@@ -184,13 +214,19 @@ Per-file dispatch fan-out: every `**/*.rs` file is read once and hit by the whol
 
 ## S3 — Cross-file, relational & graph
 
-Whole-index build + path-index + relational fan-out (`pair` / `unique_by` / `for_each_*` / `dir_only_contains` / `every_matching_has`) + `file_graph` build/traversal ×3 + `for_each_match` + `cross_file` set-union + single-shot spawn (`command: ["true"]`). Consolidates the old cross-file, v0.10 cross-file, single-shot, and v0.12 graph/featureset scenarios. The heaviest scenario; the index/graph build is the perf signal, so `changed` mode is ~as costly as `full`. **New at v0.12.0** (the graph kinds land at v0.12).
+Whole-index build + path-index + relational fan-out (`pair` / `unique_by` / `for_each_*` / `dir_only_contains` / `every_matching_has`) + `file_graph` build/traversal ×3 + `for_each_match` + `cross_file` set-union + single-shot spawn (`command: ["true"]`). Consolidates the old cross-file, v0.10 cross-file, single-shot, and v0.12 graph/featureset scenarios. The heaviest scenario; the index/graph build is the perf signal, so `changed` mode is ~as costly as `full`. **New at v0.12.0** (the graph kinds land at v0.12). Workload revision 2 in v0.21.0 keeps the rules and regenerates the tree's Rust sources as clean text: each ends with a newline and no line starts or ends with a space. Revision 1 (v0.12.0 through v0.20.1) generated them without either guarantee; compare timings only within one revision.
 
 ### S3 — full
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 461 ms ± 16 | 4.80 s ± 0.19 | 47.35 s ± 1.14 | 480.6 s ± 8.4 |
+| **v0.24.0** | r2 | 446 ms ± 2 | 4.68 s ± 0.12 | 48.83 s ± 2.01 | 484.5 s ± 13.7 |
+| v0.23.0 | r2 | 451 ms ± 3 | 4.64 s ± 0.02 | 46.88 s ± 0.26 | 485.4 s ± 20.5 |
+| v0.22.0 | r2 | 452 ms ± 11 | 4.73 s ± 0.18 | 47.93 s ± 1.80 | 490.4 s ± 13.8 |
+| v0.21.2 | r2 | 454 ms ± 12 | 4.72 s ± 0.15 | 47.83 s ± 1.66 | 475.2 s ± 1.1 |
+| v0.21.1 | r2 | 456 ms ± 10 | 4.64 s ± 0.02 | 47.05 s ± 0.38 | 477.5 s ± 2.1 |
+| v0.21.0 | **r2 ← reset from r1** | 451 ms ± 2 | 4.74 s ± 0.18 | 47.58 s ± 1.31 | 476.4 s ± 3.6 |
+| v0.20.1 | r1 | 461 ms ± 16 | 4.80 s ± 0.19 | 47.35 s ± 1.14 | 480.6 s ± 8.4 |
 | v0.20.0 | r1 | 449 ms ± 1 | 4.67 s ± 0.11 | 48.48 s ± 1.90 | 474.7 s ± 2.7 |
 | v0.19.0 | r1 | 462 ms ± 21 | 4.68 s ± 0.10 | 47.40 s ± 1.17 | 475.6 s ± 3.6 |
 | v0.18.4 | r1 | 464 ms ± 21 | 4.68 s ± 0.14 | 48.05 s ± 1.76 | 475.2 s ± 2.0 |
@@ -214,7 +250,13 @@ Whole-index build + path-index + relational fan-out (`pair` / `unique_by` / `for
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 456 ms ± 10 | 4.66 s ± 0.01 | 47.18 s ± 0.98 | 479.7 s ± 8.1 |
+| **v0.24.0** | r2 | 459 ms ± 18 | 4.73 s ± 0.16 | 48.60 s ± 1.80 | 477.7 s ± 2.1 |
+| v0.23.0 | r2 | 452 ms ± 2 | 4.66 s ± 0.01 | 46.94 s ± 0.21 | 478.4 s ± 0.4 |
+| v0.22.0 | r2 | 455 ms ± 11 | 4.68 s ± 0.14 | 47.71 s ± 1.40 | 492.4 s ± 21.4 |
+| v0.21.2 | r2 | 461 ms ± 17 | 4.74 s ± 0.19 | 47.90 s ± 1.47 | 477.4 s ± 1.4 |
+| v0.21.1 | r2 | 454 ms ± 3 | 4.66 s ± 0.02 | 46.96 s ± 0.13 | 476.4 s ± 1.5 |
+| v0.21.0 | **r2 ← reset from r1** | 467 ms ± 17 | 4.79 s ± 0.19 | 47.93 s ± 1.54 | 477.2 s ± 2.6 |
+| v0.20.1 | r1 | 456 ms ± 10 | 4.66 s ± 0.01 | 47.18 s ± 0.98 | 479.7 s ± 8.1 |
 | v0.20.0 | r1 | 460 ms ± 1 | 4.68 s ± 0.13 | 47.60 s ± 1.37 | 482.4 s ± 6.0 |
 | v0.19.0 | r1 | 462 ms ± 17 | 4.71 s ± 0.11 | 47.66 s ± 1.44 | 481.6 s ± 7.3 |
 | v0.18.4 | r1 | 467 ms ± 17 | 4.74 s ± 0.18 | 47.16 s ± 0.64 | 474.5 s ± 1.6 |
@@ -236,13 +278,19 @@ Whole-index build + path-index + relational fan-out (`pair` / `unique_by` / `for
 
 ## S4 — Workspace bundle
 
-The realistic mixed workload and the release anchor: `extends:` eight bundled rulesets (oss-baseline + rust + node + python + monorepo + cargo-workspace + versioning + toolchain-pins) over a POLYGLOT + GIT tree (`crates/` + `packages/` + `apps/`, initialised as a real repo) with `nested_configs` on and two inline git-aware rules. Consolidates the old realistic-monorepo, git-overlay, and nested-polyglot scenarios. Workload revision 1 through v0.18.4 resolved 50 rules; revision 2 in v0.19.0 added the final two bundles and resolved 85 but left their 35 rules fact-gated off. Revision 3 keeps 85 rules and commits realistic version/toolchain anchors: 23 of 24 facts are true and 82 rules are active (only the three intentional root Cargo-workspace rules remain inactive). Compare timings only within one revision. The `s4_1m_full` cell is the trajectory anchor every publish captures.
+The realistic mixed workload and the release anchor: `extends:` eight bundled rulesets (oss-baseline + rust + node + python + monorepo + cargo-workspace + versioning + toolchain-pins) over a POLYGLOT + GIT tree (`crates/` + `packages/` + `apps/`, initialised as a real repo) with `nested_configs` on and two inline git-aware rules. Consolidates the old realistic-monorepo, git-overlay, and nested-polyglot scenarios. Workload revision 1 through v0.18.4 resolved 50 rules; revision 2 in v0.19.0 added the final two bundles and resolved 85 but left their 35 rules fact-gated off. Revision 3 keeps 85 rules and commits realistic version/toolchain anchors: 23 of 24 facts are true and 82 rules are active (only the three intentional root Cargo-workspace rules remain inactive). Revision 4 in v0.21 keeps the rules and newline-terminates the generated sources, whose lines also never start or end with a space. Compare timings only within one revision. The `s4_1m_full` cell is the trajectory anchor every publish captures.
 
 ### S4 — full
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r3 | 61 ms ± 1 | 182 ms ± 6 | 1.43 s ± 0.01 | 15.55 s ± 0.32 |
+| **v0.24.0** | r4 | 51 ms ± 2 | 126 ms ± 2 | 897 ms ± 20 | 9.18 s ± 0.23 |
+| v0.23.0 | r4 | 54 ms ± 1 | 119 ms ± 2 | 796 ms ± 9 | 8.72 s ± 0.21 |
+| v0.22.0 | r4 | 55 ms ± 2 | 118 ms ± 2 | 819 ms ± 13 | 8.83 s ± 0.49 |
+| v0.21.2 | r4 | 56 ms ± 2 | 119 ms ± 4 | 806 ms ± 13 | 8.42 s ± 0.03 |
+| v0.21.1 | r4 | 55 ms ± 1 | 117 ms ± 2 | 793 ms ± 8 | 8.35 s ± 0.03 |
+| v0.21.0 | **r4 ← reset from r3** | 56 ms ± 1 | 122 ms ± 3 | 852 ms ± 22 | 8.61 s ± 0.07 |
+| v0.20.1 | r3 | 61 ms ± 1 | 182 ms ± 6 | 1.43 s ± 0.01 | 15.55 s ± 0.32 |
 | v0.20.0 | **r3 ← reset from r2** | 62 ms ± 1 | 188 ms ± 5 | 1.51 s ± 0.02 | 16.28 s ± 0.33 |
 | v0.19.0 | **r2 ← reset from r1** | 58 ms ± 1 | 203 ms ± 4 | 1.78 s ± 0.05 | 18.73 s ± 0.66 |
 | v0.18.4 | r1 | 33 ms ± 2 | 156 ms ± 4 | 1.45 s ± 0.01 | 16.17 s ± 0.03 |
@@ -266,7 +314,13 @@ The realistic mixed workload and the release anchor: `extends:` eight bundled ru
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r3 | 59 ms ± 2 | 131 ms ± 3 | 884 ms ± 10 | 9.12 s ± 0.09 |
+| **v0.24.0** | r4 | 53 ms ± 1 | 132 ms ± 3 | 917 ms ± 15 | 9.26 s ± 0.10 |
+| v0.23.0 | r4 | 58 ms ± 1 | 126 ms ± 1 | 867 ms ± 5 | 9.16 s ± 0.04 |
+| v0.22.0 | r4 | 57 ms ± 2 | 123 ms ± 2 | 847 ms ± 13 | 8.81 s ± 0.03 |
+| v0.21.2 | r4 | 59 ms ± 3 | 129 ms ± 3 | 857 ms ± 14 | 8.80 s ± 0.03 |
+| v0.21.1 | r4 | 58 ms ± 2 | 124 ms ± 2 | 835 ms ± 6 | 8.87 s ± 0.03 |
+| v0.21.0 | **r4 ← reset from r3** | 59 ms ± 2 | 130 ms ± 3 | 864 ms ± 11 | 8.83 s ± 0.02 |
+| v0.20.1 | r3 | 59 ms ± 2 | 131 ms ± 3 | 884 ms ± 10 | 9.12 s ± 0.09 |
 | v0.20.0 | **r3 ← reset from r2** | 68 ms ± 3 | 135 ms ± 2 | 928 ms ± 14 | 9.58 s ± 0.08 |
 | v0.19.0 | **r2 ← reset from r1** | 55 ms ± 2 | 146 ms ± 2 | 1.13 s ± 0.03 | 11.91 s ± 0.11 |
 | v0.18.4 | r1 | 37 ms ± 1 | 158 ms ± 4 | 846 ms ± 5 | 9.56 s ± 0.08 |
@@ -288,13 +342,19 @@ The realistic mixed workload and the release anchor: `extends:` eight bundled ru
 
 ## SFIX — Auto-fix
 
-The fix engine over all 24 non-spawning fix ops (`FixSpec::ALL_OP_NAMES` minus `command` / `git_untrack`), run as `alint fix --unsafe-fixes --dry-run` so every op's compute + compose path runs while nothing is written. The only fix-mode scenario -- closes the historical zero-macro-fix-coverage gap. Rendered as a `fix`-mode table (not `full`/`changed`); `n/a` for every tag before the v0.17 fix engine. **New at v0.17.0.**
+The fix engine over all 24 non-spawning fix ops (`FixSpec::ALL_OP_NAMES` minus `command` / `git_untrack`), run as `alint fix --unsafe-fixes --dry-run` so every op's compute + compose path runs while nothing is written. The only fix-mode scenario -- closes the historical zero-macro-fix-coverage gap. Rendered as a `fix`-mode table (not `full`/`changed`); `n/a` for every tag before the v0.17 fix engine. **New at v0.17.0.** The `sfix/` fixture is planted in the same generated tree as S1-S3, so workload revision 2 in v0.21.0 applies here too: the rules and the fixture are unchanged, and the tree's Rust sources end with a newline and have no line that starts or ends with a space. Revision 1 (v0.17.0 through v0.20.1) generated them without either guarantee; compare timings only within one revision.
 
 ### SFIX — fix
 
 | Version | Workload | 1k | 10k | 100k | 1M |
 |---|---|---:|---:|---:|---:|
-| **v0.20.1** | r1 | 52 ms ± 2 | 500 ms ± 19 | 4.98 s ± 0.17 | 54.38 s ± 2.47 |
+| **v0.24.0** | r2 | 39 ms ± 1 | 360 ms ± 17 | 3.60 s ± 0.09 | 38.64 s ± 1.95 |
+| v0.23.0 | r2 | 40 ms ± 1 | 350 ms ± 4 | 3.52 s ± 0.03 | 36.22 s ± 0.24 |
+| v0.22.0 | r2 | 41 ms ± 2 | 352 ms ± 4 | 3.71 s ± 0.15 | 37.90 s ± 1.76 |
+| v0.21.2 | r2 | 41 ms ± 2 | 364 ms ± 13 | 3.66 s ± 0.17 | 36.71 s ± 0.18 |
+| v0.21.1 | r2 | 40 ms ± 1 | 354 ms ± 4 | 3.57 s ± 0.04 | 37.09 s ± 0.37 |
+| v0.21.0 | **r2 ← reset from r1** | 41 ms ± 2 | 349 ms ± 13 | 3.50 s ± 0.13 | 35.30 s ± 0.18 |
+| v0.20.1 | r1 | 52 ms ± 2 | 500 ms ± 19 | 4.98 s ± 0.17 | 54.38 s ± 2.47 |
 | v0.20.0 | r1 | 53 ms ± 3 | 499 ms ± 20 | 5.07 s ± 0.24 | 54.19 s ± 2.45 |
 | v0.19.0 | r1 | 53 ms ± 2 | 493 ms ± 5 | 5.12 s ± 0.21 | 53.86 s ± 1.91 |
 | v0.18.4 | r1 | 54 ms ± 3 | 503 ms ± 24 | 4.97 s ± 0.06 | 52.68 s ± 0.48 |

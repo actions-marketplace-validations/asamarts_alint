@@ -120,6 +120,35 @@ impl Rule for PairHashRule {
         self.allow_out_of_root = allow;
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        let manifest_sensitive = self
+            .source_scope
+            .sensitive_manifest_sources()
+            .next()
+            .is_some();
+        for path in self.source_scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        let target_path = Path::new(&self.target);
+        visit(target_path);
+        if let Some(rel) = crate::pathsafe::normalize_confined(target_path) {
+            visit(&rel);
+        }
+        for entry in self.source_scope.candidate_files(ctx.index) {
+            if self.source_scope.matches(&entry.path, ctx.index) {
+                visit(&entry.path);
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let target_path = Path::new(&self.target);
         let mut violations = Vec::new();
@@ -147,6 +176,11 @@ impl Rule for PairHashRule {
                         .with_path(std::sync::Arc::<Path>::from(target_path)),
                     ]);
                 }
+                crate::pathsafe::Confined::GitDirectory => {
+                    return Ok(vec![crate::pathsafe::git_directory_read_failure(
+                        target_path,
+                    )]);
+                }
             };
         let b_bytes = match crate::io::read_capped(&ctx.root.join(&target_rel)) {
             Ok(b) => b,
@@ -161,8 +195,8 @@ impl Rule for PairHashRule {
                 let finding = Violation::new(msg)
                     .with_path(std::sync::Arc::<Path>::from(target_path))
                     .with_related_locations(
-                        ctx.index
-                            .files()
+                        self.source_scope
+                            .candidate_files(ctx.index)
                             .filter(|entry| self.source_scope.matches(&entry.path, ctx.index))
                             .map(|entry| {
                                 RelatedLocation::new(entry.path.as_ref(), "digest source")
@@ -179,7 +213,7 @@ impl Rule for PairHashRule {
         let b_text = String::from_utf8_lossy(&b_bytes);
         let b_lower = b_text.to_ascii_lowercase();
 
-        for entry in ctx.index.files() {
+        for entry in self.source_scope.candidate_files(ctx.index) {
             if !self.source_scope.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -212,40 +246,53 @@ impl PairHashRule {
     /// `None` ⇒ the source's digest is properly present in the
     /// target; `Some(desc)` ⇒ a violation description.
     fn check(&self, src: &Path, digest: &str, b: &str, b_lower: &str) -> Option<String> {
+        let src_slash = crate::slash(src);
         match self.format {
             Format::Contains => {
                 if b_lower.contains(digest) {
                     return None;
                 }
                 Some(format!(
-                    "{} of {} ({digest}) not found in {}",
+                    "{} of {src_slash} ({digest}) not found in {}",
                     self.algorithm.label(),
-                    src.display(),
                     self.target,
                 ))
             }
             Format::SumsLine => {
-                let want = src.to_string_lossy();
                 for line in b.lines() {
-                    let mut tok = line.split_whitespace();
-                    let (Some(a), Some(rest)) = (tok.next(), tok.next()) else {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
                         continue;
-                    };
+                    }
                     // The manifest may be hex-first (coreutils / go
                     // `.sum`: `<hex>  <path>`) or path-first (the Go
                     // FIPS snapshot manifest: `<path> <hex>`). The
                     // algorithm fixes the digest's hex length, so
-                    // identify the digest token by shape and either
-                    // order parses; an ambiguous line (both or neither
-                    // hex-shaped) assumes the hex-first default.
+                    // identify the digest token by shape while
+                    // preserving any spaces in the filename; an
+                    // ambiguous line (both or neither hex-shaped)
+                    // assumes the hex-first default.
                     let n = digest.len();
-                    let (hex, path_tok) = if is_hex_digest(a, n) && !is_hex_digest(rest, n) {
-                        (a, rest)
-                    } else if is_hex_digest(rest, n) && !is_hex_digest(a, n) {
-                        (rest, a)
+                    let (hex, path_tok) = if let Some((first, rest)) =
+                        trimmed.split_once(|c: char| c.is_ascii_whitespace())
+                        && is_hex_digest(first, n)
+                    {
+                        (first, rest.trim_start())
+                    } else if let Some((head, last)) =
+                        trimmed.rsplit_once(|c: char| c.is_ascii_whitespace())
+                        && is_hex_digest(last, n)
+                    {
+                        (last, head.trim_end())
+                    } else if let Some((first, rest)) =
+                        trimmed.split_once(|c: char| c.is_ascii_whitespace())
+                    {
+                        (first, rest.trim_start())
                     } else {
-                        (a, rest)
+                        continue;
                     };
+                    if path_tok.is_empty() {
+                        continue;
+                    }
                     // Normalise the coreutils binary-mode `*`
                     // marker and a `find`-style `./` prefix
                     // (`<hex>  ./path`, what `find … -exec
@@ -256,24 +303,22 @@ impl PairHashRule {
                     // formats in scope are forward-slash.
                     let path_tok = path_tok.strip_prefix('*').unwrap_or(path_tok);
                     let path_tok = path_tok.strip_prefix("./").unwrap_or(path_tok);
-                    if path_tok != want {
+                    if path_tok != src_slash {
                         continue;
                     }
                     return if hex.eq_ignore_ascii_case(digest) {
                         None
                     } else {
                         Some(format!(
-                            "{} digest mismatch for {} in {}: manifest has {hex}, \
+                            "{} digest mismatch for {src_slash} in {}: manifest has {hex}, \
                              file hashes to {digest}",
                             self.algorithm.label(),
-                            src.display(),
                             self.target,
                         ))
                     };
                 }
                 Some(format!(
-                    "{} is not listed in manifest {}",
-                    src.display(),
+                    "{src_slash} is not listed in manifest {}",
                     self.target,
                 ))
             }
@@ -353,6 +398,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "pair_hash `target` (the file that must carry the digest) must not be empty",
         ));
     }
+    crate::pathsafe::reject_git_directory_read(&spec.id, "target", Path::new(&opts.target))?;
     if spec.fix.is_some() {
         return Err(Error::rule_config(
             &spec.id,
@@ -665,5 +711,29 @@ mod tests {
              fix:\n  file_remove: {}\n",
         );
         assert!(build(&spec).unwrap_err().to_string().contains("no fix op"));
+    }
+
+    #[test]
+    fn sums_line_preserves_spaces_in_filenames_for_both_orders() {
+        let digest = Algorithm::Sha256.hex(b"payload");
+        let hex_first = format!("{digest}  my release artifact.bin\n");
+        let (tmp, idx) = tempdir_with_files(&[
+            ("my release artifact.bin", b"payload"),
+            ("SHA256SUMS", hex_first.as_bytes()),
+        ]);
+        let r = rule(
+            "my release artifact.bin",
+            "SHA256SUMS",
+            Algorithm::Sha256,
+            Format::SumsLine,
+        );
+        assert!(r.evaluate(&ctx(tmp.path(), &idx)).unwrap().is_empty());
+
+        let path_first = format!("my release artifact.bin  {digest}\n");
+        let (tmp2, idx2) = tempdir_with_files(&[
+            ("my release artifact.bin", b"payload"),
+            ("SHA256SUMS", path_first.as_bytes()),
+        ]);
+        assert!(r.evaluate(&ctx(tmp2.path(), &idx2)).unwrap().is_empty());
     }
 }

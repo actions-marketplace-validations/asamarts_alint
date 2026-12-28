@@ -67,9 +67,40 @@ impl Rule for DirOnlyContainsRule {
         true
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        let manifest_sensitive = self
+            .select_scope
+            .sensitive_manifest_sources()
+            .next()
+            .is_some();
+        for path in self.select_scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        for dir in self.select_scope.candidate_dirs(ctx.index) {
+            if !self.select_scope.matches(&dir.path, ctx.index) {
+                continue;
+            }
+            visit(&dir.path);
+            for &child_idx in ctx.index.children_of(&dir.path) {
+                let child = &ctx.index.entries[child_idx];
+                if !child.is_dir {
+                    visit(&child.path);
+                }
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        for dir in ctx.index.dirs() {
+        for dir in self.select_scope.candidate_dirs(ctx.index) {
             if !self.select_scope.matches(&dir.path, ctx.index) {
                 continue;
             }
@@ -98,9 +129,9 @@ impl Rule for DirOnlyContainsRule {
 
 impl DirOnlyContainsRule {
     fn format_message(&self, dir: &Path, file: &Path, basename: &str) -> String {
+        let dir_str = crate::slash(dir);
+        let file_str = crate::slash(file);
         if let Some(user) = self.message.as_deref() {
-            let dir_str = dir.display().to_string();
-            let file_str = file.display().to_string();
             let basename_str = basename.to_string();
             return alint_core::template::render_message(user, |ns, key| match (ns, key) {
                 ("ctx", "dir") => Some(dir_str.clone()),
@@ -110,9 +141,7 @@ impl DirOnlyContainsRule {
             });
         }
         format!(
-            "{} is not allowed in {} (allow: [{}])",
-            file.display(),
-            dir.display(),
+            "{file_str} is not allowed in {dir_str} (allow: [{}])",
             self.allow_globs.join(", "),
         )
     }
@@ -223,18 +252,7 @@ mod tests {
 
     fn eval(rule: &DirOnlyContainsRule, files: &[(&str, bool)]) -> Vec<Violation> {
         let idx = index(files);
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx);
         rule.evaluate(&ctx).unwrap()
     }
 
@@ -335,7 +353,7 @@ mod tests {
 select: src/*
 allow: '*.rs'
 ";
-        let opts: super::Options = yaml_serde::from_str(yaml).unwrap();
+        let opts: super::Options = alint_core::yaml::from_str(yaml).unwrap();
         assert!(matches!(opts.allow, super::AllowList::One(_)));
     }
 
@@ -345,7 +363,7 @@ allow: '*.rs'
 select: src/*
 allow: ["*.rs", "*.toml"]
 "#;
-        let opts: super::Options = yaml_serde::from_str(yaml).unwrap();
+        let opts: super::Options = alint_core::yaml::from_str(yaml).unwrap();
         assert!(matches!(opts.allow, super::AllowList::Many(_)));
     }
 

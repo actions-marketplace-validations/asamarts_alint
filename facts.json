@@ -1,11 +1,11 @@
 {
-  "format_version": 6,
-  "alint_version": "0.20.1",
+  "format_version": 7,
+  "alint_version": "0.24.0",
   "counts": {
-    "rule_kinds": 103,
+    "rule_kinds": 105,
     "rule_aliases": 11,
     "families": 13,
-    "bundled_rulesets": 24,
+    "bundled_rulesets": 25,
     "auto_fix_ops": 26,
     "output_formats": 8,
     "subcommands": 13
@@ -15,6 +15,7 @@
     "command",
     "command_idempotent",
     "commented_out_code",
+    "constraint",
     "content_forbidden",
     "content_matches",
     "cross_file",
@@ -96,6 +97,7 @@
     "no_bidi_controls",
     "no_bom",
     "no_case_conflicts",
+    "no_duplicate_keys",
     "no_empty_files",
     "no_illegal_windows_names",
     "no_merge_conflict_markers",
@@ -222,6 +224,9 @@
     "commented_out_code": [
       "git-hygiene",
       "content"
+    ],
+    "constraint": [
+      "cross-file"
     ],
     "cross_file": [
       "cross-file"
@@ -461,6 +466,9 @@
     "no_case_conflicts": [
       "portable-metadata",
       "naming"
+    ],
+    "no_duplicate_keys": [
+      "structured-query"
     ],
     "no_empty_files": [
       "structure"
@@ -804,6 +812,45 @@
         ],
         "required_stages": [
           "selection",
+          "assertion"
+        ],
+        "emits_preview_rows": false,
+        "nested_evaluation": false
+      },
+      "nested_rules": false
+    },
+    "constraint": {
+      "dispatch": {
+        "kind": "full_index",
+        "path_scope": true
+      },
+      "paths": "forbidden",
+      "scope_filter": {
+        "kind": "rejected",
+        "reason": "a `constraint` rule takes no scope_filter: the selectors of its relation pick what it reads"
+      },
+      "git_tracked_only": "none",
+      "respect_gitignore": false,
+      "root_only": false,
+      "selectors": [],
+      "since": "none",
+      "capabilities": [],
+      "content": {
+        "kind": "other_files"
+      },
+      "formats": [
+        "json",
+        "yaml",
+        "toml"
+      ],
+      "dependencies": [],
+      "fix_ops": [],
+      "expect_matches": false,
+      "trace": {
+        "allowed_stages": [
+          "assertion"
+        ],
+        "required_stages": [
           "assertion"
         ],
         "emits_preview_rows": false,
@@ -1256,7 +1303,7 @@
     "editorconfig_conforms": {
       "dispatch": {
         "kind": "full_index",
-        "path_scope": false
+        "path_scope": true
       },
       "paths": "required",
       "scope_filter": {
@@ -3875,7 +3922,7 @@
         {
           "name": "reference",
           "type": "literal_path",
-          "rerootable": false
+          "rerootable": true
         },
         {
           "name": "peers",
@@ -4587,6 +4634,63 @@
         "kind": "path_only"
       },
       "formats": [],
+      "dependencies": [],
+      "fix_ops": [],
+      "expect_matches": true,
+      "trace": {
+        "allowed_stages": [
+          "selection",
+          "assertion"
+        ],
+        "required_stages": [
+          "selection",
+          "assertion"
+        ],
+        "emits_preview_rows": false,
+        "nested_evaluation": false
+      },
+      "nested_rules": false
+    },
+    "no_duplicate_keys": {
+      "dispatch": {
+        "kind": "per_file",
+        "full_index": false
+      },
+      "paths": "required",
+      "scope_filter": {
+        "kind": "full"
+      },
+      "git_tracked_only": "none",
+      "respect_gitignore": false,
+      "root_only": false,
+      "selectors": [],
+      "since": "none",
+      "capabilities": [
+        {
+          "capability": {
+            "kind": "git",
+            "operations": [
+              "diff"
+            ]
+          },
+          "condition": {
+            "kind": "common_field_set",
+            "field": "scope_filter.changed_since"
+          }
+        }
+      ],
+      "content": {
+        "kind": "whole_file"
+      },
+      "formats": [
+        "json",
+        "yaml",
+        "toml",
+        "dotenv",
+        "properties",
+        "ini",
+        "hcl"
+      ],
       "dependencies": [],
       "fix_ops": [],
       "expect_matches": true,
@@ -6120,6 +6224,15 @@
     "config_versions": [
       1
     ],
+    "experimental_config_versions": [
+      2
+    ],
+    "kind_config_versions": {
+      "constraint": 2
+    },
+    "experimental_rule_kinds": [
+      "constraint"
+    ],
     "policy_test_versions": [
       1
     ]
@@ -6129,6 +6242,7 @@
     "command": "command",
     "command_idempotent": "command_idempotent",
     "commented_out_code": "commented_out_code",
+    "constraint": "constraint/mod",
     "content_forbidden": "file_content_forbidden",
     "content_matches": "file_content_matches",
     "cross_file": "cross_file/mod",
@@ -6210,6 +6324,7 @@
     "no_bidi_controls": "no_bidi_controls",
     "no_bom": "no_bom",
     "no_case_conflicts": "no_case_conflicts",
+    "no_duplicate_keys": "no_duplicate_keys",
     "no_empty_files": "no_empty_files",
     "no_illegal_windows_names": "no_illegal_windows_names",
     "no_merge_conflict_markers": "no_merge_conflict_markers",
@@ -6291,6 +6406,7 @@
     "hygiene/lockfiles",
     "hygiene/no-tracked-artifacts",
     "java",
+    "js/workspace-deps",
     "monorepo",
     "monorepo/cargo-workspace",
     "monorepo/pnpm-workspace",
@@ -6317,6 +6433,7 @@
     "hygiene/lockfiles": 7,
     "hygiene/no-tracked-artifacts": 11,
     "java": 10,
+    "js/workspace-deps": 1,
     "monorepo": 4,
     "monorepo/cargo-workspace": 3,
     "monorepo/pnpm-workspace": 3,

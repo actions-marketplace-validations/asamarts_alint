@@ -22,8 +22,8 @@ use crate::when::WhenEnv;
 
 use super::{
     Engine, EntryGateOutcome, LivePerFileEntries, RuleEntry, RunGateInputs, TraceSession,
-    evaluate_entry_gates, evaluate_per_file_entries, mark_fixability, phase, pick_ctx, run_entry,
-    trace_assertion, with_worker_pool,
+    evaluate_entry_gates, evaluate_per_file_entries, evaluate_per_file_entries_capped,
+    mark_fixability, phase, pick_ctx, run_entry, trace_assertion, with_worker_pool,
 };
 
 impl Engine {
@@ -38,10 +38,15 @@ impl Engine {
             fix_size_limit: Some(1 << 20),
             analysis_time: None,
             process_environment: None,
+            condition_environment: None,
             analysis_time_required: OnceLock::new(),
             analysis_time_cache: Mutex::new(None),
             changed_paths: None,
+            changed_directories: HashSet::new(),
             fix_baseline: None,
+            config_files: Vec::new(),
+            environment_config_files: Vec::new(),
+            relation_limits: Self::default_runtime_limits(),
         }
     }
 
@@ -55,16 +60,72 @@ impl Engine {
             fix_size_limit: Some(1 << 20),
             analysis_time: None,
             process_environment: None,
+            condition_environment: None,
             analysis_time_required: OnceLock::new(),
             analysis_time_cache: Mutex::new(None),
             changed_paths: None,
+            changed_directories: HashSet::new(),
             fix_baseline: None,
+            config_files: Vec::new(),
+            environment_config_files: Vec::new(),
+            relation_limits: Self::default_runtime_limits(),
         }
+    }
+
+    fn default_runtime_limits() -> crate::relation::Limits {
+        crate::relation::Limits::default()
+    }
+
+    fn findings_per_rule_limit(&self) -> usize {
+        self.relation_limits
+            .get(crate::relation::LimitKind::FindingsPerRule)
+    }
+
+    fn findings_per_rule_redacted(&self) -> bool {
+        self.relation_limits
+            .is_redacted(crate::relation::LimitKind::FindingsPerRule)
+    }
+
+    /// Configure top-level runtime limits (`limits:` in `.alint.yml`).
+    pub fn with_limits(mut self, limits: &crate::ConfigLimits) -> Result<Self> {
+        self.relation_limits = limits
+            .to_relation_limits()
+            .map_err(|error| Error::Other(error.to_string()))?;
+        Ok(self)
+    }
+
+    /// Set pre-validated relation limits directly.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_relation_limits(mut self, limits: crate::relation::Limits) -> Self {
+        self.relation_limits = limits;
+        self
     }
 
     #[must_use]
     pub fn with_fix_size_limit(mut self, limit: Option<u64>) -> Self {
         self.fix_size_limit = limit;
+        self
+    }
+
+    /// The resolved files the configuration came from
+    /// ([`Config::config_files`](crate::Config::config_files)). A fix of a rule
+    /// an `extends:`'d ruleset or a nested config contributed to never writes
+    /// one ([`FixContext::config_files`](crate::FixContext::config_files)), as
+    /// it never writes a file with a name configuration discovery accepts.
+    #[must_use]
+    pub fn with_config_files(mut self, config_files: Vec<PathBuf>) -> Self {
+        self.config_files = config_files;
+        self
+    }
+
+    /// The subset of [`Config::config_files`](crate::Config::config_files)
+    /// reachable only via an environment-chosen `extends:` entry
+    /// ([`Config::environment_config_files`](crate::Config::environment_config_files)).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_environment_config_files(mut self, environment_config_files: Vec<PathBuf>) -> Self {
+        self.environment_config_files = environment_config_files;
         self
     }
 
@@ -109,6 +170,24 @@ impl Engine {
         self
     }
 
+    /// What `env.*` in a `when:` condition and a legacy `${VAR}` expansion
+    /// read, in place of the [process environment](Self::with_process_environment)
+    /// they read by default. `alint test` leaves out of it the host variables
+    /// it passes its granted commands (`PATH`), so a condition cannot read them.
+    #[must_use]
+    pub fn with_condition_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        self.condition_environment = Some(environment);
+        self
+    }
+
+    /// The environment conditions read: the condition environment when set,
+    /// else the process environment; `None` reads the host's.
+    pub(super) fn when_environment(&self) -> Option<&BTreeMap<String, String>> {
+        self.condition_environment
+            .as_ref()
+            .or(self.process_environment.as_ref())
+    }
+
     /// Override the reference instant used by every time-dependent rule.
     /// Without this, the run resolves the current HEAD committer time.
     #[must_use]
@@ -142,9 +221,24 @@ impl Engine {
     /// to lint. Rules with `expect_matches: true` still evaluate their full-tree
     /// scope assertion so an empty diff cannot hide a vacuous configuration.
     /// Pass `None` (or omit) to disable `--changed` semantics entirely.
+    ///
+    /// The set replaces any earlier one whole: no path in it is a directory
+    /// Git lists ([`Self::with_changed_set`]).
     #[must_use]
     pub fn with_changed_paths(mut self, set: HashSet<PathBuf>) -> Self {
         self.changed_paths = Some(set);
+        self.changed_directories = HashSet::new();
+        self
+    }
+
+    /// [`Self::with_changed_paths`] with `set`'s paths, knowing which of them
+    /// Git lists as a directory ([`crate::git::ChangedSet::directories`]): a
+    /// change to one runs every `constraint` rule whose selectors can read
+    /// below it, since Git lists none of the files there.
+    #[must_use]
+    pub fn with_changed_set(mut self, set: crate::git::ChangedSet) -> Self {
+        self.changed_paths = Some(set.paths);
+        self.changed_directories = set.directories;
         self
     }
 
@@ -208,10 +302,10 @@ impl Engine {
             facts: &fact_values,
             vars: &self.vars,
             iter: None,
-            env: None,
+            env: self.when_environment(),
         };
         if self
-            .resolve_manifest_paths(root, index, &when_env, None)
+            .resolve_manifest_paths(root, &when_env, &self.changed_pass(index, None))
             .is_err()
         {
             return true;
@@ -226,7 +320,11 @@ impl Engine {
             git_blame: None,
             analysis_time: None,
             process_environment: self.process_environment.as_ref(),
+            condition_environment: self.condition_environment.as_ref(),
             trace: None,
+            structured_cache: None,
+            findings_per_rule_limit: Some(self.findings_per_rule_limit()),
+            findings_per_rule_redacted: self.findings_per_rule_redacted(),
         };
         let target = Self::normalized_write_target(root, path);
         self.entries.iter().any(|entry| {
@@ -237,17 +335,13 @@ impl Engine {
             {
                 return false;
             }
-            let explicit = entry
-                .spec
-                .as_deref()
-                .is_some_and(crate::RuleSpec::has_sensitive_evidence);
+            let explicit = Self::has_sensitive_evidence(entry);
             let scope_path = path.strip_prefix(root).unwrap_or(path);
             let scope = entry
                 .rule
                 .path_scope()
                 .or_else(|| entry.rule.as_per_file().map(PerFileRule::path_scope));
-            let manifest_sensitive =
-                scope.is_some_and(|scope| scope.sensitive_manifest_sources().next().is_some());
+            let manifest_sensitive = Self::has_sensitive_manifest_scope(entry.rule.as_ref());
             if (explicit
                 || entry.rule.path_contents_sensitive_by_default()
                 || (entry.rule.as_per_file().is_some() && manifest_sensitive))
@@ -320,15 +414,17 @@ impl Engine {
             fix_size_limit: self.fix_size_limit,
             analysis_time: self.analysis_time,
             process_environment: self.process_environment.clone(),
+            condition_environment: self.condition_environment.clone(),
             analysis_time_required: OnceLock::new(),
             analysis_time_cache: Mutex::new(None),
             changed_paths: self.changed_paths.clone(),
+            changed_directories: self.changed_directories.clone(),
             fix_baseline: None,
+            config_files: self.config_files.clone(),
+            environment_config_files: self.environment_config_files.clone(),
+            relation_limits: self.relation_limits,
         };
-        let sensitive_evidence = entry
-            .spec
-            .as_deref()
-            .is_some_and(crate::RuleSpec::has_sensitive_evidence);
+        let sensitive_evidence = Self::has_sensitive_evidence(entry);
         let sensitive_paths = self.has_sensitive_path_selection(entry);
         let trace = TraceSession::with_options(
             meta.trace.clone(),
@@ -358,16 +454,106 @@ impl Engine {
     }
 
     /// Enable the run-scoped relation read and decode caches when a configured
-    /// rule consumes the relation layer. A disabled rule costs nothing; a rule
-    /// that is merely skipped by `when:` still enables the caches, which only
-    /// adds a per-file lookup for the files that rule's per-file peers read.
+    /// top-level rule consumes the relation layer. A disabled rule costs
+    /// nothing; a rule that is merely skipped by `when:` still enables the
+    /// caches, which only adds a per-file lookup for the files that rule's
+    /// per-file peers read. Nested `require:` rules do not count and never see
+    /// these caches: each iteration's relation rules read through caches of
+    /// their own (`relation::IterationScope`), so memory and the run's row
+    /// budget do not grow with the iterations.
     pub(super) fn enable_relation_caches(&self, index: &FileIndex) {
+        index.set_relation_limits(self.relation_limits);
         if self
             .entries
             .iter()
             .any(|entry| entry.rule.uses_relations() && entry.rule.level() != crate::Level::Off)
         {
-            index.enable_relation_caches();
+            index.enable_relation_caches_under(&self.relation_limits);
+        }
+    }
+
+    /// Evaluate the relations of a version 2 plan that the rules about to run
+    /// read, before any rule runs, one after another in plan order (each
+    /// after the relations it reads), on the full index `ctx` describes. The
+    /// run's relation counters (cells, bytes, decoded rows) are shared, so a
+    /// relation evaluated in the order rules happen to run in could reach a
+    /// limit that another relation, evaluated first, would have reached
+    /// instead; in plan order, which one does is the same in every run. Only
+    /// a relation some rule that runs reads is evaluated: a rule whose
+    /// `when:` is not true, or that `--changed` skips, reads none. (A rule
+    /// that is off is not built by the CLI; an entry the engine is given
+    /// runs, so its relations are evaluated here too.) Each outcome stays in
+    /// the run's memo on the index, where the rule reads it.
+    ///
+    /// Once they are evaluated, the decode cache records what evaluating
+    /// them took of the run's bytes, so a rule that places its findings is
+    /// checked against what the relations left
+    /// ([`DecodeCache::may_hold`](crate::relation::DecodeCache::may_hold)).
+    /// `fix` calls it once a pass, before its first rule as `check` does, or
+    /// in a pass that writes just before the first rule that reads a
+    /// relation, when a fix before that may let go of what they read. A rule
+    /// before it may then have decoded (`key_parity`), so what is recorded is
+    /// what the evaluation added, which is what `check` over the same tree
+    /// records. On an index whose relations it has evaluated already
+    /// (`check --format sarif` stages its fixes on `check`'s), it does
+    /// nothing: the memo holds their outcomes, and the record stands.
+    pub(super) fn evaluate_read_relations(
+        &self,
+        ctx: &Context<'_>,
+        when_env: &WhenEnv<'_>,
+        pass: &super::gates::ChangedPass<'_>,
+    ) {
+        use crate::relation::plan::{Plan, RelationId};
+        let cache = ctx.index.decode_cache();
+        if cache.is_some_and(crate::relation::DecodeCache::relations_evaluated) {
+            return;
+        }
+        let bytes_before = cache.map_or(0, crate::relation::DecodeCache::bytes_taken);
+        let mut wanted: Vec<(&Arc<Plan>, RelationId)> = Vec::new();
+        for entry in &self.entries {
+            let Some((plan, relations)) = entry.rule.relation_inputs() else {
+                continue;
+            };
+            if entry
+                .when
+                .as_ref()
+                .is_some_and(|expr| !matches!(expr.evaluate(when_env), Ok(true)))
+                || self.skip_for_changed(entry.rule.as_ref(), pass)
+            {
+                continue;
+            }
+            wanted.extend(relations.iter().map(|id| (plan, *id)));
+        }
+        // One plan per configuration; grouped by plan all the same, in the
+        // order each plan first appears.
+        let mut plans: Vec<&Arc<Plan>> = Vec::new();
+        // What evaluating them adds to the memos of the plans.
+        let mut memo_bytes = 0usize;
+        for (plan, _) in &wanted {
+            if !plans.iter().any(|held| Arc::ptr_eq(held, plan)) {
+                plans.push(plan);
+            }
+        }
+        for plan in plans {
+            let ids: Vec<RelationId> = wanted
+                .iter()
+                .filter(|(held, _)| Arc::ptr_eq(held, plan))
+                .map(|(_, id)| *id)
+                .collect();
+            let held = ctx.index.relation_memo(plan).map_or(0, |memo| memo.bytes());
+            // In the order `explain` shows: each relation after those it
+            // reads, so evaluating one finds those in the memo.
+            for id in plan.evaluation_order(&ids) {
+                // The outcome, rows or failures, is memoised for the rule.
+                let _ = crate::relation::eval::evaluate(plan, id, ctx);
+            }
+            if let Some(memo) = ctx.index.relation_memo(plan) {
+                memo_bytes = memo_bytes.saturating_add(memo.bytes().saturating_sub(held));
+            }
+        }
+        if let Some(cache) = cache {
+            let decoded = cache.bytes_taken().saturating_sub(bytes_before);
+            cache.record_relations(decoded.saturating_add(memo_bytes));
         }
     }
 
@@ -428,19 +614,76 @@ impl Engine {
             });
         }
 
+        // Create a run-scoped structured-tree cache whenever multiple rules,
+        // structured facts, manifest scope predicates, or composite/relation
+        // rules can share parsed documents across passes (#548). Single
+        // standalone rules (such as a lone `json_schema_passes`) and
+        // per-file-only runs without structured facts/manifests bypass the
+        // run-scoped LRU completely; multi-rule per-file runs still share
+        // trees per file inside `dispatch_per_file` with zero contention.
+        let has_cross_file = self
+            .entries
+            .iter()
+            .any(|entry| entry.rule.as_per_file().is_none());
+        let has_structured_fact = self.facts.iter().any(|fact| {
+            matches!(
+                &fact.kind,
+                crate::facts::FactKind::FileContentMatches {
+                    file_content_matches,
+                } if file_content_matches.extract.is_some()
+            )
+        });
+        let has_manifest_scope = self.entries.iter().any(|entry| {
+            super::effective_path_scope(entry.rule.as_ref())
+                .and_then(crate::Scope::scope_filter)
+                .is_some_and(|filter| !filter.manifest_predicates().is_empty())
+                || entry
+                    .rule
+                    .trigger_scope()
+                    .is_some_and(|trigger| trigger.manifest_predicates().next().is_some())
+        });
+        let has_internal_structured_reuse = self.entries.iter().any(|entry| {
+            entry.rule.uses_relations()
+                || !entry.rule.nested_rule_specs().is_empty()
+                || entry.spec.as_deref().is_some_and(|spec| {
+                    matches!(
+                        self.registry.canonical_kind(&spec.kind),
+                        "for_each_dir"
+                            | "for_each_file"
+                            | "every_matching_has"
+                            | "cross_file"
+                            | "constraint"
+                            | "registry_paths_resolve"
+                    )
+                })
+        });
+        let need_run_structured_cache = has_structured_fact
+            || has_manifest_scope
+            || has_internal_structured_reuse
+            || (has_cross_file && self.entries.len() >= 2);
+        let run_structured_cache = need_run_structured_cache.then(|| {
+            crate::structured_cache::StructuredCache::new(
+                crate::yaml_budget::YAML_PARSE_BUDGET_BYTES,
+            )
+        });
+        let structured_cache = run_structured_cache
+            .as_ref()
+            .map(crate::structured_cache::StructuredCacheRef::Run);
+
         let t_facts = Instant::now();
-        let fact_values = evaluate_facts_with_environment(
+        let fact_values = crate::facts::evaluate_facts_with_cache(
             &self.facts,
             root,
             index,
             self.process_environment.as_ref(),
+            run_structured_cache.as_ref(),
         )?;
         phase!(t_facts, "evaluate_facts", facts = self.facts.len() as u64);
         let when_env = WhenEnv {
             facts: &fact_values,
             vars: &self.vars,
             iter: None,
-            env: None,
+            env: self.when_environment(),
         };
 
         let t_git = Instant::now();
@@ -460,13 +703,15 @@ impl Engine {
         );
 
         let t_git_idx = Instant::now();
-        let git_tracked_indexes = self.build_git_tracked_indexes(index, git_tracked.as_ref());
+        let git_tracked_indexes = self.build_git_tracked_indexes(root, index, git_tracked.as_ref());
         phase!(
             t_git_idx,
             "build_git_tracked_indexes",
             built = u64::from(git_tracked_indexes.is_some()),
         );
 
+        let findings_per_rule_limit = Some(self.findings_per_rule_limit());
+        let findings_per_rule_redacted = self.findings_per_rule_redacted();
         let full_ctx = Context {
             root,
             index,
@@ -477,7 +722,11 @@ impl Engine {
             git_blame: git_blame.as_ref(),
             analysis_time: analysis_time.as_ref(),
             process_environment: self.process_environment.as_ref(),
+            condition_environment: self.condition_environment.as_ref(),
             trace: trace.map(|trace| trace as &dyn TraceSink),
+            structured_cache,
+            findings_per_rule_limit,
+            findings_per_rule_redacted,
         };
         let filtered_ctx = filtered_index.as_ref().map(|fi| Context {
             root,
@@ -489,7 +738,11 @@ impl Engine {
             git_blame: git_blame.as_ref(),
             analysis_time: analysis_time.as_ref(),
             process_environment: self.process_environment.as_ref(),
+            condition_environment: self.condition_environment.as_ref(),
             trace: trace.map(|trace| trace as &dyn TraceSink),
+            structured_cache,
+            findings_per_rule_limit,
+            findings_per_rule_redacted,
         });
         let git_file_only_ctx = git_tracked_indexes
             .as_ref()
@@ -504,7 +757,11 @@ impl Engine {
                 git_blame: git_blame.as_ref(),
                 analysis_time: analysis_time.as_ref(),
                 process_environment: self.process_environment.as_ref(),
+                condition_environment: self.condition_environment.as_ref(),
                 trace: trace.map(|trace| trace as &dyn TraceSink),
+                structured_cache,
+                findings_per_rule_limit,
+                findings_per_rule_redacted,
             });
         let git_dir_aware_ctx = git_tracked_indexes
             .as_ref()
@@ -519,7 +776,11 @@ impl Engine {
                 git_blame: git_blame.as_ref(),
                 analysis_time: analysis_time.as_ref(),
                 process_environment: self.process_environment.as_ref(),
+                condition_environment: self.condition_environment.as_ref(),
                 trace: trace.map(|trace| trace as &dyn TraceSink),
+                structured_cache,
+                findings_per_rule_limit,
+                findings_per_rule_redacted,
             });
 
         // Resolve active `scope_filter.changed_since:` diffs + manifest path
@@ -540,7 +801,10 @@ impl Engine {
         if git_available {
             self.resolve_changed_paths(root, index, &when_env)?;
         }
-        self.resolve_manifest_paths(root, index, &when_env, None)?;
+        // The pass's `--changed` gates, which decide once what each rule's
+        // trigger scope takes of the changed paths.
+        let pass = self.changed_pass(index, None);
+        self.resolve_manifest_paths_with_context(root, &when_env, &pass, Some(&full_ctx))?;
         let alt_indexes = [
             filtered_index.as_ref(),
             git_tracked_indexes
@@ -561,6 +825,10 @@ impl Engine {
             }
         }
         let manifest_gates = self.manifest_gates_by_entry(index, &when_env)?;
+        // The relations the rules read, in plan order, before they fan out.
+        let t_relations = Instant::now();
+        self.evaluate_read_relations(&full_ctx, &when_env, &pass);
+        phase!(t_relations, "evaluate_relations");
         let gate_inputs = RunGateInputs {
             when_env: &when_env,
             manifest_gates: &manifest_gates,
@@ -575,7 +843,7 @@ impl Engine {
         // building the set is a pass over the full index that other `--changed`
         // runs should not pay.
         if let Some(fi) = filtered_index.as_ref()
-            && self.needs_tree_files(index, None, false)
+            && self.needs_tree_files(&pass, false)
         {
             fi.share_tree_files_from(index);
         }
@@ -605,8 +873,7 @@ impl Engine {
                     if entry.rule.as_per_file().is_some() {
                         return None;
                     }
-                    let skipped_for_changed =
-                        self.skip_for_changed(entry.rule.as_ref(), full_ctx.index, None);
+                    let skipped_for_changed = self.skip_for_changed(entry.rule.as_ref(), &pass);
                     let ctx = pick_ctx(
                         entry.rule.as_ref(),
                         self.dependency_changed(entry.rule.as_ref()),
@@ -681,8 +948,14 @@ impl Engine {
         // matches. Coalesces N reads of one file across N rules
         // sharing it.
         let t_per_file = Instant::now();
-        let per_file_results =
-            self.run_per_file(root, &full_ctx, filtered_ctx.as_ref(), &gate_inputs, trace);
+        let per_file_results = self.run_per_file(
+            root,
+            &full_ctx,
+            filtered_ctx.as_ref(),
+            &gate_inputs,
+            &pass,
+            trace,
+        );
         phase!(
             t_per_file,
             "per_file_partition",
@@ -736,9 +1009,11 @@ impl Engine {
         full_ctx: &'a Context<'a>,
         filtered_ctx: Option<&'a Context<'a>>,
         gate_inputs: &RunGateInputs<'_, '_>,
+        pass: &super::gates::ChangedPass<'_>,
         trace: Option<&TraceSession>,
     ) -> Vec<(usize, RuleResult)> {
-        let (live, gate_results) = self.collect_live_per_file_entries(full_ctx, gate_inputs, trace);
+        let (live, gate_results) =
+            self.collect_live_per_file_entries(full_ctx, gate_inputs, pass, trace);
         if live.is_empty() {
             return gate_results;
         }
@@ -775,24 +1050,60 @@ impl Engine {
         // uses Rayon's work-stealing slabs instead — same
         // observable iteration, no shared lock on the hot
         // path.
-        let (by_file, selection_counts) = if trace.is_some() {
-            evaluate_per_file_entries::<true>(
-                root,
-                walk_index,
-                &live,
-                any_full_index,
-                filtered_ctx,
-                per_file_ctx,
-            )
+        let any_capped = live.iter().any(|(_, entry)| {
+            entry
+                .rule
+                .as_per_file()
+                .is_some_and(PerFileRule::enforces_findings_per_rule)
+        });
+        let (mut bucket, selection_counts) = if any_capped {
+            let cap = self.findings_per_rule_limit();
+            if trace.is_some() {
+                evaluate_per_file_entries_capped::<true>(
+                    root,
+                    walk_index,
+                    &live,
+                    any_full_index,
+                    filtered_ctx,
+                    per_file_ctx,
+                    cap,
+                )
+            } else {
+                evaluate_per_file_entries_capped::<false>(
+                    root,
+                    walk_index,
+                    &live,
+                    any_full_index,
+                    filtered_ctx,
+                    per_file_ctx,
+                    cap,
+                )
+            }
         } else {
-            evaluate_per_file_entries::<false>(
-                root,
-                walk_index,
-                &live,
-                any_full_index,
-                filtered_ctx,
-                per_file_ctx,
-            )
+            let (by_file, selection_counts) = if trace.is_some() {
+                evaluate_per_file_entries::<true>(
+                    root,
+                    walk_index,
+                    &live,
+                    any_full_index,
+                    filtered_ctx,
+                    per_file_ctx,
+                )
+            } else {
+                evaluate_per_file_entries::<false>(
+                    root,
+                    walk_index,
+                    &live,
+                    any_full_index,
+                    filtered_ctx,
+                    per_file_ctx,
+                )
+            };
+            let mut bucket: HashMap<usize, Vec<Violation>> = HashMap::new();
+            for (idx, v) in by_file {
+                bucket.entry(idx).or_default().push(v);
+            }
+            (bucket, selection_counts)
         };
         if let Some(trace) = trace.filter(|trace| trace.allows(TraceStageClass::Selection)) {
             let reason = if selection_counts.matched == 0 {
@@ -811,13 +1122,8 @@ impl Engine {
             );
         }
 
-        // Bucket violations by entry-index, then rebuild
-        // `RuleResult` per live entry preserving each rule's
-        // metadata (level / policy_url / is_fixable).
-        let mut bucket: HashMap<usize, Vec<Violation>> = HashMap::new();
-        for (idx, v) in by_file {
-            bucket.entry(idx).or_default().push(v);
-        }
+        // Rebuild `RuleResult` per live entry preserving each rule's metadata
+        // (level / policy_url / is_fixable).
         let mut results = gate_results;
         for (idx, entry) in live {
             // A live per-file rule that produced no violations is a
@@ -856,6 +1162,7 @@ impl Engine {
         &'a self,
         ctx: &Context<'_>,
         gate_inputs: &RunGateInputs<'_, '_>,
+        pass: &super::gates::ChangedPass<'_>,
         trace: Option<&TraceSession>,
     ) -> LivePerFileEntries<'a> {
         let index = ctx.index;
@@ -869,7 +1176,7 @@ impl Engine {
             // a change outside its scope (a deleted target) can still change its
             // verdict, exactly as for `markdown_links_resolve`.
             let skipped_for_changed = !entry.rule.requires_full_index()
-                && self.skip_for_changed(entry.rule.as_ref(), index, None);
+                && self.skip_for_changed(entry.rule.as_ref(), pass);
             match evaluate_entry_gates(
                 idx,
                 entry,
@@ -922,6 +1229,7 @@ impl Engine {
     /// cached `index` — distinct from "ran but found nothing." The
     /// caller reads it as "this file is excluded from linting"
     /// (`.gitignore` / `ignore:` / outside the walked tree).
+    #[allow(clippy::too_many_lines)]
     pub fn run_for_file(
         &self,
         root: &Path,
@@ -932,6 +1240,7 @@ impl Engine {
         if !index.contains_file(file_path) {
             return Err(Error::file_not_in_index(file_path));
         }
+        self.ensure_manifest_scope_resolvable()?;
         self.enable_relation_caches(index);
 
         // Facts are constant for an index's lifetime, so cache them: the LSP
@@ -941,7 +1250,7 @@ impl Engine {
             facts: fact_values,
             vars: &self.vars,
             iter: None,
-            env: None,
+            env: self.when_environment(),
         };
         let git_required = self.git_requirements(index, &when_env)?;
         let git_tracked = Self::collect_git_tracked_if_needed(root, &git_required);
@@ -953,7 +1262,8 @@ impl Engine {
         if git_available {
             self.resolve_changed_paths(root, index, &when_env)?;
         }
-        self.resolve_manifest_paths(root, index, &when_env, None)?;
+        let pass = self.changed_pass(index, None);
+        self.resolve_manifest_paths(root, &when_env, &pass)?;
 
         let ctx = Context {
             root,
@@ -965,7 +1275,11 @@ impl Engine {
             git_blame: git_blame.as_ref(),
             analysis_time: analysis_time.as_ref(),
             process_environment: self.process_environment.as_ref(),
+            condition_environment: self.condition_environment.as_ref(),
             trace: None,
+            structured_cache: None,
+            findings_per_rule_limit: Some(self.findings_per_rule_limit()),
+            findings_per_rule_redacted: self.findings_per_rule_redacted(),
         };
 
         let manifest_gates = self.manifest_gates_by_entry(index, &when_env)?;
@@ -976,33 +1290,84 @@ impl Engine {
             git_available,
             changed_active: self.changed_paths.is_some(),
         };
-        let (live, gate_results) = self.collect_live_per_file_entries(&ctx, &gate_inputs, None);
+        let (live, gate_results) =
+            self.collect_live_per_file_entries(&ctx, &gate_inputs, &pass, None);
 
-        // Dispatch each in-scope rule against the supplied bytes. The
-        // raw violations (notes included) are bucketed by entry index;
-        // `RuleResult::new` partitions notes out below. A rule that is
-        // applicable but emits nothing leaves no bucket entry → no
-        // result, matching `run`'s "passing rules omitted" semantics.
+        // Dispatch each in-scope rule against the supplied bytes, sharing the
+        // parsed structured tree across matching per-file rules (#548). Avoid
+        // intermediate allocations on the single-rule hot path.
+        let cap = self.findings_per_rule_limit();
         let mut bucket: HashMap<usize, Vec<Violation>> = HashMap::new();
-        for (idx, entry) in &live {
-            let pf = entry
-                .rule
-                .as_per_file()
-                .expect("live entries are per-file rules by construction");
-            if !pf.path_scope().matches(file_path, index) {
-                continue;
-            }
-            match pf.evaluate_file(&ctx, file_path, bytes) {
-                Ok(vs) => {
-                    if !vs.is_empty() {
-                        bucket.entry(*idx).or_default().extend(vs);
+        let mut eval_one = |eval_ctx: &Context<'_>, idx: usize, pf: &dyn PerFileRule| match pf
+            .evaluate_file(eval_ctx, file_path, bytes)
+        {
+            Ok(vs) => {
+                if !vs.is_empty() {
+                    if pf.enforces_findings_per_rule() {
+                        let dest = bucket.entry(idx).or_default();
+                        let mut emitted = 0usize;
+                        let mut suppressed = 0usize;
+                        for v in vs {
+                            if v.disposition == crate::rule::FindingDisposition::Violation {
+                                if emitted < cap {
+                                    emitted += 1;
+                                    dest.push(v);
+                                } else {
+                                    suppressed = suppressed.saturating_add(1);
+                                }
+                            } else {
+                                dest.push(v);
+                            }
+                        }
+                        if suppressed > 0 {
+                            dest.push(crate::rule::findings_per_rule_truncation_failure(
+                                cap,
+                                emitted,
+                                suppressed,
+                                false,
+                                eval_ctx.findings_per_rule_is_redacted(),
+                            ));
+                        }
+                    } else {
+                        bucket.entry(idx).or_default().extend(vs);
                     }
                 }
-                Err(e) => bucket.entry(*idx).or_default().push(
-                    Violation::new(format!("rule evaluation failed: {e}"))
-                        .with_path(file_path)
-                        .as_analysis_failure(AnalysisFailureKind::Evaluation),
-                ),
+            }
+            Err(e) => bucket.entry(idx).or_default().push(
+                Violation::new(format!("rule evaluation failed: {e}"))
+                    .with_path(file_path)
+                    .as_analysis_failure(AnalysisFailureKind::Evaluation),
+            ),
+        };
+        if live.len() <= 1 {
+            if let Some(&(idx, entry)) = live.first() {
+                let pf = entry
+                    .rule
+                    .as_per_file()
+                    .expect("live entries are per-file rules by construction");
+                if pf.path_scope().matches(file_path, index) {
+                    eval_one(&ctx, idx, pf);
+                }
+            }
+        } else {
+            let mut matching: Vec<(usize, &dyn PerFileRule)> = Vec::with_capacity(live.len());
+            for &(idx, entry) in &live {
+                let pf = entry
+                    .rule
+                    .as_per_file()
+                    .expect("live entries are per-file rules by construction");
+                if pf.path_scope().matches(file_path, index) {
+                    matching.push((idx, pf));
+                }
+            }
+            let file_cache = (matching.len() >= 2)
+                .then(|| crate::structured_cache::FileStructuredCache::new(None));
+            let file_ctx = file_cache
+                .as_ref()
+                .map(|cache| ctx.with_file_structured_cache(cache));
+            let eval_ctx = file_ctx.as_ref().unwrap_or(&ctx);
+            for (idx, pf) in matching {
+                eval_one(eval_ctx, idx, pf);
             }
         }
 

@@ -204,7 +204,7 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
     }
     let select_scope = resolve_select(opts.select, &spec.id)?;
     let when_iter = parse_when_iter(spec, opts.when_iter.as_deref())?;
-    let require = compile_nested_require(&spec.id, opts.require)?;
+    let require = compile_nested_require(spec, opts.require)?;
     Ok(Box::new(ForEachDirRule {
         id: spec.id.clone(),
         level: spec.level,
@@ -224,14 +224,24 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
 /// parsed the source per iteration. This helper is the single
 /// place new cross-file iteration rules thread their require
 /// list through.
+/// The parent's `require:` may hold a secret when `parent` reports it
+/// sensitive ([`RuleSpec::field_is_sensitive`]). When an iteration built
+/// `parent` ([`RuleSpec::rendered`]), it rendered this list too, and the
+/// parent's own iterations instantiate it as it is.
 pub(crate) fn compile_nested_require(
-    parent_id: &str,
+    parent: &RuleSpec,
     require: Vec<NestedRuleSpec>,
 ) -> Result<Vec<CompiledNestedSpec>> {
+    let sensitive_configuration = parent.field_is_sensitive("require");
     require
         .into_iter()
         .enumerate()
-        .map(|(idx, spec)| CompiledNestedSpec::compile(spec, parent_id, idx))
+        .map(|(idx, spec)| {
+            let mut compiled = CompiledNestedSpec::compile(spec, &parent.id, idx)?;
+            compiled.sensitive_configuration = sensitive_configuration;
+            compiled.rendered = parent.rendered;
+            Ok(compiled)
+        })
         .collect()
 }
 
@@ -242,16 +252,19 @@ pub(crate) fn compile_nested_require(
 /// nothing. Shared by `for_each_dir`, `for_each_file`, and
 /// `every_matching_has` via their `Rule::validate_nested` impls.
 ///
-/// A placeholder path token set is used: only structural errors
-/// (kind / option / required-field) surface here - the per-iteration
-/// path *values* are irrelevant to whether a nested spec builds.
+/// The placeholder path tokens ([`PathTokens::placeholder`]) are used, inside
+/// a [`Preparation`](alint_core::template::Preparation): only errors that hold
+/// for every iteration surface here (kind, option, required field, a value the
+/// configuration wrote). A check on a value a token renders, such as
+/// `key_parity`'s format inferred from a templated `reference:`, waits for the
+/// iteration's own build. An error shows each token as the template wrote it.
 pub(crate) fn validate_nested_require(
     parent_id: &str,
     level: Level,
     require: &[CompiledNestedSpec],
     registry: &alint_core::RuleRegistry,
 ) -> Result<()> {
-    let tokens = alint_core::template::PathTokens::from_path(std::path::Path::new("_"));
+    let tokens = PathTokens::placeholder();
     for (idx, compiled) in require.iter().enumerate() {
         // These parent-only fields are stripped before the leaf rule is built
         // (`NestedRuleSpec::instantiate`), so they never take effect. Reject
@@ -275,19 +288,24 @@ pub(crate) fn validate_nested_require(
                 ));
             }
         }
-        let synthesized = compiled.spec.instantiate(parent_id, idx, level, &tokens);
-        let nested_rule = registry.build(&synthesized).map_err(|e| {
+        let synthesized = compiled.instantiate(parent_id, idx, level, &tokens);
+        let nested_error = |e: Error| {
             Error::rule_config(
                 parent_id,
-                format!("nested rule #{idx} (`{}`): {e}", compiled.spec.kind),
+                alint_core::template::unrender_placeholders(
+                    &format!("nested rule #{idx} (`{}`): {e}", compiled.spec.kind),
+                    compiled.spec.templates(),
+                ),
             )
-        })?;
-        nested_rule.validate_nested(registry).map_err(|e| {
-            Error::rule_config(
-                parent_id,
-                format!("nested rule #{idx} (`{}`): {e}", compiled.spec.kind),
-            )
-        })?;
+        };
+        // Open while the rules nested in this one are prepared as well: the
+        // outermost preparation's templates are the ones the configuration
+        // wrote.
+        let _preparing = alint_core::template::Preparation::enter(compiled.spec.templates());
+        let nested_rule = registry.build(&synthesized).map_err(nested_error)?;
+        nested_rule
+            .validate_nested(registry)
+            .map_err(nested_error)?;
     }
     Ok(())
 }
@@ -375,12 +393,12 @@ pub(crate) fn visit_sensitive_for_each(
     let Some(registry) = ctx.registry else {
         return;
     };
-    let entries: Box<dyn Iterator<Item = _>> = match mode {
-        IterateMode::Dirs => Box::new(ctx.index.dirs()),
-        IterateMode::Files => Box::new(ctx.index.files()),
-        IterateMode::Both => Box::new(ctx.index.dirs().chain(ctx.index.files())),
-    };
+    let entries = iterated_entries(select_scope, ctx.index, mode);
 
+    let builders: Vec<Option<alint_core::InstantiatedBuilder>> = require
+        .iter()
+        .map(|nested| registry.resolve_instantiated(&nested.spec.kind).ok())
+        .collect();
     let needed_tokens = nested_path_tokens(require);
     for entry in entries {
         if !select_scope.matches(&entry.path, ctx.index) {
@@ -398,7 +416,7 @@ pub(crate) fn visit_sensitive_for_each(
                 facts,
                 vars,
                 iter: Some(iter_env),
-                env: None,
+                env: ctx.environment_for_conditions(),
             };
             if !matches!(expr.evaluate(&env), Ok(true)) {
                 continue;
@@ -414,17 +432,49 @@ pub(crate) fn visit_sensitive_for_each(
                     facts,
                     vars,
                     iter: Some(iter_env),
-                    env: None,
+                    env: ctx.environment_for_conditions(),
                 };
                 if !matches!(expr.evaluate(&env), Ok(true)) {
                     continue;
                 }
             }
-            let spec = nested.spec.instantiate(parent_id, index, level, &tokens);
-            let Ok(rule) = registry.build_instantiated(&spec) else {
+            let Some(builder) = builders[index] else {
+                continue;
+            };
+            let spec = nested.instantiate(parent_id, index, level, &tokens);
+            let Ok(rule) = builder.build(&spec) else {
                 continue;
             };
             rule.visit_sensitive_paths(parent_explicit || spec.sensitive, ctx, visit);
+        }
+    }
+}
+
+/// The entries `mode` iterates that `select_scope` can select
+/// ([`Scope::candidates`]), directories before files for
+/// [`IterateMode::Both`]. A nested iteration's `select:` (`"{path}/*"`) names
+/// its parent's directory, so it reads that directory, not the whole tree.
+fn iterated_entries<'i>(
+    select_scope: &Scope,
+    index: &'i alint_core::FileIndex,
+    mode: IterateMode,
+) -> Box<dyn Iterator<Item = &'i alint_core::FileEntry> + 'i> {
+    match mode {
+        IterateMode::Dirs => Box::new(select_scope.candidate_dirs(index)),
+        IterateMode::Files => Box::new(select_scope.candidate_files(index)),
+        IterateMode::Both => {
+            // Compute narrowed candidate ranges once rather than twice (#620).
+            let ranges = select_scope.candidate_ranges(index);
+            let dirs = ranges
+                .clone()
+                .into_iter()
+                .flat_map(move |range| &index.entries[range])
+                .filter(|entry| entry.is_dir);
+            let files = ranges
+                .into_iter()
+                .flat_map(move |range| &index.entries[range])
+                .filter(|entry| !entry.is_dir);
+            Box::new(dirs.chain(files))
         }
     }
 }
@@ -475,29 +525,35 @@ fn evaluate_for_each_inner<const TRACE: bool>(
     // Child kinds may have their own trace protocol (for example structured
     // extraction). The parent owns this selected-rule trace and records one
     // bounded aggregate `nested` stage, so child stages must not enter it.
-    let child_context = TRACE.then_some(Context {
-        root: ctx.root,
-        index: ctx.index,
-        registry: ctx.registry,
-        facts: ctx.facts,
-        vars: ctx.vars,
-        git_tracked: ctx.git_tracked,
-        git_blame: ctx.git_blame,
-        analysis_time: ctx.analysis_time,
-        process_environment: ctx.process_environment,
-        trace: None,
-    });
+    let child_context = TRACE.then(|| ctx.clone().with_trace(None));
     let nested_ctx = child_context.as_ref().unwrap_or(ctx);
 
-    let entries: Box<dyn Iterator<Item = _>> = match mode {
-        IterateMode::Dirs => Box::new(ctx.index.dirs()),
-        IterateMode::Files => Box::new(ctx.index.files()),
-        IterateMode::Both => Box::new(ctx.index.dirs().chain(ctx.index.files())),
-    };
+    let entries = iterated_entries(select_scope, ctx.index, mode);
 
     let mut violations = Vec::new();
     let needed_tokens = nested_path_tokens(require);
+    // Resolve each nested kind's builder once before the loop so per-entry
+    // instantiation skips registry and alias map lookups (#620).
+    let resolved_builders: Vec<Option<alint_core::InstantiatedBuilder>> = require
+        .iter()
+        .map(|nested| registry.resolve_instantiated(&nested.spec.kind).ok())
+        .collect();
+    // Nested rules never share the top-level run's relation caches; enter the
+    // iteration guard once for the whole loop rather than per entry (#620).
+    let _iteration = alint_core::relation::IterationScope::enter();
     let mut trace_counts = alint_core::TraceCounts::default();
+    if TRACE {
+        // Every entry of the iterated kind is considered; those outside the
+        // directories `select:` starts with are passed over without a test.
+        let iterated = match mode {
+            IterateMode::Dirs => ctx.index.dirs().count(),
+            IterateMode::Files => ctx.index.files().count(),
+            IterateMode::Both => ctx.index.entries.len(),
+        };
+        trace_counts.considered = u64::try_from(iterated).map_err(|_| {
+            Error::internal("trace counter `nested.selection.considered` overflowed")
+        })?;
+    }
     let mut trace_children = if TRACE {
         ctx.trace_preview_limit()
             .map(alint_core::TracePreviewCollector::new)
@@ -506,12 +562,6 @@ fn evaluate_for_each_inner<const TRACE: bool>(
         None
     };
     for entry in entries {
-        if TRACE {
-            alint_core::TraceCounts::checked_increment(
-                &mut trace_counts.considered,
-                "nested.selection.considered",
-            )?;
-        }
         if !select_scope.matches(&entry.path, ctx.index) {
             continue;
         }
@@ -538,7 +588,7 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                 facts,
                 vars,
                 iter: Some(iter_env),
-                env: None,
+                env: ctx.environment_for_conditions(),
             };
             match expr.evaluate(&env) {
                 Ok(true) => {}
@@ -579,7 +629,7 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                     facts,
                     vars,
                     iter: Some(iter_env),
-                    env: None,
+                    env: ctx.environment_for_conditions(),
                 };
                 match expr.evaluate(&env) {
                     Ok(true) => {}
@@ -599,6 +649,7 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                                 &entry.path,
                                 i,
                                 nested.spec.sensitive,
+                                false,
                                 alint_core::TraceStatus::Skipped,
                             )?;
                         }
@@ -620,6 +671,7 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                                 &entry.path,
                                 i,
                                 nested.spec.sensitive,
+                                false,
                                 alint_core::TraceStatus::AnalysisFailure,
                             )?;
                         }
@@ -634,8 +686,12 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                     }
                 }
             }
-            let nested_spec = nested.spec.instantiate(parent_id, i, level, &tokens);
-            let nested_rule = match registry.build_instantiated(&nested_spec) {
+            let nested_spec = nested.instantiate(parent_id, i, level, &tokens);
+            let nested_rule = match resolved_builders[i] {
+                Some(builder) => builder.build(&nested_spec),
+                None => Err(Error::UnknownRuleKind(nested_spec.kind.clone())),
+            };
+            let nested_rule = match nested_rule {
                 Ok(r) => r,
                 Err(e) => {
                     if TRACE {
@@ -653,12 +709,13 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                             &entry.path,
                             i,
                             nested.spec.sensitive,
+                            false,
                             alint_core::TraceStatus::AnalysisFailure,
                         )?;
                     }
                     let mut violation = Violation::new(format!(
                         "{parent_id}: failed to build nested rule #{i} for {}: {e}",
-                        entry.path.display()
+                        crate::slash(&entry.path)
                     ))
                     .with_path(entry.path.clone())
                     .as_analysis_failure(AnalysisFailureKind::NestedRuleBuild);
@@ -667,99 +724,97 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                     continue;
                 }
             };
-            let scope_violation = match alint_core::expect_matches_violation(
-                nested_rule.as_ref(),
-                &nested_spec,
-                ctx.index,
-                ctx,
-            ) {
-                Ok(violation) => violation,
-                Err(error) => {
+            // Short-circuit: a nested rule can only carry a sensitive manifest
+            // scope filter when its template declared `scope_filter:` (only
+            // `RuleSpec.scope_filter` feeds `Scope::sensitive_manifest_sources`,
+            // and `constraint` is forbidden under nested loops).
+            let nested_manifest_sensitive = nested.spec.scope_filter.is_some()
+                && rule_has_sensitive_manifest_scope(nested_rule.as_ref());
+            if nested_spec.expect_matches {
+                let scope_violation = match alint_core::expect_matches_violation(
+                    nested_rule.as_ref(),
+                    &nested_spec,
+                    ctx.index,
+                    ctx,
+                ) {
+                    Ok(violation) => violation,
+                    Err(error) => {
+                        if TRACE {
+                            alint_core::TraceCounts::checked_increment(
+                                &mut trace_counts.children,
+                                "nested.children",
+                            )?;
+                            alint_core::TraceCounts::checked_increment(
+                                &mut trace_counts.failed_children,
+                                "nested.failed_children",
+                            )?;
+                            record_nested_child_preview(
+                                trace_children.as_mut(),
+                                ctx,
+                                &entry.path,
+                                i,
+                                nested.spec.sensitive || nested_manifest_sensitive,
+                                nested_manifest_sensitive,
+                                alint_core::TraceStatus::AnalysisFailure,
+                            )?;
+                        }
+                        let mut violation = Violation::new(format!(
+                            "{parent_id}: nested rule #{i} scope assertion failed for {}: {error}",
+                            crate::slash(&entry.path),
+                        ))
+                        .with_path(entry.path.clone())
+                        .as_analysis_failure(AnalysisFailureKind::Evaluation);
+                        if nested_manifest_sensitive {
+                            violation.redact_manifest_scoped(nested_rule.id());
+                        }
+                        redact_nested_finding(nested, parent_id, i, &mut violation);
+                        violations.push(violation);
+                        continue;
+                    }
+                };
+                if let Some(mut violation) = scope_violation {
                     if TRACE {
                         alint_core::TraceCounts::checked_increment(
                             &mut trace_counts.children,
                             "nested.children",
                         )?;
                         alint_core::TraceCounts::checked_increment(
-                            &mut trace_counts.failed_children,
-                            "nested.failed_children",
+                            &mut trace_counts.violated_children,
+                            "nested.violated_children",
                         )?;
                         record_nested_child_preview(
                             trace_children.as_mut(),
                             ctx,
                             &entry.path,
                             i,
-                            nested.spec.sensitive,
-                            alint_core::TraceStatus::AnalysisFailure,
+                            nested.spec.sensitive || nested_manifest_sensitive,
+                            nested_manifest_sensitive,
+                            alint_core::TraceStatus::Violated,
                         )?;
                     }
-                    let mut violation = Violation::new(format!(
-                        "{parent_id}: nested rule #{i} scope assertion failed for {}: {error}",
-                        entry.path.display(),
-                    ))
-                    .with_path(entry.path.clone())
-                    .as_analysis_failure(AnalysisFailureKind::Evaluation);
+                    // Attribute a pathless scope-assertion failure to the selected
+                    // parent entry, like other nested pathless findings.
+                    violation.path = Some(entry.path.clone());
+                    if let Some(message) = parent_message {
+                        apply_parent_message(&mut violation, message, ctx.analysis_time);
+                    }
+                    if nested_manifest_sensitive {
+                        violation.redact_manifest_scoped(nested_rule.id());
+                    }
                     redact_nested_finding(nested, parent_id, i, &mut violation);
                     violations.push(violation);
                     continue;
                 }
-            };
-            if let Some(mut violation) = scope_violation {
-                if TRACE {
-                    alint_core::TraceCounts::checked_increment(
-                        &mut trace_counts.children,
-                        "nested.children",
-                    )?;
-                    alint_core::TraceCounts::checked_increment(
-                        &mut trace_counts.violated_children,
-                        "nested.violated_children",
-                    )?;
-                    record_nested_child_preview(
-                        trace_children.as_mut(),
-                        ctx,
-                        &entry.path,
-                        i,
-                        nested.spec.sensitive,
-                        alint_core::TraceStatus::Violated,
-                    )?;
-                }
-                // Attribute a pathless scope-assertion failure to the selected
-                // parent entry, like other nested pathless findings.
-                violation.path = Some(entry.path.clone());
-                if let Some(message) = parent_message {
-                    apply_parent_message(&mut violation, message, ctx.analysis_time);
-                }
-                redact_nested_finding(nested, parent_id, i, &mut violation);
-                violations.push(violation);
-                continue;
             }
-            // v0.9.8: when the nested rule's `paths:` template
-            // resolved to a single literal path AND the rule is
-            // a per-file rule, bypass `rule.evaluate(ctx)` —
-            // which would iterate `ctx.index.files()` (1M
-            // entries) for a single-target lookup — and dispatch
-            // via `evaluate_file` against the in-index entry
-            // directly. Closes the v0.9.7 → v0.9.8 cliff for the
-            // canonical for_each_file × per-file-content-rule
-            // shape (S7's `every-lib-has-content` was 484s under
-            // v0.9.7's full-index scan; this drops it to a few
-            // milliseconds × N iterations).
-            //
-            // For non-per-file rules (e.g. `file_exists`,
-            // `toml_path_matches`), fall through to the rule's
-            // own evaluate — file_exists has its own literal-
-            // path fast path (contains_file lookup) since
-            // v0.9.5; toml_path_matches reads the file
-            // directly without scanning the full index.
-            // v0.9.10: a single `path_scope().matches(literal, ctx.index)`
-            // covers both the path-glob AND the per-rule
-            // `scope_filter` ancestor predicate, since `Scope`
-            // now owns its `Option<ScopeFilter>` and `matches`
-            // consults it. The earlier v0.9.9
-            // `nested_rule.scope_filter()` guard this bypass
-            // had is no longer needed.
-            if let Some(literal) = nested_spec_single_literal(&nested_spec)
-                && let Some(pf) = nested_rule.as_per_file()
+            // Check `as_per_file()` before `nested_spec_single_literal` so
+            // non-per-file nested kinds (such as `file_exists`) skip the
+            // literal-glob scan and `PathBuf` allocation on every entry (#620).
+            // Kinds enforcing `limits.findings_per_rule` (e.g. `no_duplicate_keys`)
+            // stay on `nested_rule.evaluate` -> `eval_per_file` so the per-rule
+            // findings cap is always enforced.
+            if let Some(pf) = nested_rule.as_per_file()
+                && !pf.enforces_findings_per_rule()
+                && let Some(literal) = nested_spec_single_literal(&nested_spec)
                 && pf.path_scope().matches(&literal, ctx.index)
             {
                 let nested_violations =
@@ -771,7 +826,8 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                         ctx,
                         &entry.path,
                         i,
-                        nested.spec.sensitive,
+                        nested.spec.sensitive || nested_manifest_sensitive,
+                        nested_manifest_sensitive,
                         status,
                     )?;
                 }
@@ -784,7 +840,9 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                     {
                         apply_parent_message(&mut v, message, ctx.analysis_time);
                     }
-                    redact_manifest_scoped_finding(nested_rule.as_ref(), &mut v);
+                    if nested_manifest_sensitive {
+                        v.redact_manifest_scoped(nested_rule.id());
+                    }
                     redact_nested_finding(nested, parent_id, i, &mut v);
                     violations.push(v);
                 }
@@ -795,7 +853,7 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                 Err(error) => vec![
                     Violation::new(format!(
                         "{parent_id}: nested rule #{i} error on {}: {error}",
-                        entry.path.display(),
+                        crate::slash(&entry.path),
                     ))
                     .with_path(entry.path.clone())
                     .as_analysis_failure(AnalysisFailureKind::Evaluation),
@@ -808,7 +866,8 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                     ctx,
                     &entry.path,
                     i,
-                    nested.spec.sensitive,
+                    nested.spec.sensitive || nested_manifest_sensitive,
+                    nested_manifest_sensitive,
                     status,
                 )?;
             }
@@ -821,14 +880,19 @@ fn evaluate_for_each_inner<const TRACE: bool>(
                 {
                     apply_parent_message(&mut v, message, ctx.analysis_time);
                 }
+                if nested_manifest_sensitive {
+                    v.redact_manifest_scoped(nested_rule.id());
+                }
                 redact_nested_finding(nested, parent_id, i, &mut v);
-                redact_manifest_scoped_finding(nested_rule.as_ref(), &mut v);
                 violations.push(v);
             }
         }
         // Nested `paths:` / glob options were built with this entry's token
         // values glob-escaped; show the reader the real path in messages.
-        if parent_message.is_none() {
+        if parent_message.is_none()
+            && violations.len() > entry_start
+            && alint_core::template::tokens_need_unescape(&tokens)
+        {
             for v in &mut violations[entry_start..] {
                 if let Some(m) = alint_core::template::unescape_token_values(&v.message, &tokens) {
                     v.message = m.into();
@@ -937,6 +1001,7 @@ fn record_nested_child_preview(
     path: &Path,
     index: usize,
     sensitive: bool,
+    path_sensitive: bool,
     status: alint_core::TraceStatus,
 ) -> Result<()> {
     let Some(preview) = preview else {
@@ -949,9 +1014,14 @@ fn record_nested_child_preview(
         alint_core::TraceStatus::AnalysisFailure => "analysis_failure",
         alint_core::TraceStatus::NotEvaluated => "not_evaluated",
     };
+    let path_origin = if path_sensitive {
+        alint_core::TracePathOrigin::DerivedSensitive
+    } else {
+        ctx.trace_path_origin()
+    };
     preview.push(alint_core::TracePreviewRow::new(
         path,
-        ctx.trace_path_origin(),
+        path_origin,
         None,
         Some(format!("/require/{index}")),
         u64::try_from(index)
@@ -963,18 +1033,10 @@ fn record_nested_child_preview(
     )?)
 }
 
-fn redact_manifest_scoped_finding(rule: &dyn Rule, finding: &mut Violation) {
-    let scope = rule
-        .path_scope()
-        .or_else(|| rule.as_per_file().map(alint_core::PerFileRule::path_scope));
-    if scope.is_none_or(|scope| scope.sensitive_manifest_sources().next().is_none()) {
-        return;
-    }
-    let path = finding
-        .path
-        .as_deref()
-        .map(|path| path.to_string_lossy().into_owned());
-    finding.redact_evidence(rule.id(), "manifest_scope", path.as_deref());
+fn rule_has_sensitive_manifest_scope(rule: &dyn Rule) -> bool {
+    rule.path_scope()
+        .or_else(|| rule.as_per_file().map(alint_core::PerFileRule::path_scope))
+        .is_some_and(|scope| scope.sensitive_manifest_sources().next().is_some())
 }
 
 fn redact_nested_finding(
@@ -1059,6 +1121,14 @@ fn evaluate_one_per_file_rule(
 }
 
 #[cfg(test)]
+#[path = "for_each_dir_scan_tests.rs"]
+mod scan_tests;
+
+#[cfg(test)]
+#[path = "for_each_dir_render_tests.rs"]
+mod render_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alint_core::{FileEntry, FileIndex, RuleRegistry};
@@ -1084,23 +1154,16 @@ mod tests {
     fn eval_with(rule: &ForEachDirRule, files: &[(&str, bool)]) -> Vec<Violation> {
         let idx = index(files);
         let reg = registry();
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: Some(&reg),
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx).with_registry(Some(&reg));
         rule.evaluate(&ctx).unwrap()
     }
 
     fn rule(select: &str, require: Vec<NestedRuleSpec>) -> ForEachDirRule {
-        let require = compile_nested_require("t", require).unwrap();
+        let require = compile_nested_require(
+            &crate::test_support::spec_yaml("id: t\nkind: for_each_dir\nlevel: error\n"),
+            require,
+        )
+        .unwrap();
         ForEachDirRule {
             id: "t".into(),
             level: Level::Error,
@@ -1115,13 +1178,13 @@ mod tests {
     fn require_file_exists(path: &str) -> NestedRuleSpec {
         // Build via YAML to exercise the same path production users take.
         let yaml = format!("kind: file_exists\npaths: \"{path}\"\n");
-        yaml_serde::from_str(&yaml).unwrap()
+        alint_core::yaml::from_str(&yaml).unwrap()
     }
 
     #[test]
     fn nested_sensitive_rule_redacts_before_parent_reporting() {
         const SECRET: &str = "NESTED_TOKEN_VALUE_DO_NOT_REPORT";
-        let nested: NestedRuleSpec = yaml_serde::from_str(&format!(
+        let nested: NestedRuleSpec = alint_core::yaml::from_str(&format!(
             "kind: file_exists\npaths: \"{{path}}/missing\"\n\
              message: \"nested evidence: {SECRET}\"\nsensitive: true\n"
         ))
@@ -1186,25 +1249,14 @@ mod tests {
             size: 0,
         });
         let idx = FileIndex::from_entries(entries);
-        let nested: NestedRuleSpec = yaml_serde::from_str(
+        let nested: NestedRuleSpec = alint_core::yaml::from_str(
             "kind: json_path_equals\npaths: \"{path}/package.json\"\n\
              path: \"$.private\"\nequals: true\n",
         )
         .unwrap();
         let r = rule("pkgs/*", vec![nested]);
         let reg = registry();
-        let ctx = Context {
-            root: tmp.path(),
-            index: &idx,
-            registry: Some(&reg),
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(tmp.path(), &idx).with_registry(Some(&reg));
         let v = r.evaluate(&ctx).unwrap();
         assert_eq!(v.len(), 1, "the wrong value must be reported: {v:?}");
     }
@@ -1245,7 +1297,7 @@ mod tests {
             "fix:\n  file_create:\n    content: x",
         ] {
             let yaml = format!("kind: file_exists\npaths: \"{{path}}/LICENSE\"\n{extra}\n");
-            let nested: NestedRuleSpec = yaml_serde::from_str(&yaml).unwrap();
+            let nested: NestedRuleSpec = alint_core::yaml::from_str(&yaml).unwrap();
             let err = rule("pkgs/*", vec![nested])
                 .validate_nested(&reg)
                 .unwrap_err()
@@ -1257,9 +1309,86 @@ mod tests {
         }
     }
 
+    /// The placeholder tokens are ASCII word characters, so a pattern that is
+    /// valid for every ASCII name is valid at load, and a load error shows the
+    /// tokens the template wrote, not their placeholders (#504's audit).
+    #[test]
+    fn validate_nested_accepts_what_every_name_renders_and_reports_the_template() {
+        let reg = registry();
+        for yaml in [
+            "kind: filename_regex\npaths: \"{path}/*\"\npattern: \"(?-u)^[{parent_name}_a-z]+$\"\n",
+            "kind: file_content_matches\npaths: \"{path}/*\"\npattern: \"(?-u)[{stem}]\"\n",
+            "kind: file_content_matches\npaths: \"{path}/*\"\npattern: \"[{stem}-z]\"\n",
+            "kind: json_path_equals\npaths: \"{path}/package.json\"\npath: \"$.{basename}\"\nequals: x\n",
+        ] {
+            let nested: NestedRuleSpec = alint_core::yaml::from_str(yaml).unwrap();
+            rule("src/*", vec![nested])
+                .validate_nested(&reg)
+                .unwrap_or_else(|error| panic!("{yaml}: {error}"));
+        }
+        for (yaml, shown) in [
+            (
+                "kind: file_exists\npaths: \"{dir}/[{stem}\"\n",
+                "{dir}/[{stem}",
+            ),
+            (
+                "kind: filename_regex\npaths: \"{path}/*\"\npattern: \"({stem}\"\n",
+                "({stem}",
+            ),
+        ] {
+            let nested: NestedRuleSpec = alint_core::yaml::from_str(yaml).unwrap();
+            let error = rule("src/*", vec![nested])
+                .validate_nested(&reg)
+                .expect_err(yaml)
+                .to_string();
+            assert!(error.contains(shown), "{yaml}: {error}");
+            assert!(
+                !error.contains("_stem_") && !error.contains("_dir_"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Text that only looks like a placeholder keeps its spelling in an error:
+    /// the nested kind, the parent's id and a literal name, even when a
+    /// template renders that spelling on its own (`paths: "{path}"`).
+    #[test]
+    fn validate_nested_errors_keep_lookalike_text() {
+        let reg = registry();
+        for (yaml, kind, shown) in [
+            (
+                "kind: json_path_equals\npaths: \"{path}/package.json\"\npath: \"$[[\"\nequals: x\n",
+                "json_path_equals",
+                "$[[",
+            ),
+            (
+                "kind: toml_path_matches\npaths: \"{path}\"\npath: \"$[[\"\nmatches: x\n",
+                "toml_path_matches",
+                "$[[",
+            ),
+            (
+                "kind: file_exists\npaths: \"{path}/src_dir_x/[a\"\n",
+                "file_exists",
+                "{path}/src_dir_x/[a",
+            ),
+        ] {
+            let nested: NestedRuleSpec = alint_core::yaml::from_str(yaml).unwrap();
+            let mut parent = rule("src/*", vec![nested]);
+            parent.id = "pkg_dir_layout".into();
+            let error = parent.validate_nested(&reg).expect_err(yaml).to_string();
+            assert!(error.contains(&format!("(`{kind}`)")), "{error}");
+            assert!(error.contains("rule \"pkg_dir_layout"), "{error}");
+            assert!(error.contains(shown), "{error}");
+            assert!(
+                !error.contains("{dir}"),
+                "no template wrote {{dir}}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn validate_nested_uses_leaf_kind_metadata_for_common_fields() {
-        let nested: NestedRuleSpec = yaml_serde::from_str(
+        let nested: NestedRuleSpec = alint_core::yaml::from_str(
             "kind: dir_contains\npaths: packages/*\nselect: packages/*\nrequire: README.md\n",
         )
         .unwrap();
@@ -1284,14 +1413,14 @@ mod tests {
         // a nested typo is caught even when no directory would be iterated
         // (the gap where `check` previously reported "passed").
         let bad_kind: NestedRuleSpec =
-            yaml_serde::from_str("kind: totally_fake_kind\npaths: \"{path}/x\"\n").unwrap();
+            alint_core::yaml::from_str("kind: totally_fake_kind\npaths: \"{path}/x\"\n").unwrap();
         let r = rule("matches-nothing/*", vec![bad_kind]);
         let err = r.validate_nested(&reg).unwrap_err().to_string();
         assert!(err.contains("totally_fake_kind"), "{err}");
 
         // Unknown nested OPTION → Err.
         let bad_opt: NestedRuleSpec =
-            yaml_serde::from_str("kind: file_exists\npaths: \"{path}/x\"\nbogusopt: true\n")
+            alint_core::yaml::from_str("kind: file_exists\npaths: \"{path}/x\"\nbogusopt: true\n")
                 .unwrap();
         let r = rule("src/*", vec![bad_opt]);
         let err = r.validate_nested(&reg).unwrap_err().to_string();
@@ -1303,15 +1432,18 @@ mod tests {
 
     #[test]
     fn runtime_nested_failures_are_structural_and_ordered() {
-        let build_failure: NestedRuleSpec = yaml_serde::from_str(
-            "kind: filename_regex\npaths: \"{path}/**\"\npattern: \"{basename}\"\n",
+        // `{ext}` validates with placeholder `_ext_`, then renders empty on
+        // extensionless directory `src/(` so `pair::build` rejects the empty
+        // `partner:` at runtime (`NestedRuleBuild`).
+        let build_failure: NestedRuleSpec = alint_core::yaml::from_str(
+            "kind: pair\nprimary: \"{path}/*.rs\"\npartner: \"{ext}\"\n",
         )
         .unwrap();
-        let condition_failure: NestedRuleSpec = yaml_serde::from_str(
+        let condition_failure: NestedRuleSpec = alint_core::yaml::from_str(
             "kind: file_exists\npaths: \"{path}/README.md\"\nwhen: '1 < \"x\"'\n",
         )
         .unwrap();
-        let evaluation_failure: NestedRuleSpec = yaml_serde::from_str(
+        let evaluation_failure: NestedRuleSpec = alint_core::yaml::from_str(
             "kind: git_blame_age\npaths: \"{path}/**/*.rs\"\npattern: TODO\nmax_age_days: 1\n",
         )
         .unwrap();
@@ -1331,18 +1463,11 @@ mod tests {
         let analysis_time = alint_core::AnalysisTimeResolution::Unavailable(
             alint_core::AnalysisTimeUnavailable::HeadUnavailable,
         );
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: Some(&registry),
-            facts: Some(&facts),
-            vars: Some(&vars),
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: Some(&analysis_time),
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx)
+            .with_registry(Some(&registry))
+            .with_facts(Some(&facts))
+            .with_vars(Some(&vars))
+            .with_analysis_time(Some(&analysis_time));
         let raw = rule.evaluate(&ctx).unwrap();
         let result = alint_core::RuleResult::new("t".into(), Level::Warning, None, raw, false);
         assert!(result.violations.is_empty(), "{result:?}");
@@ -1397,9 +1522,10 @@ mod tests {
         // "{path}"` unescaped, compiled as a character class matching `app/s`:
         // `app/[slug]` (no .tsx) was never checked (false negative) and `app/s`
         // was checked twice. Only `paths:` was escaped.
-        let nested: NestedRuleSpec =
-            yaml_serde::from_str("kind: dir_contains\nselect: \"{path}\"\nrequire: [\"*.tsx\"]\n")
-                .unwrap();
+        let nested: NestedRuleSpec = alint_core::yaml::from_str(
+            "kind: dir_contains\nselect: \"{path}\"\nrequire: [\"*.tsx\"]\n",
+        )
+        .unwrap();
         let files = [
             ("app", true),
             ("app/[slug]", true),
@@ -1422,6 +1548,37 @@ mod tests {
             v[0].message.contains("app/[slug]/*.tsx") && !v[0].message.contains("[[]"),
             "{}",
             v[0].message
+        );
+    }
+
+    #[test]
+    fn nested_specs_take_their_parents_sensitive_require() {
+        let require = || {
+            vec![
+                alint_core::yaml::from_str::<NestedRuleSpec>(
+                    "kind: file_exists\npaths: \"{path}/x\"\n",
+                )
+                .unwrap(),
+            ]
+        };
+        let parent = |extra: &str| {
+            crate::test_support::spec_yaml(&format!(
+                "id: t\nkind: for_each_dir\nlevel: error\n{extra}"
+            ))
+        };
+        let plain = compile_nested_require(&parent(""), require()).unwrap();
+        assert!(!plain[0].sensitive_configuration);
+        let sensitive = compile_nested_require(&parent("sensitive: true\n"), require()).unwrap();
+        assert!(sensitive[0].sensitive_configuration);
+        // A `require:` read from the environment, and only that field.
+        let mut environment = parent("");
+        environment.sensitive_fields.insert("message".to_string());
+        assert!(
+            !compile_nested_require(&environment, require()).unwrap()[0].sensitive_configuration
+        );
+        environment.sensitive_fields.insert("require".to_string());
+        assert!(
+            compile_nested_require(&environment, require()).unwrap()[0].sensitive_configuration
         );
     }
 
@@ -1460,7 +1617,7 @@ scope_filter:
         std::fs::create_dir(tmp.path().join("pkg-b")).unwrap();
         std::fs::write(tmp.path().join("pkg-a/marker"), b"ok").unwrap();
         let spec: std::sync::Arc<RuleSpec> = std::sync::Arc::new(
-            yaml_serde::from_str(
+            alint_core::yaml::from_str(
                 r#"
 id: nested
 kind: for_each_dir
@@ -1481,7 +1638,7 @@ require:
         );
 
         let failing_index =
-            alint_core::walk(tmp.path(), &alint_core::WalkOptions::default()).unwrap();
+            alint_core::walk(tmp.path(), &crate::test_support::walk_options()).unwrap();
         let failing = engine
             .trace_rule_with_options(
                 "nested",
@@ -1509,7 +1666,7 @@ require:
 
         std::fs::write(tmp.path().join("pkg-b/marker"), b"ok").unwrap();
         let passing_index =
-            alint_core::walk(tmp.path(), &alint_core::WalkOptions::default()).unwrap();
+            alint_core::walk(tmp.path(), &crate::test_support::walk_options()).unwrap();
         let passing = engine
             .trace_rule("nested", tmp.path(), &passing_index)
             .unwrap();
@@ -1538,7 +1695,7 @@ require:
         std::fs::create_dir(tmp.path().join("pkg")).unwrap();
         std::fs::write(tmp.path().join("pkg/data.json"), br#"{"ok":true}"#).unwrap();
         let spec: std::sync::Arc<RuleSpec> = std::sync::Arc::new(
-            yaml_serde::from_str(
+            alint_core::yaml::from_str(
                 r#"
 id: nested-structured
 kind: for_each_dir
@@ -1559,7 +1716,7 @@ require:
             vec![alint_core::RuleEntry::new(built).with_spec(spec)],
             registry,
         );
-        let index = alint_core::walk(tmp.path(), &alint_core::WalkOptions::default()).unwrap();
+        let index = alint_core::walk(tmp.path(), &crate::test_support::walk_options()).unwrap();
 
         let trace = engine
             .trace_rule("nested-structured", tmp.path(), &index)
@@ -1581,7 +1738,7 @@ require:
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("pkg")).unwrap();
         let spec: std::sync::Arc<RuleSpec> = std::sync::Arc::new(
-            yaml_serde::from_str(
+            alint_core::yaml::from_str(
                 r#"
 id: nested
 kind: for_each_dir
@@ -1601,7 +1758,7 @@ require:
             vec![alint_core::RuleEntry::new(built).with_spec(spec)],
             registry,
         );
-        let index = alint_core::walk(tmp.path(), &alint_core::WalkOptions::default()).unwrap();
+        let index = alint_core::walk(tmp.path(), &crate::test_support::walk_options()).unwrap();
 
         let trace = engine.trace_rule("nested", tmp.path(), &index).unwrap();
         assert_eq!(trace.outcome, alint_core::TraceStatus::AnalysisFailure);
@@ -1614,5 +1771,203 @@ require:
         assert_eq!(nested.counts.failed_children, 0);
         assert_eq!(nested.counts.analysis_failures, 1);
         assert_eq!(nested.reason, alint_core::TraceReason::NestedFailed);
+    }
+
+    #[test]
+    fn nested_options_escape_metacharacters_across_when_iter_regex_jsonpath_and_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 1. Regex metacharacters in directory name: `pkg.a+(1)` must match
+        //    only literal `pkg.a+(1)`, not `pkgXaa1`.
+        let regex_dir = tmp.path().join("re/pkg.a+(1)");
+        std::fs::create_dir_all(&regex_dir).unwrap();
+        std::fs::write(regex_dir.join("bad.txt"), "pkgXaa1\n").unwrap();
+        std::fs::write(regex_dir.join("good.txt"), "pkg.a+(1)\n").unwrap();
+
+        // 2. JSONPath metacharacters in directory name: `a.b[0]` must query
+        //    literal key `"a.b[0]"` rather than nested `a -> b -> [0]`.
+        let jp_dir = tmp.path().join("jp/a.b[0]");
+        std::fs::create_dir_all(&jp_dir).unwrap();
+        std::fs::write(
+            jp_dir.join("data.json"),
+            r#"{"a.b[0]": "ok", "a": {"b": ["wrong"]}}"#,
+        )
+        .unwrap();
+
+        // 3. `registry_paths_resolve.base: "{path}"` with directories literally
+        //    named `lint_root` and `registry_dir`: entries must resolve under
+        //    those subdirectories, NOT the repo root or manifest directory.
+        std::fs::create_dir_all(tmp.path().join("lint_root")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("registry_dir")).unwrap();
+        std::fs::write(tmp.path().join("lint_root/inside.txt"), "hi\n").unwrap();
+        std::fs::write(tmp.path().join("registry_dir/inside.txt"), "hi\n").unwrap();
+        std::fs::write(
+            tmp.path().join("lint_root/manifest.json"),
+            r#"{"files": ["inside.txt"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("registry_dir/manifest.json"),
+            r#"{"files": ["inside.txt"]}"#,
+        )
+        .unwrap();
+
+        // 4. Inner `for_each_dir` `when_iter:` with `iter.has_file("{basename}.ok")`
+        //    and glob metacharacters `a[0]` (must NOT match `a0.ok`).
+        let wi_dir = tmp.path().join("wi/a[0]/sub");
+        std::fs::create_dir_all(&wi_dir).unwrap();
+        std::fs::write(wi_dir.join("a0.ok"), "").unwrap();
+
+        let index = alint_core::walk(tmp.path(), &crate::test_support::walk_options()).unwrap();
+        let registry = crate::builtin_registry();
+
+        let facts = alint_core::FactValues::new();
+        let vars = std::collections::HashMap::new();
+        let ctx = Context::new(tmp.path(), &index)
+            .with_registry(Some(&registry))
+            .with_facts(Some(&facts))
+            .with_vars(Some(&vars));
+
+        // Regex test: bad.txt fails (no literal `pkg.a+(1)`), good.txt passes.
+        let regex_spec: RuleSpec = alint_core::yaml::from_str(
+            r#"
+id: nested-regex
+kind: for_each_dir
+level: error
+select: "re/*"
+require:
+  - kind: file_content_matches
+    paths: "{path}/*.txt"
+    pattern: "{basename}"
+"#,
+        )
+        .unwrap();
+        let regex_rule = registry.build(&regex_spec).unwrap();
+        let regex_v = regex_rule.evaluate(&ctx).unwrap();
+        assert_eq!(
+            regex_v.len(),
+            1,
+            "expected only bad.txt to fail: {regex_v:?}"
+        );
+        assert!(
+            regex_v[0].path.as_deref() == Some(Path::new("re/pkg.a+(1)/bad.txt")),
+            "{regex_v:?}"
+        );
+
+        // JSONPath test: dot-member `$.{basename}` and bracket `$['{basename}']`
+        // both resolve literal key `"a.b[0]"` == `"ok"`.
+        let jp_spec: RuleSpec = alint_core::yaml::from_str(
+            r#"
+id: nested-jsonpath
+kind: for_each_dir
+level: error
+select: "jp/*"
+require:
+  - kind: json_path_equals
+    paths: "{path}/data.json"
+    path: "$.{basename}"
+    equals: "ok"
+  - kind: json_path_equals
+    paths: "{path}/data.json"
+    path: "$['{basename}']"
+    equals: "ok"
+"#,
+        )
+        .unwrap();
+        let jp_rule = registry.build(&jp_spec).unwrap();
+        let jp_v = jp_rule.evaluate(&ctx).unwrap();
+        assert!(
+            jp_v.is_empty(),
+            "expected literal JSONPath lookup to pass: {jp_v:?}"
+        );
+
+        // `registry_paths_resolve.base: "{path}"` with `lint_root` and `registry_dir`.
+        let base_spec: RuleSpec = alint_core::yaml::from_str(
+            r#"
+id: nested-base
+kind: for_each_dir
+level: error
+select: ["lint_root", "registry_dir"]
+require:
+  - kind: registry_paths_resolve
+    source: "{path}/manifest.json"
+    extract: { json: "$.files[*]" }
+    base: "{path}"
+"#,
+        )
+        .unwrap();
+        let base_rule = registry.build(&base_spec).unwrap();
+        let base_v = base_rule.evaluate(&ctx).unwrap();
+        assert!(
+            base_v.is_empty(),
+            "expected lint_root/registry_dir base to resolve inside subdirs: {base_v:?}"
+        );
+
+        // Inner `when_iter:` with `iter.has_file("{basename}.ok")`: `a0.ok` must
+        // NOT satisfy `iter.has_file("a[0].ok")`, so the nested `file_exists` is skipped.
+        let wi_spec: RuleSpec = alint_core::yaml::from_str(
+            r#"
+id: nested-when-iter
+kind: for_each_dir
+level: error
+select: "wi/*"
+require:
+  - kind: for_each_dir
+    select: "{path}/*"
+    when_iter: 'iter.has_file("{basename}.ok")'
+    require:
+      - kind: file_exists
+        paths: "{path}/MUST_NOT_RUN"
+"#,
+        )
+        .unwrap();
+        let wi_rule = registry.build(&wi_spec).unwrap();
+        let wi_v = wi_rule.evaluate(&ctx).unwrap();
+        assert!(
+            wi_v.is_empty(),
+            "a0.ok must not match escaped iter.has_file(\"a[[]0[]].ok\"): {wi_v:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_when_iter_escapes_double_quote_in_directory_name_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A directory literally named `x" or true or "` must NOT break out of
+        // the outer string literal in an inner `when_iter:` expression.
+        let evil = tmp.path().join("wi/x\" or true or \"/sub");
+        std::fs::create_dir_all(&evil).unwrap();
+        let index = alint_core::walk(tmp.path(), &crate::test_support::walk_options()).unwrap();
+        let registry = crate::builtin_registry();
+        let spec: RuleSpec = alint_core::yaml::from_str(
+            r#"
+id: nested-when-iter-quote
+kind: for_each_dir
+level: error
+select: "wi/*"
+require:
+  - kind: for_each_dir
+    select: "{path}/*"
+    when_iter: 'iter.basename == "{basename}"'
+    require:
+      - kind: file_exists
+        paths: "{path}/MUST_NOT_RUN"
+"#,
+        )
+        .unwrap();
+        let facts = alint_core::FactValues::new();
+        let vars = std::collections::HashMap::new();
+        let rule = registry.build(&spec).unwrap();
+        let violations = rule
+            .evaluate(
+                &Context::new(tmp.path(), &index)
+                    .with_registry(Some(&registry))
+                    .with_facts(Some(&facts))
+                    .with_vars(Some(&vars)),
+            )
+            .unwrap();
+        assert!(
+            violations.is_empty(),
+            "quote in dir name must not inject `or true` into when_iter: {violations:?}"
+        );
     }
 }

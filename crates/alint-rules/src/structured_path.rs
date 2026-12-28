@@ -86,11 +86,18 @@ fn extract_literal_paths(spec: &PathsSpec) -> Option<Vec<PathBuf>> {
     };
     // `literal_glob_path` resolves escapes (a rendered `a\\b` names the
     // directory `a\b`); a raw metacharacter scan looked such a path up verbatim
-    // and silently found nothing.
-    patterns
-        .iter()
-        .map(|p| alint_core::template::literal_glob_path(p).map(PathBuf::from))
-        .collect()
+    // and silently found nothing. Deduplicate while preserving order so
+    // `paths: ["a.json", "a.json"]` visits each file once in rule-major
+    // `evaluate` (matching file-major `evaluate_file`).
+    let mut out = Vec::with_capacity(patterns.len());
+    let mut seen = std::collections::HashSet::with_capacity(patterns.len());
+    for p in patterns {
+        let path = PathBuf::from(alint_core::template::literal_glob_path(p)?);
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    Some(out)
 }
 
 /// Comparison op - keeps the rule builders thin.
@@ -116,7 +123,7 @@ pub enum Op {
 // Options — deserialized from the rule spec's `extra` map.
 // ---------------------------------------------------------------
 
-/// Options shared by every `*_path_equals` rule kind.
+/// Options shared by non-JSON `*_path_equals` rule kinds.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EqualsOptions {
@@ -132,7 +139,27 @@ struct EqualsOptions {
     if_present: bool,
 }
 
-/// Options shared by every `*_path_matches` rule kind.
+/// Options for `json_path_equals` (adds strict RFC 8259 JSON parsing).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JsonEqualsOptions {
+    /// `JSONPath` expression rooted at `$`. Supports dot-access (`$.foo.bar`),
+    /// array index (`$.deps[0]`), wildcards (`$.deps[*]`), filters, and every
+    /// other RFC 9535 construct.
+    path: String,
+    /// Expected value. Any JSON type (string, number, boolean, null, array, object).
+    equals: Value,
+    /// When true, a query returning zero matches is silently OK - only real
+    /// matches that fail the op produce violations.
+    #[serde(default)]
+    if_present: bool,
+    /// When true, enforce strict RFC 8259 JSON parsing (rejecting comments,
+    /// trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).
+    #[serde(default)]
+    strict: bool,
+}
+
+/// Options shared by non-JSON `*_path_matches` rule kinds.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MatchesOptions {
@@ -146,7 +173,25 @@ struct MatchesOptions {
     if_present: bool,
 }
 
-/// schemars-derived options schema for the eight `*_path_equals` kinds; composed
+/// Options for `json_path_matches` (adds strict RFC 8259 JSON parsing).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JsonMatchesOptions {
+    /// `JSONPath` expression rooted at `$`.
+    path: String,
+    /// Rust-regex pattern to match against the value at `path`.
+    matches: String,
+    /// When true, a query returning zero matches is silently OK - only real
+    /// matches that fail the op produce violations.
+    #[serde(default)]
+    if_present: bool,
+    /// When true, enforce strict RFC 8259 JSON parsing (rejecting comments,
+    /// trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).
+    #[serde(default)]
+    strict: bool,
+}
+
+/// schemars-derived options schema for the non-JSON `*_path_equals` kinds; composed
 /// into their `$defs` branches by `xtask gen-schema`. See
 /// [`crate::rule_option_schemas`].
 #[must_use]
@@ -155,14 +200,28 @@ pub fn equals_options_schema() -> serde_json::Value {
         .expect("EqualsOptions JSON schema serializes")
 }
 
-/// schemars-derived options schema for the eight `*_path_matches` kinds.
+/// schemars-derived options schema for `json_path_equals`.
+#[must_use]
+pub fn json_equals_options_schema() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(JsonEqualsOptions))
+        .expect("JsonEqualsOptions JSON schema serializes")
+}
+
+/// schemars-derived options schema for the non-JSON `*_path_matches` kinds.
 #[must_use]
 pub fn matches_options_schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(MatchesOptions))
         .expect("MatchesOptions JSON schema serializes")
 }
 
-/// Options for the `*_path_absent` kinds. Existence-only: there is no value to
+/// schemars-derived options schema for `json_path_matches`.
+#[must_use]
+pub fn json_matches_options_schema() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(JsonMatchesOptions))
+        .expect("JsonMatchesOptions JSON schema serializes")
+}
+
+/// Options for the non-JSON `*_path_absent` kinds. Existence-only: there is no value to
 /// compare and no `if_present` (the rule *is* a presence check).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -172,11 +231,31 @@ struct AbsentOptions {
     path: String,
 }
 
-/// schemars-derived options schema for the `*_path_absent` kinds.
+/// Options for `json_path_absent` (adds strict RFC 8259 JSON parsing).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JsonAbsentOptions {
+    /// `JSONPath` expression rooted at `$`. The rule fires one violation per
+    /// file if the query matches any node (the path must be absent).
+    path: String,
+    /// When true, enforce strict RFC 8259 JSON parsing (rejecting comments,
+    /// trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).
+    #[serde(default)]
+    strict: bool,
+}
+
+/// schemars-derived options schema for the non-JSON `*_path_absent` kinds.
 #[must_use]
 pub fn absent_options_schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(AbsentOptions))
         .expect("AbsentOptions JSON schema serializes")
+}
+
+/// schemars-derived options schema for `json_path_absent`.
+#[must_use]
+pub fn json_absent_options_schema() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(JsonAbsentOptions))
+        .expect("JsonAbsentOptions JSON schema serializes")
 }
 
 // ---------------------------------------------------------------
@@ -203,6 +282,9 @@ pub struct StructuredPathRule {
     /// the fast path this is the dominant 1M-scale bottleneck.
     literal_paths: Option<Vec<PathBuf>>,
     format: Format,
+    /// When `true` (only valid for `Format::Json`), enforce strict RFC 8259
+    /// JSON parsing (ADR-0050 D7).
+    strict: bool,
     path_expr: JsonPath,
     path_src: String,
     op: Op,
@@ -260,7 +342,7 @@ impl Rule for StructuredPathRule {
             }
             return;
         }
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if self.scope.matches(&entry.path, ctx.index) {
                 visit(&entry.path);
             }
@@ -302,7 +384,7 @@ impl Rule for StructuredPathRule {
                 violations.extend(self.evaluate_file(ctx, literal, &bytes)?);
             }
         } else {
-            for entry in ctx.index.files() {
+            for entry in self.scope.candidate_files(ctx.index) {
                 if !self.scope.matches(&entry.path, ctx.index) {
                     continue;
                 }
@@ -353,48 +435,35 @@ impl PerFileRule for StructuredPathRule {
 }
 
 impl StructuredPathRule {
-    fn evaluate_file_inner<const TRACE: bool>(
+    fn parse_file_document<const TRACE: bool>(
         &self,
         ctx: &Context<'_>,
         path: &Path,
         bytes: &[u8],
-    ) -> Vec<Violation> {
-        // A NUL-bearing / genuinely-binary file caught by a broad glob is skipped
-        // (no violation), matching the hygiene fixers' invariant and keeping `check`
-        // and `fix` in agreement -- otherwise a PERMISSIVE-format rule (`.properties`
-        // / YAML) flags a fixable "value mismatch" on binary junk that `set_value`
-        // then cannot resolve, so the fix loops to a false exit-2 (audit M2).
-        // `looks_binary` triggers on NUL bytes, NOT high bytes, so a legitimate
-        // Latin-1 `.properties` (below) is unaffected.
-        if looks_binary(bytes) {
-            return Vec::new();
-        }
-        let sensitive = self.format.redacts_by_default();
-        let redact = |finding: &mut Violation, category: &str, evidence: &[String]| {
-            if sensitive {
-                let locator = format!(
-                    "{}\0{}\0{}\0{category}",
-                    self.format.label(),
-                    path.display(),
-                    self.path_src
-                );
-                finding.redact_evidence(&self.id, &locator, evidence.iter().map(String::as_str));
-            }
+        strict_json: bool,
+        sensitive: bool,
+    ) -> std::result::Result<alint_core::SharedValue, Vec<Violation>> {
+        let text = if strict_json {
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                if TRACE {
+                    ctx.record_trace_extraction(alint_core::TraceExtractionObservation {
+                        inputs: 1,
+                        parse_failures: 1,
+                        ..alint_core::TraceExtractionObservation::default()
+                    });
+                }
+                return Err(vec![
+                    Violation::new("not a valid JSON document: input is not valid UTF-8")
+                        .with_path(std::sync::Arc::<Path>::from(path))
+                        .as_analysis_failure(AnalysisFailureKind::ResourceParse),
+                ]);
+            };
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            String::from_utf8_lossy(bytes)
         };
-        // Lossy-decode (like `json_schema_passes` / `cross_file`) rather than a
-        // strict `from_utf8` + silent skip: a non-UTF-8 file -- e.g. a Latin-1
-        // `.properties`, the format's historical default -- must be ANALYZED, not
-        // silently ignored. Invalid bytes become U+FFFD. For the STRICT formats
-        // (JSON / TOML / XML / HCL / INI / dotenv) a truncated-but-textual file
-        // caught by a broad glob then surfaces one parse analysis failure rather
-        // than hiding. The two PERMISSIVE formats do NOT: `.properties` maps almost any
-        // bytes to valueless keys and YAML reads bare bytes as a scalar string, so a
-        // mis-globbed textual file there yields a junk tree (the query just finds no
-        // match), not a parse error -- keep the glob narrow for those formats.
-        let text = String::from_utf8_lossy(bytes);
-        let root_value = match self.format.parse(&text) {
-            Ok(v) => v,
-            Err(err) => {
+        ctx.parse_structured_strict(path, self.format, &text, self.strict)
+            .map_err(|err| {
                 if TRACE {
                     ctx.record_trace_extraction(alint_core::TraceExtractionObservation {
                         inputs: 1,
@@ -411,9 +480,44 @@ impl StructuredPathRule {
                 if sensitive {
                     finding.redact_message(&self.id);
                 }
-                return vec![finding];
+                vec![finding]
+            })
+    }
+
+    fn evaluate_file_inner<const TRACE: bool>(
+        &self,
+        ctx: &Context<'_>,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Vec<Violation> {
+        // A NUL-bearing / genuinely-binary file caught by a broad glob is skipped
+        // (no violation), matching the hygiene fixers' invariant and keeping `check`
+        // and `fix` in agreement -- otherwise a PERMISSIVE-format rule (`.properties`
+        // / YAML) flags a fixable "value mismatch" on binary junk that `set_value`
+        // then cannot resolve, so the fix loops to a false exit-2 (audit M2).
+        // `looks_binary` triggers on NUL bytes, NOT high bytes, so a legitimate
+        // Latin-1 `.properties` (below) is unaffected.
+        let strict_json = self.strict && self.format == Format::Json;
+        if !strict_json && looks_binary(bytes) {
+            return Vec::new();
+        }
+        let sensitive = self.format.redacts_by_default();
+        let redact = |finding: &mut Violation, category: &str, evidence: &[String]| {
+            if sensitive {
+                let locator = format!(
+                    "{}\0{}\0{}\0{category}",
+                    self.format.label(),
+                    crate::slash(path),
+                    self.path_src
+                );
+                finding.redact_evidence(&self.id, &locator, evidence.iter().map(String::as_str));
             }
         };
+        let root_value =
+            match self.parse_file_document::<TRACE>(ctx, path, bytes, strict_json, sensitive) {
+                Ok(v) => v,
+                Err(violations) => return violations,
+            };
         let matches = self.path_expr.query(&root_value);
         if TRACE {
             let cardinality_mismatch = if matches!(self.op, Op::Absent) {
@@ -1258,25 +1362,36 @@ fn build_absent(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Box
     let paths = spec.paths.as_ref().ok_or_else(|| {
         Error::rule_config(&spec.id, format!("{kind_label} requires a `paths` field"))
     })?;
-    let opts: AbsentOptions = spec
-        .deserialize_options()
-        .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
-    let path_expr = JsonPath::parse(&opts.path).map_err(|e| {
+    let (path, strict) = if format == Format::Json {
+        let opts: JsonAbsentOptions = spec
+            .deserialize_options()
+            .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
+        (opts.path, opts.strict)
+    } else {
+        let opts: AbsentOptions = spec
+            .deserialize_options()
+            .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
+        (opts.path, false)
+    };
+    let path_expr = JsonPath::parse(&path).map_err(|e| {
         Error::rule_config(
             &spec.id,
-            alint_core::jsonpath_diagnostics::format_parse_error(&opts.path, e),
+            alint_core::jsonpath_diagnostics::format_parse_error(&path, e),
         )
     })?;
     // Only `remove_value` is compatible with a `*_path_absent` kind (it deletes
     // the matched node the rule requires to be absent). Any other op is a config
     // error rather than a silently-ignored `fix:`. Unsafe by default.
     let fixer = match &spec.fix {
-        Some(FixSpec::RemoveValue { remove_value }) => Some(StructuredFixer::remove(
-            format,
-            path_expr.clone(),
-            opts.path.clone(),
-            remove_value.applicability.unwrap_or(Applicability::Unsafe),
-        )),
+        Some(FixSpec::RemoveValue { remove_value }) => Some(
+            StructuredFixer::remove(
+                format,
+                path_expr.clone(),
+                path.clone(),
+                remove_value.applicability.unwrap_or(Applicability::Unsafe),
+            )
+            .with_strict(strict),
+        ),
         Some(other) => {
             return Err(Error::rule_config(
                 &spec.id,
@@ -1296,8 +1411,9 @@ fn build_absent(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Box
         scope: Scope::from_spec(spec)?,
         literal_paths: extract_literal_paths(paths),
         format,
+        strict,
         path_expr,
-        path_src: opts.path,
+        path_src: path,
         op: Op::Absent,
         if_present: false,
         fixer,
@@ -1308,13 +1424,21 @@ fn build_equals(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Box
     let paths = spec.paths.as_ref().ok_or_else(|| {
         Error::rule_config(&spec.id, format!("{kind_label} requires a `paths` field"))
     })?;
-    let opts: EqualsOptions = spec
-        .deserialize_options()
-        .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
-    let path_expr = JsonPath::parse(&opts.path).map_err(|e| {
+    let (path, equals, if_present, strict) = if format == Format::Json {
+        let opts: JsonEqualsOptions = spec
+            .deserialize_options()
+            .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
+        (opts.path, opts.equals, opts.if_present, opts.strict)
+    } else {
+        let opts: EqualsOptions = spec
+            .deserialize_options()
+            .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
+        (opts.path, opts.equals, opts.if_present, false)
+    };
+    let path_expr = JsonPath::parse(&path).map_err(|e| {
         Error::rule_config(
             &spec.id,
-            alint_core::jsonpath_diagnostics::format_parse_error(&opts.path, e),
+            alint_core::jsonpath_diagnostics::format_parse_error(&path, e),
         )
     })?;
     // Only `set_value` is compatible with a `*_path_equals` kind (it overwrites
@@ -1322,13 +1446,16 @@ fn build_equals(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Box
     // fixer only emits at tier for a scalar replacing an existing scalar
     // (`StructuredFixer::collect_edits`); anything else declines.
     let fixer = match &spec.fix {
-        Some(FixSpec::SetValue { set_value }) => Some(StructuredFixer::set(
-            format,
-            path_expr.clone(),
-            opts.path.clone(),
-            opts.equals.clone(),
-            set_value.applicability.unwrap_or(Applicability::Safe),
-        )),
+        Some(FixSpec::SetValue { set_value }) => Some(
+            StructuredFixer::set(
+                format,
+                path_expr.clone(),
+                path.clone(),
+                equals.clone(),
+                set_value.applicability.unwrap_or(Applicability::Safe),
+            )
+            .with_strict(strict),
+        ),
         Some(other) => {
             return Err(Error::rule_config(
                 &spec.id,
@@ -1348,10 +1475,11 @@ fn build_equals(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Box
         scope: Scope::from_spec(spec)?,
         literal_paths: extract_literal_paths(paths),
         format,
+        strict,
         path_expr,
-        path_src: opts.path,
-        op: Op::Equals(opts.equals),
-        if_present: opts.if_present,
+        path_src: path,
+        op: Op::Equals(equals),
+        if_present,
         fixer,
     }))
 }
@@ -1360,18 +1488,25 @@ fn build_matches(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Bo
     let paths = spec.paths.as_ref().ok_or_else(|| {
         Error::rule_config(&spec.id, format!("{kind_label} requires a `paths` field"))
     })?;
-    let opts: MatchesOptions = spec
-        .deserialize_options()
-        .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
-    let path_expr = JsonPath::parse(&opts.path).map_err(|e| {
+    let (path, matches, if_present, strict) = if format == Format::Json {
+        let opts: JsonMatchesOptions = spec
+            .deserialize_options()
+            .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
+        (opts.path, opts.matches, opts.if_present, opts.strict)
+    } else {
+        let opts: MatchesOptions = spec
+            .deserialize_options()
+            .map_err(|e| Error::rule_config(&spec.id, format!("invalid options: {e}")))?;
+        (opts.path, opts.matches, opts.if_present, false)
+    };
+    let path_expr = JsonPath::parse(&path).map_err(|e| {
         Error::rule_config(
             &spec.id,
-            alint_core::jsonpath_diagnostics::format_parse_error(&opts.path, e),
+            alint_core::jsonpath_diagnostics::format_parse_error(&path, e),
         )
     })?;
-    let re = Regex::new(&opts.matches).map_err(|e| {
-        Error::rule_config(&spec.id, format!("invalid regex {:?}: {e}", opts.matches))
-    })?;
+    let re = Regex::new(&matches)
+        .map_err(|e| Error::rule_config(&spec.id, format!("invalid regex {matches:?}: {e}")))?;
     // `*_path_matches` accepts ONLY the `replace` op: the value at `path` is
     // rewritten (by the fix's OWN `pattern:` -> `replacement:`) so it satisfies the
     // rule's `matches:` -- which stays the check + re-verify target. Any other op is
@@ -1394,15 +1529,18 @@ fn build_matches(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Bo
                     format!("invalid fix.replace.pattern {pattern:?}: {e}"),
                 )
             })?;
-            Some(StructuredFixer::replace(
-                format,
-                path_expr.clone(),
-                opts.path.clone(),
-                search,
-                replace.replacement.clone(),
-                opts.matches.clone(),
-                replace.applicability.unwrap_or(Applicability::Unsafe),
-            ))
+            Some(
+                StructuredFixer::replace(
+                    format,
+                    path_expr.clone(),
+                    path.clone(),
+                    search,
+                    replace.replacement.clone(),
+                    matches.clone(),
+                    replace.applicability.unwrap_or(Applicability::Unsafe),
+                )
+                .with_strict(strict),
+            )
         }
         Some(other) => {
             return Err(Error::rule_config(
@@ -1423,10 +1561,11 @@ fn build_matches(spec: &RuleSpec, format: Format, kind_label: &str) -> Result<Bo
         scope: Scope::from_spec(spec)?,
         literal_paths: extract_literal_paths(paths),
         format,
+        strict,
         path_expr,
-        path_src: opts.path,
+        path_src: path,
         op: Op::Matches(re),
-        if_present: opts.if_present,
+        if_present,
         fixer,
     }))
 }

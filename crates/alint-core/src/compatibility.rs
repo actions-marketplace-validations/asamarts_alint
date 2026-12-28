@@ -88,6 +88,7 @@ impl<'de> Deserialize<'de> for StableVersion {
         D: Deserializer<'de>,
     {
         let input = String::deserialize(deserializer)?;
+        // No field name here: the parser prefixes the path of the field.
         input.parse().map_err(serde::de::Error::custom)
     }
 }
@@ -243,7 +244,7 @@ mod tests {
 
     #[test]
     fn requirements_are_closed_and_string_only() {
-        let parsed: ConfigRequirements = yaml_serde::from_str("alint: \"0.19.0\"").unwrap();
+        let parsed: ConfigRequirements = crate::yaml::from_str("alint: \"0.19.0\"").unwrap();
         assert_eq!(parsed.alint, StableVersion::new(0, 19, 0));
         for invalid in [
             "{}",
@@ -254,7 +255,7 @@ mod tests {
             "alint: \"0.19.0\"\nalint: \"0.20.0\"",
         ] {
             assert!(
-                yaml_serde::from_str::<ConfigRequirements>(invalid).is_err(),
+                crate::yaml::from_str::<ConfigRequirements>(invalid).is_err(),
                 "{invalid:?} should fail"
             );
         }

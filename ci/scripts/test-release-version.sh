@@ -115,11 +115,98 @@ else
 fi
 
 git reset --hard -q HEAD
-cp "$REPO_ROOT/Cargo.toml" Cargo.toml
-cp "$REPO_ROOT/action.yml" action.yml
-cp "$REPO_ROOT/ci/scripts/bump-version.sh" ci/scripts/bump-version.sh
+overlay=(Cargo.toml action.yml ci/scripts/bump-version.sh ci/scripts/check-release-version.sh)
+for file in "${overlay[@]}"; do
+  cp "$REPO_ROOT/$file" "$file"
+done
+# Stage the overlay, so `git diff` below lists only what the bump edits, not an
+# uncommitted change to one of these files in the working tree under test.
+git add -- "${overlay[@]}"
+# Synthesize a v2 schema body change so this block exercises the changed-schema
+# path even when HEAD is already tagged with v$CUR (as in release.yml on a tag
+# push). Staging it keeps `git diff --name-only` below focused on bump-version's
+# own edits, and `git reset --hard` below restores HEAD for the unchanged test.
+python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("schemas/v2/config.json")
+data = json.loads(p.read_text(encoding="utf-8"))
+data["x-test-release-version-bump"] = True
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+git add -- schemas/v2/config.json
 PATH="$TMP_ROOT/fake-bin:$PATH" bash ci/scripts/bump-version.sh "$NEXT" >/dev/null
 expect_ok "bump-version updates workspace and Action together" "v$NEXT"
+
+zed_lock=$(awk -F'"' '/^name = "alint-zed"$/ { want = 1; next } want && /^version = / { print $2; exit }' \
+  editors/zed/Cargo.lock)
+if [[ "$zed_lock" == "$NEXT" ]]; then
+  echo "  ok: bump-version refreshes the Zed lockfile's alint-zed entry"
+  pass=$((pass + 1))
+else
+  echo "  FAIL: the Zed lockfile's alint-zed entry is ${zed_lock:-missing}, not $NEXT" >&2
+  fail=$((fail + 1))
+fi
+
+# Every file the bump edits must be in RELEASING.md's `git add` list, or the
+# release commit made by following it leaves that edit behind (the Zed lockfile
+# did, until 2026-11-04). Cargo is stubbed, so Cargo.lock and facts.json do not
+# change here; they are listed anyway.
+listed=$(awk '/^ *git add / { on = 1 }
+  on {
+    more = /\\$/
+    gsub(/\\/, "")
+    for (i = 1; i <= NF; i++) if ($i != "git" && $i != "add") print $i
+    if (!more) exit
+  }' "$REPO_ROOT/RELEASING.md" | LC_ALL=C sort -u)
+unlisted=$(git diff --name-only | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(printf '%s\n' "$listed"))
+if [[ -n "$listed" && -z "$unlisted" ]]; then
+  echo "  ok: RELEASING.md's git add list covers every file bump-version edits"
+  pass=$((pass + 1))
+else
+  echo "  FAIL: bump-version edits files RELEASING.md's git add list leaves out: ${unlisted:-<could not read the list>}" >&2
+  fail=$((fail + 1))
+fi
+
+# Verify bump-version rejects a v-prefixed argument instead of corrupting files.
+if PATH="$TMP_ROOT/fake-bin:$PATH" bash ci/scripts/bump-version.sh "v$NEXT_MINOR" >/dev/null 2>&1; then
+  echo "  FAIL: bump-version should reject v-prefixed version argument" >&2
+  fail=$((fail + 1))
+else
+  echo "  ok: bump-version rejects v-prefixed version argument"
+  pass=$((pass + 1))
+fi
+
+# Verify bump-version updates gen_schema_v2.rs, BOTH $id assertions in
+# gen_schema_v2_tests.rs (including example.invalid), and both docs modelines
+# when schemas/v2/config.json changed since the prior tag (#570).
+if grep -Fq "const RELEASE: &str = \"v$NEXT\";" xtask/src/gen_schema_v2.rs \
+  && grep -Fq "https://raw.githubusercontent.com/zeropier/alint/v$NEXT/schemas/v2/config.json" xtask/src/gen_schema_v2_tests.rs \
+  && grep -Fq "https://example.invalid/alint/v$NEXT/schemas/v2/config.json" xtask/src/gen_schema_v2_tests.rs \
+  && grep -Fq "https://raw.githubusercontent.com/zeropier/alint/v$NEXT/schemas/v2/config.json" docs/site/configuration/version-2.md \
+  && grep -Fq "https://raw.githubusercontent.com/zeropier/alint/v$NEXT/schemas/v2/config.json" docs/development/CONFIG-AUTHORING.md; then
+  echo "  ok: bump-version advances RELEASE, both gen_schema_v2_tests assertions, and docs modelines"
+  pass=$((pass + 1))
+else
+  echo "  FAIL: bump-version left stale v2 schema tag in gen_schema_v2(_tests).rs or docs modelines" >&2
+  fail=$((fail + 1))
+fi
+
+# Verify bump-version leaves v2 schema files untouched when schemas/v2/config.json
+# matches the previous v*.*.* tag (ignoring $id).
+git reset --hard -q HEAD
+cp "$REPO_ROOT/ci/scripts/bump-version.sh" ci/scripts/bump-version.sh
+git tag -f "v$CUR" HEAD >/dev/null
+git add ci/scripts/bump-version.sh
+BEFORE_REL=$(sed -nE 's/^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?const[[:space:]]+RELEASE:[[:space:]]*&str[[:space:]]*=[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)";/\3/p' xtask/src/gen_schema_v2.rs | head -n1)
+PATH="$TMP_ROOT/fake-bin:$PATH" bash ci/scripts/bump-version.sh "$NEXT" >/dev/null
+AFTER_REL=$(sed -nE 's/^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?const[[:space:]]+RELEASE:[[:space:]]*&str[[:space:]]*=[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)";/\3/p' xtask/src/gen_schema_v2.rs | head -n1)
+if [[ "$BEFORE_REL" == "$AFTER_REL" ]]; then
+  echo "  ok: bump-version leaves v2 schema RELEASE unchanged when schema body matches prior tag"
+  pass=$((pass + 1))
+else
+  echo "  FAIL: bump-version spuriously bumped RELEASE ($BEFORE_REL -> $AFTER_REL) on unchanged schema" >&2
+  fail=$((fail + 1))
+fi
 
 echo "[test-release-version] $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]

@@ -49,7 +49,7 @@ use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
 use alint_core::process::{RunOutcome, run_bounded};
-use alint_core::template::{PathTokens, render_path_argv};
+use alint_core::template::{PathTemplate, PathTokens};
 use alint_core::{
     AnalysisFailureKind, Applicability, Context, Error, FactValue, FixSpec, Fixer, Level, Result,
     Rule, RuleSpec, Scope, Violation,
@@ -91,7 +91,7 @@ pub struct CommandRule {
     policy_url: Option<String>,
     message: Option<String>,
     scope: Scope,
-    argv: Vec<String>,
+    argv: Vec<PathTemplate>,
     timeout: Duration,
     /// Optional `command` fix op: a user-supplied `run:` command. Spawning, so
     /// refused from any non-top-level source before this rule is ever built.
@@ -110,17 +110,17 @@ impl Rule for CommandRule {
     }
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
             let tokens = PathTokens::from_path(&entry.path);
-            // `render_path_argv` (not `render_path`): guards against a repo
-            // filename rendered from `{path}` masquerading as an option (L13).
+            // `render_argv` (not `render`): guards against a repo filename
+            // rendered from `{path}` masquerading as an option (L13).
             let rendered: Vec<String> = self
                 .argv
                 .iter()
-                .map(|s| render_path_argv(s, &tokens))
+                .map(|template| template.render_argv(&tokens).into_owned())
                 .collect();
             match run_one(
                 &rendered,
@@ -295,6 +295,12 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
             "command rule's `command:` argv must not be empty",
         ));
     }
+    if opts.timeout == Some(0) {
+        return Err(Error::rule_config(
+            &spec.id,
+            "command rule's `timeout` must be >= 1",
+        ));
+    }
     // The only supported fix op is `command`: a user-supplied `run:` argv. It is
     // spawning, so `alint_dsl::reject_spawning_fix_ops_in` already refused it from
     // any non-top-level source before this builder runs (a ruleset the user
@@ -306,6 +312,12 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
                 return Err(Error::rule_config(
                     &spec.id,
                     "command fix's `run:` argv must not be empty",
+                ));
+            }
+            if command.timeout == Some(0) {
+                return Err(Error::rule_config(
+                    &spec.id,
+                    "command fix's `timeout` must be >= 1",
                 ));
             }
             Some(CommandFixFixer::new(
@@ -331,7 +343,11 @@ pub fn build(spec: &RuleSpec) -> Result<Box<dyn Rule>> {
         policy_url: spec.policy_url.clone(),
         message: spec.message.clone(),
         scope: Scope::from_spec(spec)?,
-        argv: opts.command,
+        argv: opts
+            .command
+            .into_iter()
+            .map(|text| PathTemplate::new(text, spec))
+            .collect(),
         timeout,
         fixer,
     }))
@@ -368,25 +384,14 @@ mod tests {
             policy_url: None,
             message: None,
             scope: Scope::from_patterns(&[scope.to_string()]).unwrap(),
-            argv: argv.into_iter().map(String::from).collect(),
+            argv: argv.into_iter().map(PathTemplate::from).collect(),
             timeout,
             fixer: None,
         }
     }
 
     fn ctx<'a>(root: &'a Path, index: &'a FileIndex) -> Context<'a> {
-        Context {
-            root,
-            index,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        }
+        Context::new(root, index)
     }
 
     #[test]
@@ -594,7 +599,7 @@ level: error
 paths: "*.txt"
 command: []
 "#;
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).expect_err("empty argv must error");
         assert!(format!("{err}").contains("argv must not be empty"));
     }
@@ -607,7 +612,7 @@ kind: command
 level: error
 command: ["/bin/true"]
 "#;
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).expect_err("missing paths must error");
         assert!(format!("{err}").contains("requires a `paths` field"));
     }
@@ -624,7 +629,7 @@ command: ["/bin/true"]
 fix:
   file_remove: {}
 "#;
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).expect_err("an incompatible fix op must error");
         assert!(format!("{err}").contains("file_remove"), "{err}");
         assert!(
@@ -645,7 +650,7 @@ fix:
   command:
     run: ["eslint", "--fix", "{path}"]
 "#;
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let rule = build(&spec).expect("a command fix must build");
         assert!(rule.fixer().is_some(), "the command fix attaches a fixer");
     }
@@ -662,7 +667,7 @@ fix:
   command:
     run: []
 "#;
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let err = build(&spec).expect_err("an empty run argv must error");
         assert!(format!("{err}").contains("run"), "{err}");
     }
@@ -689,10 +694,22 @@ scope_filter:
   has_ancestor: marker.lock
 command: ["/bin/sh", "-c", "exit 1"]
 "#;
-        let spec: RuleSpec = yaml_serde::from_str(yaml).unwrap();
+        let spec: RuleSpec = alint_core::yaml::from_str(yaml).unwrap();
         let r = build(&spec).unwrap();
         let v = r.evaluate(&ctx(tmp.path(), &index)).unwrap();
         assert_eq!(v.len(), 1, "only in-scope file should fire: {v:?}");
         assert_eq!(v[0].path.as_deref(), Some(Path::new("pkg/a.txt")));
+    }
+
+    #[test]
+    fn build_rejects_zero_timeout_on_rule_and_fix() {
+        let rule_zero = "id: t\nkind: command\nlevel: error\npaths: \"*.sh\"\ncommand: [\"true\"]\ntimeout: 0\n";
+        let spec: RuleSpec = alint_core::yaml::from_str(rule_zero).unwrap();
+        assert!(build(&spec).is_err());
+
+        let fix_zero = "id: t\nkind: command\nlevel: error\npaths: \"*.sh\"\ncommand: [\"true\"]\n\
+                        fix:\n  command:\n    run: [\"true\"]\n    timeout: 0\n";
+        let spec: RuleSpec = alint_core::yaml::from_str(fix_zero).unwrap();
+        assert!(build(&spec).is_err());
     }
 }

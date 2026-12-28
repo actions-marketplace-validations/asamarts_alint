@@ -29,7 +29,6 @@
 
 use alint_output::Format;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn alint_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_alint"))
@@ -51,7 +50,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(alint_bin())
+    crate::hermetic::command(alint_bin())
         .args(args)
         .current_dir(dir)
         .output()
@@ -249,23 +248,40 @@ rules:
 // `explain --format json` and assert each renders valid JSON with its id and
 // kind round-tripping and categories present. A newly registered kind that
 // rendered blank, mis-reported its kind, or crashed `explain` fails here.
+/// The all-kinds fixtures: `all_kinds.yaml` holds a rule of each kind a
+/// version 1 config may use, `all_kinds_v2.yaml` one of each kind only
+/// version 2 may use (`constraint`), each with the fewest rules it needs.
+const ALL_KINDS_FIXTURES: [(&str, usize); 2] = [("all_kinds.yaml", 60), ("all_kinds_v2.yaml", 5)];
+
+/// A tempdir holding all-kinds `fixture` as its `.alint.yml`.
+fn all_kinds_dir(fixture: &str) -> tempfile::TempDir {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../alint-dsl/tests/fixtures")
+            .join(fixture),
+    )
+    .unwrap_or_else(|error| panic!("read {fixture}: {error}"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".alint.yml"), &text).unwrap();
+    dir
+}
+
 #[test]
 fn explain_covers_every_registered_kind() {
-    let fixture = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../alint-dsl/tests/fixtures/all_kinds.yaml"
-    ))
-    .expect("read all_kinds.yaml");
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".alint.yml"), &fixture).unwrap();
+    for (fixture, fewest) in ALL_KINDS_FIXTURES {
+        explain_covers_every_kind_of(fixture, fewest);
+    }
+}
 
+fn explain_covers_every_kind_of(fixture: &str, fewest: usize) {
+    let dir = all_kinds_dir(fixture);
     let list: serde_json::Value =
         serde_json::from_slice(&run(dir.path(), &["list", "--format", "json"]).stdout)
             .expect("list --format json must be JSON");
     let rules = list["rules"].as_array().expect("rules array");
     assert!(
-        rules.len() > 60,
-        "all_kinds fixture should exercise many kinds (got {})",
+        rules.len() > fewest,
+        "{fixture} should exercise many kinds (got {})",
         rules.len()
     );
 
@@ -284,7 +300,52 @@ fn explain_covers_every_registered_kind() {
             ev["categories"].as_array().is_some(),
             "explain dropped categories for {id}: {ev}"
         );
+        explain_shows_a_plan_only_for_relation_readers(id, kind, &ev);
     }
+}
+
+/// A rule that reads relations (`constraint`) shows its resolved plan: its
+/// assertion, every relation it reads with its source and fields, and its
+/// trigger; any other rule shows none, so its `explain` is unchanged.
+fn explain_shows_a_plan_only_for_relation_readers(id: &str, kind: &str, ev: &serde_json::Value) {
+    if kind != "constraint" {
+        assert!(ev.get("plan").is_none(), "{id} shows a plan: {ev}");
+        return;
+    }
+    let plan = &ev["plan"];
+    assert!(
+        plan["assertion"]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(plan["assertion"]["family"].as_str().unwrap())),
+        "explain {id} has no assertion: {plan}"
+    );
+    let relations = plan["relations"].as_array().expect("relations");
+    assert!(
+        !relations.is_empty(),
+        "explain {id} reads no relation: {plan}"
+    );
+    for relation in relations {
+        assert!(
+            relation["declared_in"].as_str().is_some()
+                && relation["fields"].as_array().is_some_and(|f| !f.is_empty())
+                && ["from", "union", "join"]
+                    .iter()
+                    .filter(|key| relation.get(**key).is_some())
+                    .count()
+                    == 1,
+            "explain {id} shows a relation without its source: {relation}"
+        );
+    }
+    assert!(
+        relations.iter().any(|relation| relation["roles"]
+            .as_array()
+            .is_some_and(|roles| roles.contains(&serde_json::json!("input")))),
+        "explain {id} marks no input: {plan}"
+    );
+    assert!(
+        plan["trigger"].as_array().is_some_and(|t| !t.is_empty()),
+        "explain {id} has no trigger: {plan}"
+    );
 }
 
 // ─── list human surfaces kind + fixable/conditional markers ────────
@@ -573,7 +634,7 @@ fn export_agents_md_keeps_scope_for_messageless_rule() {
 #[test]
 fn help_wraps_to_narrow_terminal_width() {
     let widest = |sub: &[&str]| -> (usize, String) {
-        let out = Command::new(alint_bin())
+        let out = crate::hermetic::command(alint_bin())
             .args(sub)
             .arg("--help")
             .env("COLUMNS", "40")
@@ -620,6 +681,29 @@ fn help_wraps_to_narrow_terminal_width() {
     }
 }
 
+/// `validate-config --help` names every key of the JSON envelope it
+/// promises, on success and on failure.
+#[test]
+fn validate_config_help_lists_every_envelope_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = String::from_utf8(run(dir.path(), &["validate-config", "--help"]).stdout).unwrap();
+    for config in [
+        "version: 1\nrules: []\n",
+        "version: 2\nselectors:\n  s: { paths: a }\nrules: []\n",
+        "version: 1\nrules: [\n",
+    ] {
+        std::fs::write(dir.path().join(".alint.yml"), config).unwrap();
+        let output = run(dir.path(), &["validate-config", "--format", "json"]);
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        for key in envelope.as_object().unwrap().keys() {
+            assert!(
+                help.contains(&format!("\"{key}\"")),
+                "`validate-config --help` does not name `{key}`:\n{help}"
+            );
+        }
+    }
+}
+
 // ─── Explain catalog detail for every kind (ADRs 0011, 0012; v0.19 W1) ─
 //
 // The generated per-kind bridges must yield a non-empty summary, docs deep
@@ -628,14 +712,13 @@ fn help_wraps_to_narrow_terminal_width() {
 // registered kind cannot silently lose catalog detail.
 #[test]
 fn explain_surfaces_catalog_detail_for_every_kind() {
-    let fixture = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../alint-dsl/tests/fixtures/all_kinds.yaml"
-    ))
-    .expect("read all_kinds.yaml");
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".alint.yml"), &fixture).unwrap();
+    for (fixture, _) in ALL_KINDS_FIXTURES {
+        explain_surfaces_catalog_detail_of(fixture);
+    }
+}
 
+fn explain_surfaces_catalog_detail_of(fixture: &str) {
+    let dir = all_kinds_dir(fixture);
     let list: serde_json::Value =
         serde_json::from_slice(&run(dir.path(), &["list", "--format", "json"]).stdout)
             .expect("list --format json must be JSON");
@@ -681,7 +764,7 @@ fn explain_surfaces_catalog_detail_for_every_kind() {
             human.contains(docs),
             "explain {id} human is missing its docs link:\n{human}"
         );
-        for label in ["capabilities:", "selectors:", "fix_ops:"] {
+        for label in ["capabilities:", "selector fields:", "fix_ops:"] {
             assert!(
                 human
                     .lines()
@@ -689,6 +772,19 @@ fn explain_surfaces_catalog_detail_for_every_kind() {
                 "explain {id} human is missing {label:?}:\n{human}"
             );
         }
+        // The resolved plan, for a rule that reads relations only.
+        let kind = r["kind"].as_str().expect("rule kind");
+        let planned = [
+            "\nplan:\n  assert: ",
+            "\n  relations, in evaluation order:\n    relation ",
+        ]
+        .iter()
+        .all(|label| human.contains(label));
+        assert_eq!(
+            planned,
+            kind == "constraint",
+            "explain {id} human shows a plan only for a constraint rule:\n{human}"
+        );
     }
 }
 
@@ -720,7 +816,7 @@ fn rules_show_and_search_over_summaries() {
             .into_owned();
     for expected in [
         "capabilities: spawn_user_command, env_export",
-        "selectors:    workdir (literal_path, rerootable), files_pattern (regex)",
+        "selector fields: workdir (literal_path, rerootable), files_pattern (regex)",
         "fix_ops:      none",
         "trace:        required=selection,assertion; optional=none; preview=false; nested=false",
     ] {
@@ -1230,7 +1326,7 @@ fn init_and_lsp_reject_a_non_human_format() {
 
     // `lsp` would otherwise block on stdio; the format check happens before it
     // starts serving, so it returns immediately.
-    let out = Command::new(alint_bin())
+    let out = crate::hermetic::command(alint_bin())
         .args(["lsp", "--format", "json"])
         .current_dir(dir.path())
         .stdin(std::process::Stdio::null())
@@ -1334,4 +1430,1091 @@ fn explain_redacts_secret_bearing_manifest_scope_values() {
         assert!(!rendered.contains(SECRET), "{rendered}");
         assert!(rendered.contains("<redacted:"), "{rendered}");
     }
+}
+
+// ─── list: a version 2 config's named objects follow its rules ─────
+//
+// Only a version 2 config's inventory gains `selectors` and `relations`: a
+// version 1 config's document keeps its three keys. Named objects have no
+// kind, so `--category` lists rules only.
+#[test]
+fn list_adds_named_objects_for_version_two_only() {
+    let keys = |list: &serde_json::Value| -> Vec<String> {
+        list.as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rule = "rules:\n  - id: has-readme\n    kind: file_exists\n    paths: README.md\n    \
+                level: error\n";
+    std::fs::write(dir.path().join(".alint.yml"), format!("version: 1\n{rule}")).unwrap();
+    let list: serde_json::Value =
+        serde_json::from_slice(&run(dir.path(), &["list", "--format", "json"]).stdout)
+            .expect("list --format json must be JSON");
+    assert_eq!(keys(&list), ["kind", "rules", "schema_version"]);
+
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        format!("version: 2\nselectors:\n  docs: {{ paths: 'docs/**' }}\n{rule}"),
+    )
+    .unwrap();
+    let list: serde_json::Value =
+        serde_json::from_slice(&run(dir.path(), &["list", "--format", "json"]).stdout)
+            .expect("list --format json must be JSON");
+    assert_eq!(
+        keys(&list),
+        [
+            "kind",
+            "relations",
+            "rules",
+            "schema_version",
+            "selectors",
+            "sources"
+        ]
+    );
+    assert_eq!(
+        list["sources"],
+        serde_json::json!([{ "path": ".alint.yml", "aliases": [] }])
+    );
+    assert_eq!(
+        list["selectors"],
+        serde_json::json!([{ "name": "docs", "source": 0 }])
+    );
+    assert_eq!(list["relations"], serde_json::json!([]));
+
+    let by_category: serde_json::Value = serde_json::from_slice(
+        &run(
+            dir.path(),
+            &["list", "--format", "json", "--category", "existence"],
+        )
+        .stdout,
+    )
+    .expect("list --format json must be JSON");
+    assert_eq!(keys(&by_category), ["kind", "rules", "schema_version"]);
+    let human =
+        String::from_utf8_lossy(&run(dir.path(), &["list", "--category", "existence"]).stdout)
+            .into_owned();
+    assert_eq!(human, "error    has-readme  file_exists\n");
+
+    // A config without rules still lists its objects.
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 2\nselectors:\n  docs: { paths: 'docs/**' }\n",
+    )
+    .unwrap();
+    let human = String::from_utf8_lossy(&run(dir.path(), &["list"]).stdout).into_owned();
+    assert_eq!(
+        human,
+        "(no rules loaded from config)\n\nselector docs  .alint.yml\n"
+    );
+}
+
+// `list` names each object's config by its path under the top-level config's
+// directory however that config is named: found from the working directory,
+// as a relative `--config`, or through a symlink to its directory. The loader
+// resolves each config's path, and named a config by its file name alone
+// wherever the directory's own path was not resolved too.
+#[test]
+fn list_names_each_config_by_its_path_under_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    for (relative, body) in [
+        (
+            "rules/base.yml",
+            "version: 2\nselectors:\n  base_docs: { paths: 'docs/**' }\n",
+        ),
+        (".alint.d/10.yml", "selectors:\n  frag: { paths: 'x/**' }\n"),
+        (
+            ".alint.yml",
+            "version: 2\nextends:\n  - url: ./rules/base.yml\n    as: base\nselectors:\n  \
+             own: { paths: 'y/**' }\nrules: []\n",
+        ),
+    ] {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let base = Path::new("rules").join("base.yml");
+    let expected = format!(
+        "(no rules loaded from config)\n\nselector base_docs  {}\nselector own  .alint.yml\n\
+         selector frag  {}\naliases {}  as base in .alint.yml\n",
+        base.display(),
+        Path::new(".alint.d").join("10.yml").display(),
+        base.display(),
+    );
+    let linked = dir.path().join("linked");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&root, &linked).unwrap();
+    // Without a symlink (Windows), the discovered config runs twice.
+    let through_link = cfg!(unix).then(|| linked.join(".alint.yml").display().to_string());
+    for config in [None, Some(".alint.yml".to_string()), through_link] {
+        let mut args = Vec::new();
+        if let Some(config) = &config {
+            args.extend(["-c", config.as_str()]);
+        }
+        args.push("list");
+        let output = run(&root, &args);
+        assert!(output.status.success(), "{config:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn junit_and_agent_escape_bidi_and_zero_width_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_name = "a\u{202E}\u{200B}Z.txt";
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: no-txt\n    kind: file_absent\n    paths: \"*.txt\"\n    level: error\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(bad_name), "hi\n").unwrap();
+
+    // JUnit: entire document (testcase attrs, failure attr, failure body) escapes U+202E / U+200B.
+    let junit = run(dir.path(), &["check", "--format", "junit"]);
+    assert_eq!(junit.status.code(), Some(1));
+    let junit_out = String::from_utf8_lossy(&junit.stdout);
+    assert!(
+        !junit_out.contains('\u{202E}'),
+        "raw U+202E in junit: {junit_out}"
+    );
+    assert!(
+        !junit_out.contains('\u{200B}'),
+        "raw U+200B in junit: {junit_out}"
+    );
+    assert!(
+        junit_out.contains("\\u{202e}"),
+        "escaped bidi in junit: {junit_out}"
+    );
+    assert!(
+        junit_out.contains("\\u{200b}"),
+        "escaped zwsp in junit: {junit_out}"
+    );
+
+    // Agent: human_message and agent_instruction escape U+202E / U+200B; `file` stays raw.
+    let agent = run(dir.path(), &["check", "--format", "agent"]);
+    assert_eq!(agent.status.code(), Some(1));
+    let agent_json: serde_json::Value =
+        serde_json::from_slice(&agent.stdout).expect("valid agent JSON");
+    let v = &agent_json["violations"][0];
+    assert_eq!(v["file"].as_str(), Some(bad_name));
+    for field in ["human_message", "agent_instruction"] {
+        let s = v[field].as_str().expect(field);
+        assert!(!s.contains('\u{202E}'), "raw U+202E in agent.{field}: {s}");
+        assert!(!s.contains('\u{200B}'), "raw U+200B in agent.{field}: {s}");
+        assert!(
+            s.contains("\\u{202e}"),
+            "escaped bidi in agent.{field}: {s}"
+        );
+        assert!(
+            s.contains("\\u{200b}"),
+            "escaped zwsp in agent.{field}: {s}"
+        );
+    }
+
+    // Machine path fields in json, gitlab, and sarif keep the real path (SARIF percent-encodes URIs).
+    let json = run(dir.path(), &["check", "--format", "json"]);
+    let json_val: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        json_val["results"][0]["violations"][0]["path"].as_str(),
+        Some(bad_name)
+    );
+    let gitlab = run(dir.path(), &["check", "--format", "gitlab"]);
+    let gitlab_val: serde_json::Value = serde_json::from_slice(&gitlab.stdout).unwrap();
+    assert_eq!(gitlab_val[0]["location"]["path"].as_str(), Some(bad_name));
+    let sarif = run(dir.path(), &["check", "--format", "sarif"]);
+    let sarif_val: serde_json::Value = serde_json::from_slice(&sarif.stdout).unwrap();
+    let uri =
+        sarif_val["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+            ["uri"]
+            .as_str()
+            .expect("sarif uri");
+    assert!(
+        uri.contains("%E2%80%AE") && uri.contains("%E2%80%8B") && uri.ends_with("Z.txt"),
+        "expected percent-encoded real path in SARIF artifactLocation.uri, got: {uri}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn junit_and_agent_escape_ansi_esc_and_bidi_filenames_unix() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_name = "a\x1b[31m\u{202E}Z.txt";
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: no-txt\n    kind: file_absent\n    paths: \"*.txt\"\n    level: error\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(bad_name), "hi\n").unwrap();
+
+    // JUnit strips ESC and escapes U+202E across the entire document.
+    let junit = run(dir.path(), &["check", "--format", "junit"]);
+    assert_eq!(junit.status.code(), Some(1));
+    let junit_out = String::from_utf8_lossy(&junit.stdout);
+    assert!(!junit_out.contains('\x1b'), "raw ESC in junit: {junit_out}");
+    assert!(
+        !junit_out.contains('\u{202E}'),
+        "raw U+202E in junit: {junit_out}"
+    );
+    assert!(
+        junit_out.contains("\\u{202e}"),
+        "escaped bidi in junit: {junit_out}"
+    );
+
+    // Agent escapes both ESC and U+202E in human_message and agent_instruction; `file` stays raw.
+    let agent = run(dir.path(), &["check", "--format", "agent"]);
+    assert_eq!(agent.status.code(), Some(1));
+    let agent_json: serde_json::Value =
+        serde_json::from_slice(&agent.stdout).expect("valid agent JSON");
+    let v = &agent_json["violations"][0];
+    assert_eq!(v["file"].as_str(), Some(bad_name));
+    for field in ["human_message", "agent_instruction"] {
+        let s = v[field].as_str().expect(field);
+        assert!(!s.contains('\x1b'), "raw ESC in agent.{field}: {s}");
+        assert!(!s.contains('\u{202E}'), "raw U+202E in agent.{field}: {s}");
+        assert!(s.contains("\\x1b"), "escaped ESC in agent.{field}: {s}");
+        assert!(
+            s.contains("\\u{202e}"),
+            "escaped bidi in agent.{field}: {s}"
+        );
+    }
+}
+
+#[test]
+fn unknown_format_lists_valid_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    // `check --format bogus` fails up front even with NO `.alint.yml` present.
+    let no_cfg = run(dir.path(), &["check", "--format", "bogus"]);
+    assert_eq!(no_cfg.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&no_cfg.stderr);
+    assert!(stderr.contains("unknown output format: bogus"), "{stderr}");
+    for valid in [
+        "human", "json", "sarif", "github", "markdown", "junit", "gitlab", "agent",
+    ] {
+        assert!(stderr.contains(valid), "missing `{valid}` in: {stderr}");
+    }
+
+    // Format-limited subcommands list ONLY the formats they support.
+    let list_bad = run(dir.path(), &["list", "--format", "bogus"]);
+    assert_eq!(list_bad.status.code(), Some(2));
+    let list_err = String::from_utf8_lossy(&list_bad.stderr);
+    assert!(
+        list_err.contains("valid formats: human, json"),
+        "list must only advertise human, json: {list_err}"
+    );
+    assert!(!list_err.contains("sarif"), "{list_err}");
+
+    let fix_bad = run(dir.path(), &["fix", "--format", "bogus"]);
+    assert_eq!(fix_bad.status.code(), Some(2));
+    let fix_err = String::from_utf8_lossy(&fix_bad.stderr);
+    assert!(
+        fix_err.contains("valid formats: human, json, markdown"),
+        "fix must only advertise human, json, markdown: {fix_err}"
+    );
+    assert!(!fix_err.contains("sarif"), "{fix_err}");
+
+    // Global `--format JSON validate-config` emits JSON (case-insensitive).
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: r\n    kind: file_exists\n    paths: README.md\n    level: error\n",
+    )
+    .unwrap();
+    let vc = run(dir.path(), &["--format", "JSON", "validate-config"]);
+    assert_eq!(
+        vc.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&vc.stderr)
+    );
+    let vc_json: serde_json::Value =
+        serde_json::from_slice(&vc.stdout).expect("--format JSON validate-config must emit JSON");
+    assert_eq!(vc_json["valid"].as_bool(), Some(true));
+
+    // Global `--format bogus test --update-snapshots` fails up front before
+    // touching disk or running tests.
+    let test_bad = run(
+        dir.path(),
+        &["--format", "bogus", "test", "--update-snapshots"],
+    );
+    assert_eq!(test_bad.status.code(), Some(2));
+    let test_err = String::from_utf8_lossy(&test_bad.stderr);
+    assert!(
+        test_err.contains("valid formats: human, json"),
+        "test must reject unknown format up front: {test_err}"
+    );
+}
+
+const JSON_F64_OVERFLOW_CONFIG: &str = r"version: 2
+facts:
+  - id: saw_ok
+    file_content_matches:
+      paths: data.json
+      extract: { json: '$.ok' }
+      pattern: '.*'
+selectors:
+  data:
+    paths: data.json
+relations:
+  r_read:
+    from: data
+    read: { json: '$.ok' }
+    fields:
+      val: value
+  r_entries:
+    from: data
+    entries: { format: json, at: '$' }
+    fields:
+      k: entry.key
+rules:
+  - id: v1-json-path
+    kind: json_path_equals
+    paths: data.json
+    path: '$.ok'
+    equals: true
+    level: error
+  - id: v1-key-parity
+    kind: key_parity
+    reference: en.json
+    peers: data.json
+    level: error
+  - id: v1-json-schema
+    kind: json_schema_passes
+    paths: data.json
+    schema_path: schema.json
+    level: error
+  - id: v2-read
+    kind: constraint
+    input: r_read
+    assert: { equal: { field: val } }
+    level: error
+  - id: v2-entries
+    kind: constraint
+    input: r_entries
+    assert: { unique: { key: [k] } }
+    level: error
+  - id: fact-gated
+    when: facts.saw_ok
+    kind: file_exists
+    paths: never-exists.txt
+    level: error
+";
+
+#[test]
+fn json_number_outside_f64_range_fails_parse_loudly() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("data.json"),
+        r#"{"ok": true, "huge": 1e400}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("en.json"), r#"{"ok": "yes"}"#).unwrap();
+    std::fs::write(
+        dir.path().join("schema.json"),
+        r#"{"type": "object", "properties": {"ok": {"type": "boolean"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".alint.yml"), JSON_F64_OVERFLOW_CONFIG).unwrap();
+
+    let out = run(dir.path(), &["check", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let results = v["results"].as_array().expect("results array");
+    for rule_id in [
+        "v1-json-path",
+        "v1-key-parity",
+        "v1-json-schema",
+        "v2-read",
+        "v2-entries",
+    ] {
+        let entry = results
+            .iter()
+            .find(|r| r["id"].as_str() == Some(rule_id))
+            .unwrap_or_else(|| panic!("missing result for {rule_id}: {v}"));
+        assert!(
+            entry["violations"].as_array().unwrap().is_empty(),
+            "{rule_id} should have 0 violations: {entry}"
+        );
+        let failures = entry["analysis_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{rule_id}: {entry}");
+        assert_eq!(
+            failures[0]["kind"].as_str(),
+            Some("resource_parse"),
+            "{rule_id}: {entry}"
+        );
+        assert_eq!(
+            failures[0]["path"].as_str(),
+            Some("data.json"),
+            "{rule_id}: {entry}"
+        );
+    }
+    // `facts:` `file_content_matches` treats malformed/out-of-range JSON as
+    // `false`, so `fact-gated` does not run.
+    assert!(
+        results
+            .iter()
+            .all(|r| r["id"].as_str() != Some("fact-gated")),
+        "fact-gated should be skipped because facts.saw_ok is false: {v}"
+    );
+}
+
+#[test]
+fn v024_duplicate_vars_line_col_case_insensitive_formats_and_junit_agent_sanitization() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Duplicate keys in `vars:` report the exact line and column of the
+    //    repeated key (#572).
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nvars:\n  env: dev\n  other: x\n  env: prod\nrules: []\n",
+    )
+    .unwrap();
+    let dup = run(dir.path(), &["validate-config"]);
+    assert_eq!(dup.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        stderr.contains("duplicate") && stderr.contains("line 5"),
+        "expected duplicate vars error at line 5: {stderr}"
+    );
+
+    // 2. Case-insensitive `--format` works across subcommands (`validate-config`,
+    //    `export-agents-md`, `suggest`, `list`, `check`).
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: r1\n    kind: file_exists\n    paths: missing.txt\n    message: \"bad\\u001b[31m\u{009b}31m\u{202e}\u{200b}\u{E0041}msg\"\n    level: error\n",
+    )
+    .unwrap();
+    for (args, expected_code) in [
+        (&["validate-config", "--format", "JSON"][..], 0),
+        (&["export-agents-md", "--format", "JSON"][..], 0),
+        (&["export-agents-md", "--format", "MARKDOWN"][..], 0),
+        (&["suggest", "--format", "JSON"][..], 0),
+        (&["list", "--format", "JSON"][..], 0),
+        (&["check", "--format", "JSON"][..], 1),
+    ] {
+        let out = run(dir.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. `--format junit` and `--format agent` sanitize C0/C1/bidi/ZW/astral tags (#600).
+    let junit = String::from_utf8(run(dir.path(), &["check", "--format", "JUNIT"]).stdout).unwrap();
+    let agent = String::from_utf8(run(dir.path(), &["check", "--format", "AGENT"]).stdout).unwrap();
+    for (label, text) in [("junit", &junit), ("agent", &agent)] {
+        for forbidden in ['\u{001b}', '\u{009b}', '\u{202e}', '\u{200b}', '\u{E0041}'] {
+            assert!(
+                !text.contains(forbidden),
+                "{label} leaked forbidden char {forbidden:?}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_config_rejects_invalid_ignore_globs_and_invalid_facts() {
+    for (label, yaml) in [
+        (
+            "invalid ignore glob",
+            "version: 1\nignore: ['[unterminated']\nrules: []\n",
+        ),
+        (
+            "invalid fact glob",
+            "version: 1\nfacts:\n  - id: bad_glob\n    any_file_exists: '[unclosed'\nrules: []\n",
+        ),
+        (
+            "invalid fact regex",
+            "version: 1\nfacts:\n  - id: bad_re\n    file_content_matches:\n      paths: '*.txt'\n      pattern: '[invalid'\nrules: []\n",
+        ),
+        (
+            "invalid fact extract",
+            "version: 1\nfacts:\n  - id: bad_ext\n    file_content_matches:\n      paths: '*.json'\n      extract: { json: '$[unterminated' }\n      pattern: 'x'\nrules: []\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".alint.yml"), yaml).unwrap();
+        for args in [
+            &["validate-config"][..],
+            &["validate-config", "--format", "json"],
+        ] {
+            let out = run(dir.path(), args);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{label} ({args:?}): expected exit 1, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+}
+
+#[test]
+fn export_agents_md_rejects_inline_json_and_exercises_title_inline_and_include_info() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: err-rule\n    kind: file_exists\n    paths: README.md\n    level: error\n    message: Must have README.\n  - id: info-rule\n    kind: file_exists\n    paths: CHANGELOG.md\n    level: info\n    message: Nice to have CHANGELOG.\n",
+    )
+    .unwrap();
+
+    let bad = run(
+        dir.path(),
+        &[
+            "export-agents-md",
+            "--format",
+            "json",
+            "--inline",
+            "--output",
+            "AGENTS.md",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(!dir.path().join("AGENTS.md").exists());
+
+    let no_info = run(
+        dir.path(),
+        &["export-agents-md", "--section-title", "Custom Rules"],
+    );
+    assert!(no_info.status.success(), "{no_info:?}");
+    let no_info_text = String::from_utf8(no_info.stdout).unwrap();
+    assert!(no_info_text.contains("## Custom Rules"), "{no_info_text}");
+    assert!(!no_info_text.contains("info-rule"), "{no_info_text}");
+
+    let with_info = run(
+        dir.path(),
+        &[
+            "export-agents-md",
+            "--section-title",
+            "Custom Rules",
+            "--include-info",
+            "--inline",
+            "--output",
+            "AGENTS.md",
+        ],
+    );
+    assert!(with_info.status.success(), "{with_info:?}");
+    let agents = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+    assert!(agents.contains("## Custom Rules"), "{agents}");
+    assert!(agents.contains("info-rule"), "{agents}");
+    assert!(agents.contains("<!-- alint:start -->"), "{agents}");
+}
+
+#[test]
+fn facts_and_init_reject_file_paths_and_facts_covers_all_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+    std::fs::write(dir.path().join("a.txt"), "1\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "2\n").unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nfacts:\n  - id: all_docs\n    all_files_exist: [README.md, a.txt]\n  - id: txt_count\n    count_files: '*.txt'\n  - id: branch\n    git_branch: {}\nrules: []\n",
+    )
+    .unwrap();
+
+    for args in [&["facts", "README.md"][..], &["init", "README.md"]] {
+        let out = run(dir.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must reject a file path: {out:?}"
+        );
+    }
+
+    let facts_out = run(dir.path(), &["facts", "--format", "json"]);
+    assert!(facts_out.status.success(), "{facts_out:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&facts_out.stdout).unwrap();
+    let facts = parsed["facts"].as_array().unwrap();
+    let by_id = |id: &str| facts.iter().find(|f| f["id"] == id).unwrap().clone();
+    assert_eq!(by_id("all_docs")["value"], true);
+    assert_eq!(by_id("txt_count")["value"], 2);
+    assert!(by_id("branch").get("value").is_some());
+}
+
+#[test]
+fn external_config_with_nested_configs_uses_repository_root_not_config_dir() {
+    let outside = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside.path().join("policy.yml"),
+        "version: 1\nnested_configs: true\nrules: []\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(outside.path().join("sub")).unwrap();
+    std::fs::write(
+        outside.path().join("sub/.alint.yml"),
+        "version: 1\nrules:\n  - id: outside-rule\n    kind: file_exists\n    paths: NEVER.txt\n    level: error\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.path().join("pkg")).unwrap();
+    std::fs::write(
+        repo.path().join("pkg/.alint.yml"),
+        "version: 1\nrules:\n  - id: repo-nested-rule\n    kind: file_exists\n    paths: REQUIRED.txt\n    level: error\n",
+    )
+    .unwrap();
+    let cfg = outside.path().join("policy.yml");
+    let out = run(
+        repo.path(),
+        &[
+            "check",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rule_ids: Vec<&str> = parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(rule_ids.contains(&"repo-nested-rule"), "{rule_ids:?}");
+    assert!(!rule_ids.contains(&"outside-rule"), "{rule_ids:?}");
+}
+
+#[test]
+fn format_aliases_match_canonical_and_work_before_or_after_subcommands() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: no-todo\n    kind: file_content_forbidden\n    paths: '*.txt'\n    pattern: TODO\n    level: error\n  - id: need-readme\n    kind: file_exists\n    paths: README.md\n    level: warning\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a.txt"), "TODO here\n").unwrap();
+
+    for (canonical, alias) in [
+        ("human", "pretty"),
+        ("human", "text"),
+        ("github", "github-actions"),
+        ("gitlab", "gitlab-codequality"),
+        ("gitlab", "code-quality"),
+        ("junit", "junit-xml"),
+        ("markdown", "md"),
+        ("agent", "agentic"),
+        ("agent", "ai"),
+    ] {
+        let canon = run(dir.path(), &["check", "--format", canonical]);
+        let aliased = run(dir.path(), &["check", "--format", alias]);
+        assert_eq!(canon.status.code(), aliased.status.code(), "{alias}");
+        assert_eq!(canon.stdout, aliased.stdout, "alias {alias} != {canonical}");
+    }
+
+    // Dedicated contract checks for github, markdown, and junit on both
+    // file-located and pathless violations.
+    let gh = String::from_utf8(run(dir.path(), &["check", "--format", "github"]).stdout).unwrap();
+    assert!(
+        gh.contains("::error title=no-todo,file=a.txt,line=1,col=1::"),
+        "{gh}"
+    );
+    assert!(gh.contains("::warning title=need-readme::"), "{gh}");
+
+    let md = String::from_utf8(run(dir.path(), &["check", "--format", "markdown"]).stdout).unwrap();
+    assert!(md.contains("## `a.txt`"), "{md}");
+    assert!(md.contains("## Cross-file"), "{md}");
+
+    let ju = String::from_utf8(run(dir.path(), &["check", "--format", "junit"]).stdout).unwrap();
+    assert!(ju.contains("<testsuite") && ju.contains("no-todo"), "{ju}");
+
+    // Position parity: `--format <alias>` must behave identically before and
+    // after subcommands.
+    for (sub, alias) in [
+        ("export-agents-md", "md"),
+        ("suggest", "yml"),
+        ("suggest", "text"),
+        ("validate-config", "text"),
+    ] {
+        let before = run(dir.path(), &["--format", alias, sub]);
+        let after = run(dir.path(), &[sub, "--format", alias]);
+        assert!(
+            before.status.success(),
+            "--format {alias} {sub}: {before:?}"
+        );
+        assert!(after.status.success(), "{sub} --format {alias}: {after:?}");
+    }
+}
+
+#[test]
+fn check_quiet_suppresses_notes_and_ascii_no_docs_width_flags_work() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        "version: 1\nrules:\n  - id: paths-resolve\n    kind: registry_paths_resolve\n    source: registry.txt\n    extract: { lines: {} }\n    entries_are_globs: true\n    expect: file\n    level: warning\n  - id: need-readme\n    kind: file_exists\n    paths: README.md\n    level: error\n    policy_url: https://example.com/policy\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("registry.txt"), "src/${MOD}/lib.rs\n").unwrap();
+
+    let loud = run(dir.path(), &["check"]);
+    assert!(
+        String::from_utf8_lossy(&loud.stderr).contains("informational note"),
+        "{loud:?}"
+    );
+    let quiet = run(dir.path(), &["check", "--quiet"]);
+    assert!(
+        !String::from_utf8_lossy(&quiet.stderr).contains("informational note"),
+        "quiet must suppress notes hint: {:?}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+
+    let styled = run(
+        dir.path(),
+        &[
+            "check",
+            "--ascii",
+            "--no-docs",
+            "--width",
+            "60",
+            "--color",
+            "never",
+        ],
+    );
+    let text = String::from_utf8(styled.stdout).unwrap();
+    assert!(
+        !text.contains('✗') && !text.contains('⚠'),
+        "non-ASCII glyph: {text}"
+    );
+    assert!(
+        !text.contains("https://alint.org/docs/"),
+        "--no-docs leaked docs link: {text}"
+    );
+}
+
+#[test]
+fn suggest_honors_no_gitignore_config_and_confidence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored.bak\n").unwrap();
+    std::fs::write(dir.path().join("ignored.bak"), "old\n").unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("custom.yml"),
+        "version: 1\nextends:\n  - alint://bundled/oss-baseline@v1\n  - alint://bundled/rust@v1\nrules: []\n",
+    )
+    .unwrap();
+
+    let default_out = run(dir.path(), &["suggest", "--format", "json"]);
+    let default_json: serde_json::Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    assert!(
+        !default_json["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "alint://bundled/agent-hygiene@v1"),
+        "gitignored .bak should be skipped by default: {default_json}"
+    );
+
+    let no_gi = run(
+        dir.path(),
+        &[
+            "suggest",
+            "--no-gitignore",
+            "--config",
+            "custom.yml",
+            "--format",
+            "json",
+        ],
+    );
+    let no_gi_json: serde_json::Value = serde_json::from_slice(&no_gi.stdout).unwrap();
+    let ids: Vec<&str> = no_gi_json["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"alint://bundled/agent-hygiene@v1"),
+        "--no-gitignore should see ignored.bak: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"alint://bundled/rust@v1"),
+        "--config custom.yml already covers rust@v1: {ids:?}"
+    );
+
+    let high_only = run(
+        dir.path(),
+        &[
+            "suggest",
+            "--no-gitignore",
+            "--confidence",
+            "high",
+            "--format",
+            "json",
+        ],
+    );
+    let high_json: serde_json::Value = serde_json::from_slice(&high_only.stdout).unwrap();
+    assert!(
+        high_json["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["confidence"] == "high"),
+        "--confidence high leaked lower proposals: {high_json}"
+    );
+}
+
+#[test]
+fn init_monorepo_detects_pnpm_and_yarn_workspaces() {
+    let pnpm_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pnpm_dir.path().join("package.json"),
+        "{\"name\":\"root\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pnpm_dir.path().join("pnpm-workspace.yaml"),
+        "packages:\n  - 'packages/*'\n",
+    )
+    .unwrap();
+    let out = run(pnpm_dir.path(), &["init", "--monorepo"]);
+    assert!(out.status.success(), "{out:?}");
+    let cfg = std::fs::read_to_string(pnpm_dir.path().join(".alint.yml")).unwrap();
+    assert!(
+        cfg.contains("alint://bundled/monorepo/pnpm-workspace@v1"),
+        "{cfg}"
+    );
+
+    let yarn_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        yarn_dir.path().join("package.json"),
+        "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}\n",
+    )
+    .unwrap();
+    let out = run(yarn_dir.path(), &["init", "--monorepo"]);
+    assert!(out.status.success(), "{out:?}");
+    let cfg = std::fs::read_to_string(yarn_dir.path().join(".alint.yml")).unwrap();
+    assert!(
+        cfg.contains("alint://bundled/monorepo/yarn-workspace@v1"),
+        "{cfg}"
+    );
+}
+
+#[test]
+fn trusted_extends_cli_gates_remote_ignore_and_honors_untrusted() {
+    const REMOTE_BODY: &str = "version: 1\nignore:\n  - \"ignored.txt\"\nrules:\n  - id: no-txt\n    kind: file_absent\n    paths: \"*.txt\"\n    level: error\n";
+    const SRI: &str = "sha256-ee8aaf173734022f6393ca75145ea17a19815ba355f887f4e56578da5fd68f35";
+    let url = format!("https://example.invalid/remote.yml#{SRI}");
+
+    let home = tempfile::tempdir().unwrap();
+    let cache_roots = [
+        home.path().join("cache/alint/rulesets"),
+        home.path()
+            .join("Library/Caches/org.zeropier.alint/rulesets"),
+        home.path()
+            .join("localappdata/zeropier/alint/cache/rulesets"),
+    ];
+    for root in &cache_roots {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join(format!("{SRI}.yml")), REMOTE_BODY).unwrap();
+    }
+
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("ignored.txt"), "ok\n").unwrap();
+    let run_with_cache = |args: &[&str]| {
+        crate::hermetic::command(alint_bin())
+            .args(args)
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path().join("cache"))
+            .env("LOCALAPPDATA", home.path().join("localappdata"))
+            .output()
+            .expect("spawn alint")
+    };
+
+    // 1. Without `trusted_extends:`, remote `ignore:` is refused.
+    std::fs::write(
+        repo.path().join(".alint.yml"),
+        format!("version: 1\nextends:\n  - \"{url}\"\n"),
+    )
+    .unwrap();
+    let val_untrusted = run_with_cache(&["validate-config"]);
+    assert_eq!(val_untrusted.status.code(), Some(1), "{val_untrusted:?}");
+    let val_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&val_untrusted.stdout),
+        String::from_utf8_lossy(&val_untrusted.stderr)
+    );
+    assert!(val_err.contains("trusted_extends"), "{val_err}");
+    assert!(
+        val_err.contains("https://example.invalid/remote.yml"),
+        "{val_err}"
+    );
+
+    let chk_untrusted = run_with_cache(&["check"]);
+    assert_eq!(chk_untrusted.status.code(), Some(2), "{chk_untrusted:?}");
+    assert!(
+        String::from_utf8_lossy(&chk_untrusted.stderr).contains("trusted_extends"),
+        "{chk_untrusted:?}"
+    );
+
+    // 2. Listing the exact URL under `trusted_extends:` allows the remote `ignore:`.
+    std::fs::write(
+        repo.path().join(".alint.yml"),
+        format!("version: 1\ntrusted_extends:\n  - \"{url}\"\nextends:\n  - \"{url}\"\n"),
+    )
+    .unwrap();
+    let val_trusted = run_with_cache(&["validate-config"]);
+    assert_eq!(val_trusted.status.code(), Some(0), "{val_trusted:?}");
+    let chk_trusted = run_with_cache(&["check"]);
+    assert_eq!(chk_trusted.status.code(), Some(0), "{chk_trusted:?}");
+
+    // 3. `--untrusted` overrides `trusted_extends:` and refuses remote extends.
+    let chk_flag = run_with_cache(&["check", "--untrusted"]);
+    assert_eq!(chk_flag.status.code(), Some(2), "{chk_flag:?}");
+}
+
+#[test]
+fn validate_config_nonexistent_file_exits_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["validate-config", "nonexistent.yml"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("nonexistent.yml"), "{combined}");
+}
+
+#[test]
+fn test_subcommand_allow_host_keyring_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("alint-tests")).unwrap();
+    std::fs::write(
+        dir.path().join("alint-tests/keyring.yml"),
+        r#"test_version: 1
+name: host keyring capability gate
+capabilities:
+  host_keyring: true
+given:
+  tree:
+    README.md: "ok\n"
+  config: |
+    version: 1
+    facts:
+      - id: has_readme
+        any_file_exists: README.md
+    rules:
+      - id: signed-commits
+        kind: git_commit_gpg_signed
+        when: "not facts.has_readme"
+        level: error
+when: [check]
+expect:
+  - exit: success
+    violations: []
+"#,
+    )
+    .unwrap();
+
+    let denied = run(dir.path(), &["test", "--format", "json"]);
+    assert_ne!(denied.status.code(), Some(0), "{denied:?}");
+    let denied_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&denied.stdout),
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(
+        denied_out.contains("allow-host-keyring") || denied_out.contains("host_keyring"),
+        "{denied_out}"
+    );
+
+    let allowed = run(
+        dir.path(),
+        &["test", "--allow-host-keyring", "--format", "json"],
+    );
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&allowed.stdout),
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(report["summary"]["passed"], 1, "{report}");
+}
+
+#[test]
+fn facts_cli_evaluates_all_files_exist_count_files_and_git_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = crate::hermetic::command("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "alint")
+            .env("GIT_AUTHOR_EMAIL", "alint@example.invalid")
+            .env("GIT_COMMITTER_NAME", "alint")
+            .env("GIT_COMMITTER_EMAIL", "alint@example.invalid")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    git(&["init", "-q", "-b", "feature/audit-facts"]);
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    std::fs::write(dir.path().join("c.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join(".alint.yml"),
+        r#"version: 1
+facts:
+  - id: both_txt
+    all_files_exist: [a.txt, b.txt]
+  - id: missing_one
+    all_files_exist: [a.txt, nope.txt]
+  - id: txt_count
+    count_files: "*.txt"
+  - id: branch_name
+    git_branch: {}
+rules:
+  - id: ok
+    kind: file_exists
+    paths: a.txt
+    level: error
+"#,
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let out = run(dir.path(), &["facts", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let facts: std::collections::BTreeMap<&str, &serde_json::Value> = json["facts"]
+        .as_array()
+        .expect("facts array")
+        .iter()
+        .map(|entry| (entry["id"].as_str().unwrap(), &entry["value"]))
+        .collect();
+    assert_eq!(
+        facts.get("both_txt"),
+        Some(&&serde_json::json!(true)),
+        "{json}"
+    );
+    assert_eq!(
+        facts.get("missing_one"),
+        Some(&&serde_json::json!(false)),
+        "{json}"
+    );
+    assert_eq!(
+        facts.get("txt_count"),
+        Some(&&serde_json::json!(2)),
+        "{json}"
+    );
+    assert_eq!(
+        facts.get("branch_name"),
+        Some(&&serde_json::json!("feature/audit-facts")),
+        "{json}"
+    );
 }

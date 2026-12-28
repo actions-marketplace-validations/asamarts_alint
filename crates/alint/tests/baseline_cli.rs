@@ -6,7 +6,7 @@
 //! `alint_core::baseline`; this asserts the CLI wiring and exit codes.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn alint() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_alint"))
@@ -37,7 +37,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(alint())
+    crate::hermetic::command(alint())
         .args(args)
         .current_dir(dir)
         .output()
@@ -176,6 +176,32 @@ fn regeneration_refuses_to_grandfather_new_debt_without_accept_new() {
 
     // --accept-new takes it.
     assert_eq!(code(&run(root, &["baseline", "--accept-new"])), 0);
+}
+
+#[test]
+fn directory_findings_baseline_without_a_read_warning() {
+    // A nested rule flags directories. The fingerprint leaves their content
+    // out without trying to read them, so neither command warns per directory.
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    for pkg in ["a", "b"] {
+        std::fs::create_dir_all(root.join("pkgs").join(pkg)).unwrap();
+    }
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 1\nrules:\n  - id: each-readme\n    kind: for_each_dir\n    select: \"pkgs/*\"\n    \
+         require:\n      - kind: file_exists\n        paths: \"{path}/README.md\"\n    level: error\n",
+    )
+    .unwrap();
+    for args in [
+        &["baseline"][..],
+        &["check", "--baseline", ".alint-baseline.json"],
+    ] {
+        let out = run(root, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), 0, "{args:?}: {stderr}");
+        assert!(!stderr.contains("WARN"), "{args:?}: {stderr}");
+    }
 }
 
 #[test]
@@ -499,7 +525,7 @@ fn changed_scoped_run_does_not_false_fail_strict_baseline() {
     let d = fixture();
     let root = d.path();
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        crate::hermetic::git()
             .args(args)
             .current_dir(root)
             .output()
@@ -867,4 +893,149 @@ fn sarif_content_discriminator_fingerprint_matches_baseline() {
         "SARIF case-2 partialFingerprints must equal the baseline fingerprints\n\
          sarif={sarif_fps:?}\ncanonical={canonical:?}",
     );
+}
+
+/// Issue #601 / ADR-0049 end-to-end repro: 17 packages named `dup` under a
+/// `constraint` `unique` rule produce 16 findings sharing one path-free
+/// fingerprint. Baselining them records their 16 visible paths in `paths`.
+/// Adding a new repeat at `p13/package.json` (which sorts before `p14..p60`)
+/// must report `p13/package.json` as new while keeping all 16 unchanged
+/// baselined findings suppressed with their exact prior SARIF occurrence
+/// fingerprints.
+fn sarif_baseline_state(root: &Path) -> std::collections::BTreeMap<String, (String, String)> {
+    let out = run(
+        root,
+        &[
+            "check",
+            "--baseline",
+            ".alint-baseline.json",
+            "--format",
+            "sarif",
+        ],
+    );
+    let sarif: serde_json::Value = serde_json::from_slice(&out.stdout).expect("sarif");
+    sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let state = r["baselineState"].as_str().unwrap().to_string();
+            let fp = r["partialFingerprints"]["alint/v1"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (uri, (state, fp))
+        })
+        .collect()
+}
+
+#[test]
+fn constraint_unique_baseline_preserves_suppressed_findings_when_earlier_repeat_added() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    std::fs::write(
+        root.join(".alint.yml"),
+        "version: 2\n\
+         selectors:\n\
+         \x20 pkgs:\n\
+         \x20   paths: 'p*/package.json'\n\
+         relations:\n\
+         \x20 pkg_names:\n\
+         \x20   from: pkgs\n\
+         \x20   read: { json: '$.name' }\n\
+         \x20   fields: { name: value }\n\
+         rules:\n\
+         \x20 - id: names-unique\n\
+         \x20   kind: constraint\n\
+         \x20   input: pkg_names\n\
+         \x20   assert: { unique: { key: [name] } }\n\
+         \x20   level: error\n",
+    )
+    .unwrap();
+    // Create p10 (the first/kept row) plus 16 repeats p14..=p29 (with p60 at the end).
+    let mut initial_pkgs = vec!["p10".to_string()];
+    for i in 14..=28 {
+        initial_pkgs.push(format!("p{i}"));
+    }
+    initial_pkgs.push("p60".to_string());
+    assert_eq!(initial_pkgs.len(), 17);
+    for pkg in &initial_pkgs {
+        let dir = root.join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name": "dup"}"#).unwrap();
+    }
+
+    assert_eq!(code(&run(root, &["baseline"])), 0, "write baseline");
+    let bl_raw = std::fs::read_to_string(root.join(".alint-baseline.json")).unwrap();
+    let bl_entry: serde_json::Value = serde_json::from_str(bl_raw.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(bl_entry["count"], 16);
+    assert_eq!(
+        bl_entry["paths"].as_array().map(Vec::len),
+        Some(16),
+        "baseline entry must record all 16 visible paths: {bl_entry}"
+    );
+
+    let before = sarif_baseline_state(root);
+    assert_eq!(before.len(), 16);
+    assert!(before.values().all(|(state, _)| state == "unchanged"));
+
+    // Add p13/package.json (sorts before all 16 baselined repeats).
+    std::fs::create_dir_all(root.join("p13")).unwrap();
+    std::fs::write(root.join("p13/package.json"), r#"{"name": "dup"}"#).unwrap();
+
+    let check = run(root, &["check", "--baseline", ".alint-baseline.json"]);
+    assert_eq!(code(&check), 1, "new repeat must fail the gate");
+
+    let after = sarif_baseline_state(root);
+    assert_eq!(after.len(), 17);
+    assert_eq!(
+        after["p13/package.json"].0, "new",
+        "newly added p13 must be reported as new: {after:?}"
+    );
+    for (uri, (state, fp)) in &before {
+        assert_eq!(
+            after.get(uri),
+            Some(&(state.clone(), fp.clone())),
+            "unchanged baselined finding {uri} must keep state and SARIF fingerprint"
+        );
+    }
+
+    // Adding `p00` sorting BEFORE `p10` (the kept row) shifts `p10` into the
+    // violations list, yet every unchanged baselined finding `p14..p60` STILL
+    // stays suppressed with identical SARIF fingerprints.
+    std::fs::remove_dir_all(root.join("p13")).unwrap();
+    std::fs::create_dir_all(root.join("p00")).unwrap();
+    std::fs::write(root.join("p00/package.json"), r#"{"name": "dup"}"#).unwrap();
+    let after_p00 = sarif_baseline_state(root);
+    assert_eq!(after_p00.len(), 17);
+    assert_eq!(after_p00["p10/package.json"].0, "new");
+    for (uri, (state, fp)) in &before {
+        assert_eq!(
+            after_p00.get(uri),
+            Some(&(state.clone(), fp.clone())),
+            "unchanged baselined finding {uri} must keep state and SARIF fingerprint when p00 becomes kept row"
+        );
+    }
+
+    // Renaming a baselined file (`p14` -> `p99`) with unchanged count stays
+    // suppressed via Pass 2, and `alint baseline` (without `--accept-new`)
+    // refreshes `paths` cleanly.
+    std::fs::remove_dir_all(root.join("p00")).unwrap();
+    std::fs::rename(root.join("p14"), root.join("p99")).unwrap();
+    let check_renamed = run(root, &["check", "--baseline", ".alint-baseline.json"]);
+    assert_eq!(code(&check_renamed), 0, "rename must remain suppressed");
+    let regen_renamed = run(root, &["baseline"]);
+    assert_eq!(
+        code(&regen_renamed),
+        0,
+        "refreshing renamed paths must succeed without --accept-new: {}",
+        String::from_utf8_lossy(&regen_renamed.stderr)
+    );
+    let refreshed = std::fs::read_to_string(root.join(".alint-baseline.json")).unwrap();
+    assert!(refreshed.contains("p99/package.json"), "{refreshed}");
+    assert!(!refreshed.contains("p14/package.json"), "{refreshed}");
 }

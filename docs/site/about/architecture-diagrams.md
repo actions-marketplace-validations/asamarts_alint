@@ -3,13 +3,15 @@ title: Architecture diagrams
 description: Interactive system, container, and flow diagrams generated from alint's LikeC4 model and kept in lockstep with the code by CI gates.
 ---
 
+<!-- alint:since=0.24.0 -->
 These diagrams come from a single [LikeC4](https://likec4.dev) model in the alint
 repository. They stay in lockstep with the code: the crate elements and their
 dependency edges are gated against `cargo metadata`, the rule catalogue against
 `docs/rules.md`, the config keys against the JSON schema, and the whole model is
 checked by `likec4 validate` in CI. The same model is also exported to
-[static Mermaid diagrams](https://github.com/asamarts/alint/blob/main/docs/design/architecture/DIAGRAMS.md)
+[static Mermaid diagrams](https://github.com/zeropier/alint/blob/main/docs/design/architecture/DIAGRAMS.md)
 for viewing in the GitHub repository.
+<!-- /alint:since -->
 
 Drag to pan, scroll to zoom, and click an element to step into it.
 

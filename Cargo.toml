@@ -9,6 +9,7 @@ members = [
     "crates/alint",
     "crates/alint-bench",
     "crates/alint-testkit",
+    "crates/alint-witforge-consumer",
     "crates/alint-e2e",
     "xtask",
 ]
@@ -16,51 +17,61 @@ members = [
 default-members = ["crates/alint"]
 
 [workspace.package]
-version = "0.20.1"
+version = "0.24.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/asamarts/alint"
+repository = "https://github.com/zeropier/alint"
 authors = ["alint contributors"]
 
 [workspace.dependencies]
-alint-core = { path = "crates/alint-core", version = "0.20.0" }
-alint-dsl = { path = "crates/alint-dsl", version = "0.20.0" }
-alint-rules = { path = "crates/alint-rules", version = "0.20.0" }
-alint-output = { path = "crates/alint-output", version = "0.20.0" }
-alint-lsp = { path = "crates/alint-lsp", version = "0.20.0" }
-alint-bench = { path = "crates/alint-bench", version = "0.20.0" }
-alint-testkit = { path = "crates/alint-testkit", version = "0.20.0" }
+alint-core = { path = "crates/alint-core", version = "0.24.0" }
+alint-dsl = { path = "crates/alint-dsl", version = "0.24.0" }
+alint-rules = { path = "crates/alint-rules", version = "0.24.0" }
+alint-output = { path = "crates/alint-output", version = "0.24.0" }
+alint-lsp = { path = "crates/alint-lsp", version = "0.24.0" }
+alint-bench = { path = "crates/alint-bench", version = "0.24.0" }
+alint-testkit = { path = "crates/alint-testkit", version = "0.24.0" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-yaml_serde = "0.10.7"
+# Casts between alint_core::yaml's types and the parser's, behind private
+# functions (ADR-0038). Already in the graph through schemars.
+ref-cast = "1.0.25"
+ayaml = { version = "1.0.0", features = ["libyaml-compat"] }
+# The parser v0.22 read YAML with: the oracle of the differential YAML harness
+# (#482), a dev-dependency of alint-core, and the reference backend behind
+# alint-core's test-only `yaml-reference` feature (#530, ADR-0041).
+yaml_serde = "=0.10.7"
 globset = "0.4"
-ignore = "0.4"
+# 0.4.34: `walker::would_walk_skip` mirrors its linked-worktree exclude file.
+ignore = "0.4.34"
 regex = "1"
 # Pattern parsing for the load-time anchor hints on content patterns
 # (alint-core `pattern_hints`). Already in the tree via `regex`, so this
 # promotes an existing transitive crate to a direct dep, adding none.
 regex-syntax = "0.8"
+# Multi-pattern linear string matcher for `EnvironmentRedactor`
+# (alint-core `config_redaction`). Already in the tree via `regex`, so this
+# promotes an existing transitive crate to a direct dep, adding none.
+aho-corasick = "1"
 rayon = "1"
 parking_lot = "0.12"
 clap = { version = "4", features = ["derive", "cargo", "env", "wrap_help"] }
-miette = { version = "7", features = ["fancy"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-content_inspector = "0.2"
 # CommonMark parser for `markdown_links_resolve`. Disable the CLI/HTML default
 # features: the rule only needs the event stream, source spans, and reference
 # definition table.
-pulldown-cmark = { version = "0.13.5", default-features = false }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 # Unicode category filtering for GitHub-compatible Markdown heading slugs.
 unicode-general-category = "1.1"
 # Offline SPDX License List identifiers and strict expression parser for
 # `spdx_identifier_valid`; no optional detection/regex features and no network.
 spdx = { version = "0.13.6", default-features = false }
 anyhow = "1"
-jsonschema = { version = "0.58", default-features = false }
+jsonschema = { version = "0.61", default-features = false }
 schemars = "1"
 criterion = "0.8"
 rand = "0.10"
@@ -68,10 +79,19 @@ rand_chacha = "0.10"
 tempfile = "3"
 dir-test = "0.4"
 proptest = "1"
+# Test-only: the `plugin_api` import-boundary test parses the module and visits
+# every path. proc-macro2 is already in the tree through the derive macros,
+# which still use syn 2, so syn 3 is a second copy that only tests build.
+syn = { version = "3", features = ["full", "visit"] }
+proc-macro2 = "1"
+# Test-only: a counting global allocator for alint-core's YAML memory test
+# (ADR-0042), which cannot implement one itself under `unsafe_code = "forbid"`.
+# MIT OR Apache-2.0, no dependencies. It counts a reallocation by the bytes it
+# adds, as the allocator it wraps may grow a block in place.
+cap = { version = "0.1.2", features = ["stats"] }
 trycmd = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sha2 = "0.11"
-directories = "6"
 anstyle = "1"
 anstream = "1"
 supports-hyperlinks = "3"
@@ -90,57 +110,50 @@ toml_edit = "0.25"
 # `max_consecutive_blank_lines`). Already in the tree via `regex`, so this
 # promotes an existing transitive crate to a direct dep, adding none.
 memchr = "2"
+# The effective user id (Unix) and `O_NONBLOCK` open flags (Unix) for
+# ownership checks of config/Git discovery and TOCTOU-safe ignore-file opens.
+# Already in the tree through tempfile and terminal_size, so this promotes an
+# existing transitive crate to a direct dep, adding none.
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
 # Lossless literal `.env` parsing, diagnostics, spans, and native verified edits
 # for `Format::Dotenv` (alint-core `dotenv`, `structured_fix`). Extracted from
-# alint into asamarts/adotenv; no runtime dependencies of its own.
-adotenv = "0.10.4"
+# alint into zeropier/adotenv; no runtime dependencies of its own.
+adotenv = "1.6.0"
 # Span-capable JSONC AST for the Phase-2 structured `set_value`/`remove_value`
 # fixers (alint-core `structured_fix`): `parse_to_ast` yields node byte ranges, so
 # JSON edits are span-splices (disjoint, one-pass) and JSONC comments / trailing
 # commas survive. The check side parses JSON via serde_json (+ `strip_jsonc`); this
 # is the fix side's spanned view.
 jsonc-parser = { version = "0.34.0", features = ["cst"] }
-# Span-capable YAML AST for the Phase-2 structured `set_value` fixer (alint-core
-# `structured_fix::yaml_`): `saphyr::MarkedYaml` is a spanned node tree, so a YAML
-# scalar edit is a span-splice (like JSON). The check side parses YAML via
-# `yaml_serde`/libyaml-rs, which exposes no spans, so this is the fix side's
-# spanned view. MIT OR Apache-2.0 (same as the workspace). PINNED because the
-# pre-1.0 `Marker.index` remains a CHAR offset (despite byte-oriented rustdoc);
-# `yaml_` converts it to bytes and the multibyte resolver test guards that contract.
+# Test-only YAML 1.2 reference parsers (ADR-0036, ADR-0041): never compiled
+# into default release builds (enforced by `ci/scripts/yaml-reference-gate.sh`).
+# `saphyr` is enabled only under `alint-core`'s test-only `yaml-reference`
+# feature (and `[dev-dependencies]`) for differential voting against `ayaml`
+# and `yaml_serde`; `saphyr-parser` is in `[dev-dependencies]` for event-stream
+# differential checks. MIT OR Apache-2.0 (same as the workspace).
+# Pinned because `saphyr-parser`'s pre-1.0 `Marker.index` is a CHAR offset.
 # `default-features = false` drops `encoding` (`load_from_read` only; we load `&str`).
-saphyr = { version = "=0.2.2", default-features = false }
-# Duplicate-aware YAML entry extraction needs the parser event stream before
-# `saphyr::MarkedYaml` rejects duplicate mapping keys. Keep this exact version
-# aligned with `saphyr`: mismatched pre-1.0 releases otherwise compile two parser
-# versions into the binary and make direct-event behavior differ from the loader.
-saphyr-parser = { version = "=0.2.2", default-features = false }
-roxmltree = "0.20"
-# NOTE: pinned; see structured_fix::json_ for the AST-range API used.
-java-properties = "2"
-encoding_rs = "0.8"
-hcl = { package = "hcl-rs", version = "0.18" }
+saphyr = { version = "=0.3.3", default-features = false }
+saphyr-parser = { version = "=0.3.4", default-features = false }
+roxmltree = "0.21.2"
+# HCL2 parser + lossless CST (`hcl-edit 0.10`, native recursion/operator bounds; #608).
+hcl = { package = "hcl-rs", version = "0.20" }
+# Unicode XID identifier checks matching `hcl-edit`'s heredoc delimiter rules.
+# Already in the tree via `hcl-primitives` and `proc-macro2`, so promoting it
+# adds zero Cargo.lock entries.
+unicode-ident = "1"
 # Line-level unified diffs for `alint fix --diff`.
 similar = "3"
 
-# LSP server, slated for v0.11. Crate-choice rationale (`tower-lsp`
-# over `lsp-server`) is in `docs/design/v0.11/lsp_server.md`.
-# Dormant until `crates/alint-lsp/` lands — listed here so the
-# version pin is reviewed with the rest of the workspace deps, but
-# `cargo build` won't pull it (no crate depends on it yet).
-#
-# History (in case the doc paths look odd): the design pass landed
-# in v0.9.7 under `docs/design/v0.10/`. When v0.10's scope was
-# re-cut to case-study coverage, the LSP work moved to v0.11 and
-# the design docs were relocated to `docs/design/v0.11/` (the
-# move itself shipped in v0.9.22).
-tower-lsp = "0.20"
-# The `Service` trait, to wrap the tower-lsp service so `exit` stops the
-# server promptly (already in the tree via tower-lsp).
-tower-service = "0.3"
-# Async runtime for the LSP server (tower-lsp is async). Only
-# `crates/alint-lsp` pulls it in; the CLI enters the runtime via the
-# `lsp` subcommand.
-tokio = { version = "1", features = ["rt-multi-thread", "io-std", "macros", "sync"] }
+# Synchronous LSP transport (`lsp-server`, maintained by `rust-analyzer`) and
+# protocol types (`lsp-types`) for `crates/alint-lsp` (ADR-0048 decision 4b,
+# #607). Replaced unmaintained `tower-lsp 0.20` + `tokio` to align with alint's
+# synchronous `rayon` engine and drop the async LSP dependency stack.
+lsp-server = "0.10"
+lsp-types = "0.95"
+# Already pulled by `lsp-server`; promoted to a direct dep for worker dispatch
+# in `crates/alint-lsp`.
+crossbeam-channel = "0.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

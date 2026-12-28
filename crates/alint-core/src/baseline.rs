@@ -77,8 +77,13 @@ pub fn violation_fingerprint(
         message.trim().as_bytes()
     };
 
+    hash_components([rule_id.as_bytes(), path_norm.as_ref(), discriminator])
+}
+
+/// `sha256(lp(a) ‖ lp(b) ‖ lp(c))`, as 64 hex digits.
+fn hash_components(components: [&[u8]; 3]) -> String {
     let mut hasher = Sha256::new();
-    for component in [rule_id.as_bytes(), path_norm.as_ref(), discriminator] {
+    for component in components {
         let len = u32::try_from(component.len()).unwrap_or(u32::MAX);
         hasher.update(len.to_le_bytes());
         hasher.update(component);
@@ -96,8 +101,54 @@ pub fn violation_fingerprint(
 /// their producer key, message, or offending-line bytes. The path and rule id
 /// remain structural identity, while duplicate findings collapse through the
 /// baseline count.
+///
+/// A finding whose path alint hides ([`Violation::path_is_sensitive`]) leaves
+/// the path out as well (ADR-0030 decision 1): the hash is
+/// `sha256(lp(rule_id) ‖ lp("\0hidden-path") ‖ lp("sensitive"))`, so a
+/// baseline file, SARIF or GitLab report holding it cannot confirm a guessed
+/// path. No real path contains a NUL byte, so no finding with a path shares
+/// it. A rule's hidden-path findings share the one fingerprint and match by
+/// count.
+///
+/// A finding that asks for a path-free identity
+/// ([`Violation::path_free_identity`], the `constraint` kind's) hashes
+/// `sha256(lp(rule_id) ‖ lp("\0constraint") ‖ lp(baseline_key))`, or
+/// `"sensitive"` for the key of a sensitive finding: where it sits moves when
+/// rows are added or renamed, and its key names what it is about. No path
+/// starts with a NUL byte, so no finding with a path shares the form.
 #[must_use]
 pub fn fingerprint(rule_id: &str, v: &Violation, file_bytes: Option<&[u8]>) -> String {
+    if v.path_is_sensitive() {
+        return hash_components([rule_id.as_bytes(), HIDDEN_PATH, b"sensitive"]);
+    }
+    if v.path_free_identity {
+        let key: &[u8] = if v.is_sensitive() {
+            b"sensitive"
+        } else {
+            v.baseline_key.as_deref().unwrap_or_default().as_bytes()
+        };
+        return hash_components([rule_id.as_bytes(), PATH_FREE, key]);
+    }
+    path_identity_fingerprint(rule_id, v, file_bytes)
+}
+
+/// What stands for the path in a hidden-path finding's fingerprint.
+const HIDDEN_PATH: &[u8] = b"\0hidden-path";
+
+/// What stands for the path in the fingerprint of a finding identified by its
+/// key alone ([`Violation::path_free_identity`]).
+const PATH_FREE: &[u8] = b"\0constraint";
+
+/// [`fingerprint`] as if no path were hidden: `rule_id` and path always take
+/// part. The engine keys findings by it within a run, where two hidden paths
+/// must stay apart. (It is also the fingerprint v0.21 wrote for a hidden-path
+/// finding, which baselines stopped matching in v0.23.)
+#[must_use]
+pub(crate) fn path_identity_fingerprint(
+    rule_id: &str,
+    v: &Violation,
+    file_bytes: Option<&[u8]>,
+) -> String {
     if v.is_sensitive() {
         return violation_fingerprint(
             rule_id,
@@ -108,18 +159,70 @@ pub fn fingerprint(rule_id: &str, v: &Violation, file_bytes: Option<&[u8]>) -> S
             None,
         );
     }
-    let identity_line = v
-        .range
-        .as_ref()
-        .map_or(v.line, crate::SourceRange::baseline_identity_line);
     violation_fingerprint(
         rule_id,
         v.path.as_deref(),
-        identity_line,
+        identity_line(v),
         v.baseline_key.as_deref(),
         &v.message,
         file_bytes,
     )
+}
+
+/// The line whose content identifies `v` in its fingerprint.
+fn identity_line(v: &Violation) -> Option<usize> {
+    v.range
+        .as_ref()
+        .map_or(v.line, crate::SourceRange::baseline_identity_line)
+}
+
+/// The file content [`fingerprint`] uses for `v`, read from under `root` once
+/// per path through `cache`. `None`, without reading the file, when the
+/// fingerprint leaves the content out: for a sensitive finding, one with a
+/// `baseline_key`, and one without a line. `None` also for a directory (a
+/// nested rule's entry) and for a file it cannot read within the analysis cap,
+/// with a warning that names the file unless its path is one alint hides.
+pub fn fingerprint_content<'c, S: std::hash::BuildHasher>(
+    root: &Path,
+    v: &Violation,
+    cache: &'c mut std::collections::HashMap<std::path::PathBuf, Option<Vec<u8>>, S>,
+) -> Option<&'c [u8]> {
+    if v.is_sensitive()
+        || v.baseline_key.is_some()
+        || v.path_free_identity
+        || identity_line(v).is_none()
+    {
+        return None;
+    }
+    let path = v.path.as_deref()?;
+    cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| {
+            let full = root.join(path);
+            let size = std::fs::metadata(&full)
+                .ok()
+                .filter(std::fs::Metadata::is_file)?
+                .len();
+            let reason = match crate::walker::read_for_analysis(&full, size) {
+                crate::walker::AnalysisRead::Bytes(bytes) => return Some(bytes),
+                crate::walker::AnalysisRead::Missing => return None,
+                crate::walker::AnalysisRead::TooLarge(size) => {
+                    format!("it exceeds the analysis cap ({size} bytes)")
+                }
+                crate::walker::AnalysisRead::Unreadable(error) => error.to_string(),
+            };
+            let shown = if v.path_is_sensitive() {
+                crate::CONFIGURATION_MASK.to_string()
+            } else {
+                path.display().to_string()
+            };
+            tracing::warn!(
+                path = %shown,
+                "the baseline fingerprint leaves out the content of a file it cannot read: {reason}"
+            );
+            None
+        })
+        .as_deref()
 }
 
 /// Normalise a path to stable bytes. Windows separators are rewritten to `/`;
@@ -146,13 +249,44 @@ fn normalize_path(path: &Path) -> Cow<'_, [u8]> {
     }
 }
 
-/// The bytes of 1-based line `n` in `bytes`, with a trailing `\r`
-/// stripped (the `\n` is consumed by the split). `None` if the line
-/// doesn't exist or `n == 0`.
+/// The bytes of 1-based line `n` in `bytes`, splitting on `\r\n`, `\n`, and
+/// lone `\r` (matching [`crate::location::physical_lines`]) with the line
+/// ending stripped. `None` if the line doesn't exist or `n == 0`.
 fn offending_line(bytes: &[u8], n: usize) -> Option<&[u8]> {
-    let idx = n.checked_sub(1)?;
-    let line = bytes.split(|&b| b == b'\n').nth(idx)?;
-    Some(line.strip_suffix(b"\r").unwrap_or(line))
+    let target = n.checked_sub(1)?;
+    let mut line_idx = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                if line_idx == target {
+                    return Some(&bytes[start..i]);
+                }
+                line_idx += 1;
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                if line_idx == target {
+                    return Some(&bytes[start..i]);
+                }
+                line_idx += 1;
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if line_idx == target {
+        Some(&bytes[start..])
+    } else {
+        None
+    }
 }
 
 fn to_hex(digest: &[u8]) -> String {
@@ -195,10 +329,72 @@ struct Header {
     alint_version: Option<String>,
 }
 
-/// One grandfathered violation. Matching uses **only** `fingerprint`
-/// (and `count`); `rule_id`, `path`, and `message` are advisory — they
-/// exist so a reviewer reading the file's diff can see what is being
-/// suppressed.
+/// The canonical path-free fingerprint for a hidden-path finding of `rule_id`
+/// (ADR-0030 decision 1).
+fn hidden_path_fingerprint(rule_id: &str) -> String {
+    hash_components([rule_id.as_bytes(), HIDDEN_PATH, b"sensitive"])
+}
+
+/// Maximum preferred paths accepted on a single baseline entry during load
+/// (matches the ceiling of `limits.findings_per_rule`), preventing a crafted
+/// baseline file from expanding into unbounded memory inside `serde_json`.
+const MAX_ENTRY_PATHS: usize = 1_000_000;
+
+/// Maximum total preferred paths accepted across an entire loaded baseline.
+const MAX_TOTAL_BASELINE_PATHS: usize = 2_000_000;
+
+fn deserialize_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PathsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PathsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence of repo-relative path strings")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut paths = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+            let mut seen = 0usize;
+            while let Some(raw) = seq.next_element::<String>()? {
+                seen += 1;
+                if seen > MAX_ENTRY_PATHS {
+                    return Err(serde::de::Error::custom(format!(
+                        "baseline entry exceeds maximum preferred paths limit ({MAX_ENTRY_PATHS})"
+                    )));
+                }
+                if !raw.is_empty() {
+                    let normalized = canonical_order_path(Path::new(&raw));
+                    paths.push(match normalized {
+                        Cow::Borrowed(_) => raw,
+                        Cow::Owned(s) => s,
+                    });
+                }
+            }
+            Ok(paths)
+        }
+    }
+
+    deserializer.deserialize_seq(PathsVisitor)
+}
+
+/// Whether `entry` carries a hidden-path fingerprint or redacted advisory path
+/// and therefore must never retain or consult preferred `paths` (ADR-0030).
+fn is_hidden_entry(entry: &BaselineEntry) -> bool {
+    entry.fingerprint == hidden_path_fingerprint(&entry.rule_id)
+        || entry.path.as_deref() == Some(crate::CONFIGURATION_MASK)
+}
+
+/// One grandfathered violation. Matching uses `fingerprint` and `count`,
+/// preferring visible paths listed in `paths` when present (ADR-0049);
+/// `rule_id`, `path`, and `message` are advisory: they exist so a reviewer
+/// reading the file's diff can see what is being suppressed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineEntry {
     pub rule_id: String,
@@ -210,6 +406,16 @@ pub struct BaselineEntry {
     /// Never matched on; may drift freely between regenerations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Optional sorted multiset of visible slash-normalized paths suppressed
+    /// by this entry when a fingerprint can repeat across files (e.g.
+    /// `constraint` rules; ADR-0049). Omitted for ordinary path-bound single-
+    /// file entries and always empty for hidden-path entries (ADR-0030).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_paths"
+    )]
+    pub paths: Vec<String>,
 }
 
 /// A parsed baseline: an advisory header plus the suppressed entries,
@@ -223,43 +429,71 @@ pub struct Baseline {
 impl Baseline {
     /// Build a baseline by aggregating fingerprinted violations: entries
     /// with the same fingerprint collapse into one with a `count`. The
-    /// advisory `rule_id`/`path` are invariant within a fingerprint; the
-    /// advisory `message` is the lexicographically smallest of the group, so
-    /// the file is byte-identical across regenerations regardless of the
-    /// order the engine collected violations in. Output entries are sorted
-    /// for a deterministic, merge-friendly file.
+    /// advisory `path` and `message` are pinned to the lexicographically
+    /// smallest of the group, so the file is byte-identical across
+    /// regenerations regardless of the order the engine collected violations
+    /// in. Non-hidden entries that span multiple visible paths or come from a
+    /// `path_free_identity` finding also record their sorted visible paths in
+    /// [`BaselineEntry::paths`] (ADR-0049). Output entries are sorted for a
+    /// deterministic, merge-friendly file.
     pub fn from_fingerprints<I>(alint_version: Option<String>, items: I) -> Self
     where
         I: IntoIterator<Item = FingerprintedViolation>,
     {
-        // Group by fingerprint. `rule_id` and `path` are invariant within a
-        // fingerprint (both are hashed into it), but the advisory `message`
-        // is NOT — a path-identity or shared-key group can collapse
-        // violations whose messages differ, and `items` arrives in the
-        // engine's collection order. Pin the lexicographically smallest
-        // message so the committed file is byte-identical across
-        // regenerations even if that order ever shifts.
-        let mut by_fp: BTreeMap<String, BaselineEntry> = BTreeMap::new();
+        struct Group {
+            entry: BaselineEntry,
+            visible_paths: Vec<String>,
+            any_path_free: bool,
+        }
+
+        let mut by_fp: BTreeMap<String, Group> = BTreeMap::new();
         for item in items {
-            if let Some(e) = by_fp.get_mut(&item.fingerprint) {
-                e.count += 1;
-                if item.message < e.message {
-                    e.message = item.message;
-                }
-            } else {
-                by_fp.insert(
-                    item.fingerprint.clone(),
-                    BaselineEntry {
-                        rule_id: item.rule_id,
-                        path: item.path,
-                        fingerprint: item.fingerprint,
-                        count: 1,
-                        message: item.message,
+            let is_hidden = item.fingerprint == hidden_path_fingerprint(&item.rule_id);
+            let group = by_fp
+                .entry(item.fingerprint.clone())
+                .or_insert_with(|| Group {
+                    entry: BaselineEntry {
+                        rule_id: item.rule_id.clone(),
+                        path: item.path.clone(),
+                        fingerprint: item.fingerprint.clone(),
+                        count: 0,
+                        message: item.message.clone(),
+                        paths: Vec::new(),
                     },
-                );
+                    visible_paths: Vec::new(),
+                    any_path_free: false,
+                });
+            group.entry.count = group.entry.count.saturating_add(1);
+            if item.path < group.entry.path {
+                group.entry.path.clone_from(&item.path);
+            }
+            if item.message < group.entry.message {
+                group.entry.message = item.message;
+            }
+            if !is_hidden {
+                group.any_path_free |= item.path_free_identity;
+                if let Some(path) = item.path {
+                    group.visible_paths.push(path);
+                }
             }
         }
-        let mut entries: Vec<BaselineEntry> = by_fp.into_values().collect();
+        let mut entries: Vec<BaselineEntry> = by_fp
+            .into_values()
+            .map(|mut group| {
+                if !group.visible_paths.is_empty() {
+                    group.visible_paths.sort();
+                    let multiple_distinct = group
+                        .visible_paths
+                        .first()
+                        .zip(group.visible_paths.last())
+                        .is_some_and(|(first, last)| first != last);
+                    if group.any_path_free || multiple_distinct {
+                        group.entry.paths = group.visible_paths;
+                    }
+                }
+                group.entry
+            })
+            .collect();
         entries.sort_by(|a, b| {
             a.rule_id
                 .cmp(&b.rule_id)
@@ -288,6 +522,87 @@ impl Baseline {
             out.push('\n');
         }
         out
+    }
+
+    /// Read and parse the baseline file at `path`, for `check`, `fix`,
+    /// `baseline` and the language server alike. Only a regular file (after
+    /// symlinks) of at most [`crate::MAX_ANALYZE_BYTES`] is read: a FIFO would
+    /// block the read and a device such as `/dev/zero` never ends.
+    ///
+    /// `repository_root` is `Some` when the path comes from the repository,
+    /// a config's `baseline:` key (or the default name), rather than from the
+    /// user's own `--baseline` / `--output`: the file must then resolve inside
+    /// that root and outside any Git directory there
+    /// ([`crate::resolve_named_read`]), as the file `alint baseline` writes
+    /// there must.
+    ///
+    /// # Errors
+    ///
+    /// A message naming `path` (as given) for a file that is refused, cannot
+    /// be read or does not parse.
+    pub fn load_file(path: &Path, repository_root: Option<&Path>) -> Result<Self, String> {
+        Self::load_file_redacted(path, repository_root, false)
+    }
+
+    /// Like [`Self::load_file`], replacing `path` with
+    /// [`crate::CONFIGURATION_MASK`] in every error message when `redact_path`
+    /// is true (e.g. a top-level `baseline:` value interpolated from the
+    /// environment, including values shorter than four characters).
+    #[doc(hidden)]
+    pub fn load_file_redacted(
+        path: &Path,
+        repository_root: Option<&Path>,
+        redact_path: bool,
+    ) -> Result<Self, String> {
+        let shown = if redact_path {
+            std::borrow::Cow::Borrowed(crate::CONFIGURATION_MASK)
+        } else {
+            std::borrow::Cow::Owned(path.display().to_string())
+        };
+        let read_path: Cow<'_, Path> = if let Some(root) = repository_root {
+            // Compute ONE target path for both confinement check and disk read:
+            // - absolute `path`: check & read `path` directly
+            // - relative `path` already prefixed by a relative `root`
+            //   (e.g. caller passed `root.join(b)`): strip `root` before passing
+            //   to `resolve_named_read(root, rel)` so it doesn't double-join
+            // - other relative `path` (root-relative): join with `root` for both
+            //   the check and the read so CWD != `root` can never read another file.
+            let (check_arg, resolved_read) = if path.is_absolute() {
+                (path, Cow::Borrowed(path))
+            } else if root.is_relative()
+                && !root.as_os_str().is_empty()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                (rel, Cow::Owned(root.join(rel)))
+            } else {
+                (path, Cow::Owned(root.join(path)))
+            };
+            let refusal = match crate::resolve_named_read(root, check_arg) {
+                crate::NamedRead::InRoot => None,
+                crate::NamedRead::GitDirectory => Some(
+                    "is in a Git directory, where alint never reads; the `baseline:` key \
+                     names a file in the repository",
+                ),
+                crate::NamedRead::OutsideRoot => Some(
+                    "resolves outside the repository; the `baseline:` key names a file in \
+                     the repository (`--baseline` names one anywhere)",
+                ),
+            };
+            if let Some(refusal) = refusal {
+                return Err(format!("baseline file {shown} {refusal}"));
+            }
+            resolved_read
+        } else {
+            Cow::Borrowed(path)
+        };
+        let bytes = crate::bounded_file::read_regular_capped(&read_path, crate::MAX_ANALYZE_BYTES)
+            .map_err(|e| {
+                format!("reading baseline file {shown} (run `alint baseline` to create it): {e}")
+            })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            format!("reading baseline file {shown}: stream did not contain valid UTF-8")
+        })?;
+        Self::load(&text).map_err(|e| format!("invalid baseline file {shown}: {e}"))
     }
 
     /// Parse a baseline from JSON-Lines text. The first non-empty line is
@@ -319,17 +634,56 @@ impl Baseline {
         // fields win.
         let mut entries: Vec<BaselineEntry> = Vec::new();
         let mut pos: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_paths = 0usize;
         for line in lines {
-            let entry: BaselineEntry =
+            let mut entry: BaselineEntry =
                 serde_json::from_str(line).map_err(|source| BaselineError::Parse {
                     what: "entry",
                     source,
                 })?;
+            let incoming_hidden = is_hidden_entry(&entry);
+            if incoming_hidden {
+                entry.paths.clear();
+            }
             if let Some(&i) = pos.get(&entry.fingerprint) {
                 entries[i].count = entries[i].count.saturating_add(entry.count);
+                if incoming_hidden || is_hidden_entry(&entries[i]) {
+                    total_paths = total_paths.saturating_sub(entries[i].paths.len());
+                    entries[i].paths.clear();
+                } else if !entry.paths.is_empty() {
+                    total_paths = total_paths.saturating_add(entry.paths.len());
+                    if total_paths > MAX_TOTAL_BASELINE_PATHS {
+                        return Err(BaselineError::Parse {
+                            what: "entry",
+                            source: serde::de::Error::custom(format!(
+                                "baseline exceeds maximum total preferred paths limit ({MAX_TOTAL_BASELINE_PATHS})"
+                            )),
+                        });
+                    }
+                    entries[i].paths.extend(entry.paths);
+                }
             } else {
+                if !entry.paths.is_empty() {
+                    total_paths = total_paths.saturating_add(entry.paths.len());
+                    if total_paths > MAX_TOTAL_BASELINE_PATHS {
+                        return Err(BaselineError::Parse {
+                            what: "entry",
+                            source: serde::de::Error::custom(format!(
+                                "baseline exceeds maximum total preferred paths limit ({MAX_TOTAL_BASELINE_PATHS})"
+                            )),
+                        });
+                    }
+                }
                 pos.insert(entry.fingerprint.clone(), entries.len());
                 entries.push(entry);
+            }
+        }
+        // Sort each entry's preferred paths once after merging duplicates: avoids
+        // quadratic O(K^2) re-sorting on repeated lines and enforces the sorted
+        // multiset invariant on single (non-merged) entries as well.
+        for entry in &mut entries {
+            if entry.paths.len() > 1 {
+                entry.paths.sort();
             }
         }
         Ok(Self {
@@ -343,6 +697,114 @@ impl Baseline {
     pub fn total(&self) -> u64 {
         self.entries.iter().map(|e| u64::from(e.count)).sum()
     }
+
+    /// Whether this baseline's `alint_version` header is strictly earlier than
+    /// `0.22.0`, `applied` still has live hidden-path findings, and at least
+    /// one pre-0.22 entry for a matching rule (or a `<redacted>` path) matched
+    /// nothing in `applied` (#547).
+    ///
+    /// Requiring at least one live hidden-path violation catches pre-0.22
+    /// baselines written in every historical shape (v0.20-0.21 `<redacted>`,
+    /// v0.20-0.21 pathless `null` such as `file_exists`, and v0.14-0.19
+    /// unredacted paths) while avoiding a misleading `--accept-new` hint when
+    /// a hidden-path finding was genuinely fixed.
+    #[must_use]
+    pub fn has_unmatched_pre_022_hidden_path_entries(&self, applied: &AppliedBaseline) -> bool {
+        if !self
+            .alint_version
+            .as_deref()
+            .is_some_and(is_pre_022_version)
+        {
+            return false;
+        }
+        let live_hidden_rules: std::collections::HashSet<&str> = applied
+            .live
+            .results
+            .iter()
+            .filter(|result| result.violations.iter().any(Violation::path_is_sensitive))
+            .map(|result| result.rule_id.as_ref())
+            .collect();
+        if live_hidden_rules.is_empty() {
+            return false;
+        }
+        let stale_by_fp: std::collections::HashMap<&str, u32> = applied
+            .stale
+            .iter()
+            .map(|e| (e.fingerprint.as_str(), e.count))
+            .collect();
+        self.entries.iter().any(|entry| {
+            entry.count > 0
+                && stale_by_fp.get(entry.fingerprint.as_str()).copied() == Some(entry.count)
+                && entry.fingerprint != hidden_path_fingerprint(&entry.rule_id)
+                && live_hidden_rules.contains(entry.rule_id.as_str())
+        })
+    }
+}
+
+/// Whether `version` parses as a valid SemVer-like alint version strictly
+/// earlier than `0.22.0` (`0.22.0-rc.1` counts as earlier than `0.22.0`,
+/// matching [`crate::RunningVersion`]). Rejects leading signs, whitespace,
+/// trailing prose, and oversized strings so untrusted baseline headers cannot
+/// inject text into stderr hints.
+fn is_pre_022_version(version: &str) -> bool {
+    const MAX_VERSION_LEN: usize = 64;
+    if version.is_empty() || version.len() > MAX_VERSION_LEN {
+        return false;
+    }
+    let body = version.strip_prefix('v').unwrap_or(version);
+    // Strip optional `+build` metadata (must contain only safe SemVer chars).
+    let core_and_pre = match body.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty()
+                || !build
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return false;
+            }
+            before
+        }
+        None => body,
+    };
+    // Strip optional `-prerelease` label.
+    let (core, has_prerelease) = match core_and_pre.split_once('-') {
+        Some((before, pre)) => {
+            if pre.is_empty()
+                || !pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return false;
+            }
+            (before, true)
+        }
+        None => (core_and_pre, false),
+    };
+    let parse_digits = |s: &str| -> Option<u64> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(parse_digits) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(parse_digits) else {
+        return false;
+    };
+    let patch = match parts.next() {
+        Some(raw) => {
+            let Some(p) = parse_digits(raw) else {
+                return false;
+            };
+            p
+        }
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    (major, minor) < (0, 22) || (major == 0 && minor == 22 && patch == 0 && has_prerelease)
 }
 
 /// A single fingerprinted violation, the input to [`Baseline::from_fingerprints`].
@@ -352,6 +814,31 @@ pub struct FingerprintedViolation {
     pub path: Option<String>,
     pub fingerprint: String,
     pub message: Option<String>,
+    /// Whether this violation's fingerprint leaves out its visible path (e.g.
+    /// `constraint` findings), so even a single-occurrence baseline entry
+    /// records its visible path in [`BaselineEntry::paths`] (ADR-0049).
+    pub path_free_identity: bool,
+}
+
+impl FingerprintedViolation {
+    /// Build a [`FingerprintedViolation`] from a [`Violation`] and its
+    /// computed canonical `fingerprint`.
+    #[must_use]
+    pub fn from_violation(
+        rule_id: impl Into<String>,
+        violation: &Violation,
+        fingerprint: String,
+    ) -> Self {
+        Self {
+            rule_id: rule_id.into(),
+            path: violation
+                .report_path()
+                .map(|p| canonical_order_path(p).into_owned()),
+            fingerprint,
+            message: Some(violation.message.to_string()),
+            path_free_identity: violation.path_free_identity && !violation.path_is_sensitive(),
+        }
+    }
 }
 
 /// A violation suppressed by the baseline, with the id of the rule that
@@ -401,11 +888,82 @@ pub struct AppliedBaseline {
 /// collection order. `fingerprint_of(rule_id, violation)` is supplied by
 /// the caller, which holds the file bytes the line-content discriminator
 /// needs (typically `|rid, v| fingerprint(rid, v, file_bytes_for(v))`).
+/// Build the per-fingerprint preferred-path multiset for Pass 1 of [`apply`],
+/// restricted to entries with `count > 0`, non-hidden paths, and fingerprints
+/// actually present in the current report.
+fn build_preferred_paths<'a>(
+    baseline: &'a Baseline,
+    active_fps: &std::collections::HashSet<&str>,
+) -> std::collections::HashMap<&'a str, std::collections::HashMap<&'a str, u32>> {
+    use std::collections::HashMap;
+    let mut preferred: HashMap<&'a str, HashMap<&'a str, u32>> = HashMap::new();
+    if active_fps.is_empty() {
+        return preferred;
+    }
+    for e in &baseline.entries {
+        if e.count > 0
+            && !e.paths.is_empty()
+            && active_fps.contains(e.fingerprint.as_str())
+            && !is_hidden_entry(e)
+        {
+            let counts = preferred.entry(e.fingerprint.as_str()).or_default();
+            for path in &e.paths {
+                let slot = counts.entry(path.as_str()).or_insert(0);
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    preferred
+}
+
+/// Pass 1 (ADR-0049) across the entire report: mark visible-path findings that
+/// match a preferred path recorded on the baseline entry. Hidden-path findings
+/// never enter Pass 1 (ADR-0030), checked by both `path_is_sensitive()` and
+/// the rule's canonical hidden-path fingerprint.
+fn mark_preferred_paths(
+    report: &Report,
+    prepared: &mut [(Vec<&Violation>, Vec<String>, Vec<bool>)],
+    preferred: &mut std::collections::HashMap<&str, std::collections::HashMap<&str, u32>>,
+    remaining: &mut std::collections::HashMap<&str, u32>,
+) {
+    if preferred.is_empty() {
+        return;
+    }
+    for (result, (ordered, fps, matched_preferred)) in
+        report.results.iter().zip(prepared.iter_mut())
+    {
+        let hidden_fp = hidden_path_fingerprint(&result.rule_id);
+        for (index, (v, fp)) in ordered.iter().zip(fps.iter()).enumerate() {
+            if v.path_is_sensitive() || *fp == hidden_fp {
+                continue;
+            }
+            let Some(path) = v.path.as_deref() else {
+                continue;
+            };
+            if remaining.get(fp.as_str()).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let slash = canonical_order_path(path);
+            if let Some(pref_count) = preferred
+                .get_mut(fp.as_str())
+                .and_then(|paths| paths.get_mut(slash.as_ref()))
+                .filter(|c| **c > 0)
+            {
+                *pref_count -= 1;
+                if let Some(rem) = remaining.get_mut(fp.as_str()) {
+                    *rem -= 1;
+                }
+                matched_preferred[index] = true;
+            }
+        }
+    }
+}
+
 pub fn apply<F>(report: &Report, baseline: &Baseline, mut fingerprint_of: F) -> AppliedBaseline
 where
     F: FnMut(&str, &Violation) -> String,
 {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     // Remaining suppression budget per fingerprint, drawn down as we go.
     let mut remaining: HashMap<&str, u32> = baseline
@@ -414,24 +972,50 @@ where
         .map(|e| (e.fingerprint.as_str(), e.count))
         .collect();
 
+    // Order each rule's violations deterministically and compute their
+    // fingerprints once across the report. Collecting the active fingerprints
+    // first lets us build `preferred` ONLY for entries actually referenced by
+    // this report (avoiding O(baseline) allocation on single-rule `fix` passes
+    // or clean runs, and ignoring entries with `count == 0`).
+    let mut prepared: Vec<(Vec<&Violation>, Vec<String>, Vec<bool>)> =
+        Vec::with_capacity(report.results.len());
+    for result in &report.results {
+        let mut ordered: Vec<&Violation> = result.violations.iter().collect();
+        ordered.sort_by_cached_key(|v| order_key(v));
+        let fps: Vec<String> = ordered
+            .iter()
+            .map(|v| fingerprint_of(&result.rule_id, v))
+            .collect();
+        let matched = vec![false; ordered.len()];
+        prepared.push((ordered, fps, matched));
+    }
+    let active_fps: HashSet<&str> = prepared
+        .iter()
+        .flat_map(|(_, fps, _)| fps.iter().map(String::as_str))
+        .collect();
+    let mut preferred = build_preferred_paths(baseline, &active_fps);
+    mark_preferred_paths(report, &mut prepared, &mut preferred, &mut remaining);
+
+    // Pass 2 across the entire report: emit Pass-1 suppressions and fill any
+    // remaining budget in deterministic order so both `suppressed` and `live`
+    // preserve order.
     let mut suppressed = Vec::new();
     let mut suppressed_total = 0u64;
     let mut live_results = Vec::with_capacity(report.results.len());
     let mut live_fingerprints: Vec<Vec<String>> = Vec::with_capacity(report.results.len());
 
-    for result in &report.results {
-        // Stable match order so suppression is deterministic regardless
-        // of the engine's parallel collection order. `sort_by_cached_key`
-        // computes each key once (one path allocation per violation) rather
-        // than on every comparison.
-        let mut ordered: Vec<&Violation> = result.violations.iter().collect();
-        ordered.sort_by_cached_key(|v| order_key(v));
-
+    for (result, (ordered, fps, matched_preferred)) in report.results.iter().zip(prepared) {
         let mut live = Vec::new();
         let mut live_fps = Vec::new();
-        for v in ordered {
-            let fp = fingerprint_of(&result.rule_id, v);
-            if let Some(count) = remaining.get_mut(fp.as_str()).filter(|c| **c > 0) {
+        for ((v, fp), from_pass1) in ordered.into_iter().zip(fps).zip(matched_preferred) {
+            if from_pass1 {
+                suppressed_total += 1;
+                suppressed.push(SuppressedViolation {
+                    rule_id: result.rule_id.clone(),
+                    violation: v.clone(),
+                    fingerprint: fp,
+                });
+            } else if let Some(count) = remaining.get_mut(fp.as_str()).filter(|c| **c > 0) {
                 *count -= 1;
                 suppressed_total += 1;
                 suppressed.push(SuppressedViolation {
@@ -458,6 +1042,7 @@ where
             let unfilled = remaining.get(e.fingerprint.as_str()).copied().unwrap_or(0);
             (unfilled > 0).then(|| BaselineEntry {
                 count: unfilled,
+                paths: Vec::new(),
                 ..e.clone()
             })
         })
@@ -474,736 +1059,75 @@ where
     }
 }
 
-/// Deterministic match-order key for a violation: by path, then line,
-/// column, and message. Used only to order suppression, not the hash.
-fn order_key(v: &Violation) -> (Option<String>, usize, usize, &str) {
+/// Canonical slash-separated path string for deterministic cross-platform
+/// ordering shared between [`apply`] and output occurrence numbering.
+#[doc(hidden)]
+#[must_use]
+pub fn canonical_order_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if std::path::MAIN_SEPARATOR == '/' {
+        text
+    } else {
+        std::borrow::Cow::Owned(text.replace(std::path::MAIN_SEPARATOR, "/"))
+    }
+}
+
+/// Deterministic match-order key for a violation: by slash-normalized path,
+/// then line, column, and message. Used only to order suppression, not the hash.
+fn order_key(v: &Violation) -> (Option<std::borrow::Cow<'_, str>>, usize, usize, &str) {
     (
-        v.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        v.path.as_deref().map(canonical_order_path),
         v.line.unwrap_or(0),
         v.column.unwrap_or(0),
         v.message.as_ref(),
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fp(
-        rule: &str,
-        path: Option<&str>,
-        line: Option<usize>,
-        key: Option<&str>,
-        msg: &str,
-        bytes: Option<&[u8]>,
-    ) -> String {
-        violation_fingerprint(rule, path.map(Path::new), line, key, msg, bytes)
+/// The baseline file's path relative to the lint `root`, as a walk-exclude
+/// pattern ([`crate::WalkOptions::extra_ignores`]) that matches only that file,
+/// so a broad-glob content rule can't lint alint's own committed JSON-Lines
+/// artifact as a spurious "new" violation. `None` when the baseline lives
+/// outside the root (then it isn't walked anyway) or doesn't exist yet (the
+/// missing-baseline error surfaces at load time).
+#[must_use]
+pub fn walk_exclude(root: &Path, baseline: &Path) -> Option<String> {
+    let root_abs = root.canonicalize().ok()?;
+    // Ensure the baseline entry exists (without following a final symlink so an
+    // in-repo symlink `.alint-baseline.json -> baselines/prod.json` excludes the
+    // symlink's own repo-relative path rather than its target).
+    let meta = baseline.symlink_metadata().ok()?;
+    let base_abs = if meta.file_type().is_symlink() {
+        let name = baseline.file_name()?;
+        let parent = baseline
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parent.canonicalize().ok()?.join(name)
+    } else {
+        baseline.canonicalize().ok()?
+    };
+    let rel = base_abs.strip_prefix(&root_abs).ok()?;
+    // Root-anchored (leading `/`): the walker turns this into an override
+    // `!/…` that matches ONLY the baseline at the repo root, never a same-named
+    // file in a subdirectory. Without the anchor a separator-less pattern
+    // matches at any depth, silently dropping a real violation in e.g.
+    // `sub/.alint-baseline.json`. Each name is escaped, so `[`, `*` or `\` in
+    // it match only themselves.
+    let mut pattern = String::new();
+    for name in rel {
+        pattern.push('/');
+        pattern.push_str(&crate::template::glob_escape(&name.to_string_lossy()));
     }
-
-    #[test]
-    fn fingerprint_of_an_ordinary_path_is_pinned() {
-        // Compatibility pin: existing `.alint-baseline` files hold these exact
-        // digests, so a change to path normalization must not move them (audit
-        // 2026-10 finding 10 changed only the backslash case below).
-        assert_eq!(
-            fp("r", Some("src/a.rs"), None, None, "m", None),
-            "e442d61e4daffddbab1d9ef55e55aef8974c9cf2983570b0cbbf6e8b869c1817"
-        );
-        assert_eq!(
-            fp(
-                "r",
-                Some("src/a.rs"),
-                Some(2),
-                None,
-                "m",
-                Some(b"x\nbad\ny")
-            ),
-            "232ea2d0041a143141b5bf4abadf6334080156e142cca88872c37497635b3dd4"
-        );
+    // An ignore pattern drops trailing whitespace; a class keeps it.
+    if let Some(last) = pattern.chars().last().filter(|c| c.is_whitespace()) {
+        pattern.pop();
+        pattern.push('[');
+        pattern.push(last);
+        pattern.push(']');
     }
-
-    #[test]
-    fn backslash_is_a_separator_only_on_windows() {
-        // Audit 2026-10 finding 10: `\` was rewritten to `/` on every OS, so on
-        // unix (where `\` is a legal filename byte) `a\b.txt` and the different
-        // file `a/b.txt` shared one fingerprint -- a baseline entry for one
-        // grandfathered the other, and the fix merge conflated them.
-        let slash = fp("r", Some("a/b.txt"), None, None, "m", None);
-        let back = fp("r", Some("a\\b.txt"), None, None, "m", None);
-        if cfg!(windows) {
-            assert_eq!(slash, back, "on Windows `\\` IS the separator");
-        } else {
-            assert_ne!(slash, back, "on unix `a\\b.txt` is a different file");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn distinct_non_utf8_paths_have_distinct_fingerprints() {
-        use std::os::unix::ffi::OsStringExt as _;
-
-        let first = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
-            b'a', b'/', 0x80, b'.', b'r', b's',
-        ]));
-        let second = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
-            b'a', b'/', 0x81, b'.', b'r', b's',
-        ]));
-        assert_eq!(first.to_string_lossy(), second.to_string_lossy());
-        assert_ne!(
-            violation_fingerprint("r", Some(&first), None, None, "m", None),
-            violation_fingerprint("r", Some(&second), None, None, "m", None),
-            "lossy path rendering must not merge distinct Unix filenames"
-        );
-    }
-
-    #[test]
-    fn fingerprint_is_stable_and_64_hex() {
-        let a = fp("r", Some("a.rs"), Some(2), None, "m", Some(b"x\nbad\ny"));
-        let b = fp("r", Some("a.rs"), Some(2), None, "m", Some(b"x\nbad\ny"));
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn line_number_is_excluded_only_content_matters() {
-        // Same offending content, different line position → same hash.
-        let high = fp("r", Some("a.rs"), Some(2), None, "m", Some(b"x\nbad\n"));
-        let low = fp(
-            "r",
-            Some("a.rs"),
-            Some(4),
-            None,
-            "m",
-            Some(b"q\nw\ne\nbad\n"),
-        );
-        assert_eq!(high, low);
-    }
-
-    #[test]
-    fn crlf_and_lf_offending_lines_match() {
-        let lf = fp("r", Some("a.rs"), Some(1), None, "m", Some(b"bad\nrest"));
-        let crlf = fp("r", Some("a.rs"), Some(1), None, "m", Some(b"bad\r\nrest"));
-        assert_eq!(lf, crlf, "trailing \\r must be stripped from the content");
-    }
-
-    #[test]
-    fn editing_the_offending_line_changes_the_hash() {
-        let before = fp("r", Some("a.rs"), Some(1), None, "m", Some(b"bad\n"));
-        let after = fp("r", Some("a.rs"), Some(1), None, "m", Some(b"worse\n"));
-        assert_ne!(before, after);
-    }
-
-    #[test]
-    fn baseline_key_takes_precedence_over_content() {
-        // Same key, different file content → same hash (key wins).
-        let a = fp(
-            "r",
-            Some("a.rs"),
-            Some(1),
-            Some("$.license"),
-            "m",
-            Some(b"aaa\n"),
-        );
-        let b = fp(
-            "r",
-            Some("a.rs"),
-            Some(1),
-            Some("$.license"),
-            "m",
-            Some(b"bbb\n"),
-        );
-        assert_eq!(a, b);
-        // Different key → different hash.
-        let c = fp(
-            "r",
-            Some("a.rs"),
-            Some(1),
-            Some("$.private"),
-            "m",
-            Some(b"aaa\n"),
-        );
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn path_shape_default_ignores_message() {
-        // v3: a path-bearing, key-less, line-less violation's identity is
-        // (rule_id, path); the (volatile) message is NOT hashed. Two
-        // different messages on the same path → the SAME fingerprint.
-        let a = fp(
-            "r",
-            Some("a.rs"),
-            None,
-            None,
-            "has 320 lines (max 300)",
-            None,
-        );
-        let b = fp(
-            "r",
-            Some("a.rs"),
-            None,
-            None,
-            "has 999 lines (max 300)",
-            None,
-        );
-        assert_eq!(a, b, "message must not affect a path-only fingerprint");
-        // A different path → a different fingerprint.
-        let c = fp(
-            "r",
-            Some("b.rs"),
-            None,
-            None,
-            "has 320 lines (max 300)",
-            None,
-        );
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn message_fallback_only_when_no_path() {
-        // The message is the discriminator ONLY for a no-path, no-line,
-        // no-key violation (the anti-panic branch).
-        let a = fp("r", None, None, None, "multiple lockfiles", None);
-        let b = fp("r", None, None, None, "multiple lockfiles", None);
-        let c = fp("r", None, None, None, "something else", None);
-        assert_eq!(a, b);
-        assert_ne!(a, c, "no-path violations still distinguish by message");
-    }
-
-    #[test]
-    fn length_prefix_prevents_concatenation_collisions() {
-        // ("ab","c") vs ("a","bc") must not collide via the join.
-        let x = fp("ab", Some("c"), None, None, "m", None);
-        let y = fp("a", Some("bc"), None, None, "m", None);
-        assert_ne!(x, y);
-        // Same for baseline_key components: {"a b"} vs {"a","b"}-joined.
-        let p = fp("r", None, None, Some("a b"), "m", None);
-        let q = fp("r", None, None, Some("a"), "b", None); // "b" is the message, unused since key set
-        assert_ne!(p, q);
-    }
-
-    #[test]
-    fn paths_normalize_to_forward_slashes() {
-        let unix = violation_fingerprint("r", Some(Path::new("a/b.rs")), None, None, "m", None);
-        // On Windows a backslash path hashes the same as its forward-slash form
-        // (so a baseline is portable across OSes); on unix `\` is a filename
-        // byte, so it must NOT fold (see `backslash_is_a_separator_only_on_windows`).
-        let win = violation_fingerprint("r", Some(Path::new("a\\b.rs")), None, None, "m", None);
-        assert_eq!(unix == win, cfg!(windows));
-    }
-
-    #[test]
-    fn missing_line_falls_through_to_path_identity() {
-        // line points past EOF → no content → path identity (v3), no panic.
-        let a = fp(
-            "r",
-            Some("a.rs"),
-            Some(99),
-            None,
-            "msg",
-            Some(b"only\none\n"),
-        );
-        let b = fp("r", Some("a.rs"), None, None, "msg", None);
-        assert_eq!(a, b);
-        // The message is irrelevant in this branch (path identity wins).
-        let c = fp(
-            "r",
-            Some("a.rs"),
-            Some(99),
-            None,
-            "different message",
-            Some(b"only\none\n"),
-        );
-        assert_eq!(a, c);
-    }
-
-    #[test]
-    fn ranges_related_locations_and_fix_keys_do_not_change_existing_fingerprints() {
-        let original = Violation::new("bad")
-            .with_path(Path::new("a.rs"))
-            .with_location(2, 1);
-        let enriched = original
-            .clone()
-            .with_range(crate::SourceRange::new(3, 1, 3, 2).unwrap())
-            .with_related_location(crate::RelatedLocation::new("b.rs", "secondary"))
-            .with_fix_key("occurrence\0one");
-
-        assert_eq!(
-            fingerprint("rule", &original, Some(b"ok\nbad\nmore\n")),
-            fingerprint("rule", &enriched, Some(b"ok\nbad\nmore\n"))
-        );
-    }
-
-    #[test]
-    fn adding_a_range_to_path_only_finding_preserves_path_identity() {
-        let original = Violation::new("bad").with_path(Path::new("a.rs"));
-        let enriched = original
-            .clone()
-            .with_range(crate::SourceRange::new(2, 1, 2, 2).unwrap());
-        assert_eq!(
-            fingerprint("rule", &original, Some(b"ok\nbad\n")),
-            fingerprint("rule", &enriched, Some(b"ok\nbad\n"))
-        );
-    }
-
-    #[test]
-    fn sensitive_fingerprint_ignores_message_key_and_file_bytes() {
-        let make = |message: &str, key: &str, line: usize| {
-            let mut violation = Violation::new(message.to_string())
-                .with_path(std::path::PathBuf::from("secrets.env"))
-                .with_location(line, 1)
-                .with_baseline_key(key.to_string());
-            violation.redact_message("rule");
-            violation
-        };
-        let first = make("TOKEN_VALUE_DO_NOT_REPORT", "raw-key-one", 1);
-        let second = make("different secret", "raw-key-two", 2);
-        assert_eq!(
-            fingerprint("rule", &first, Some(b"TOKEN_VALUE_DO_NOT_REPORT\nother\n")),
-            fingerprint("rule", &second, Some(b"other\ndifferent secret\n")),
-        );
-    }
-
-    fn item(rule: &str, path: Option<&str>, fp: &str) -> FingerprintedViolation {
-        FingerprintedViolation {
-            rule_id: rule.into(),
-            path: path.map(str::to_string),
-            fingerprint: fp.into(),
-            message: Some("m".into()),
-        }
-    }
-
-    #[test]
-    fn aggregate_collapses_identical_fingerprints_into_counts() {
-        let b = Baseline::from_fingerprints(
-            None,
-            vec![
-                item("r", Some("a.rs"), "ff"),
-                item("r", Some("a.rs"), "ff"),
-                item("r", Some("a.rs"), "ff"),
-                item("r", Some("b.rs"), "aa"),
-            ],
-        );
-        assert_eq!(b.entries.len(), 2);
-        let ff = b.entries.iter().find(|e| e.fingerprint == "ff").unwrap();
-        assert_eq!(ff.count, 3);
-        assert_eq!(b.total(), 4);
-    }
-
-    #[test]
-    fn jsonl_round_trips_and_is_deterministic() {
-        let b = Baseline::from_fingerprints(
-            Some("0.13.0".into()),
-            vec![
-                item("z-rule", Some("z.rs"), "fff"),
-                item("a-rule", None, "aaa"),
-                item("a-rule", None, "aaa"),
-            ],
-        );
-        let text = b.to_jsonl();
-        // Header first, then one entry per line.
-        assert!(
-            text.lines()
-                .next()
-                .unwrap()
-                .contains("\"schema_version\":1")
-        );
-        let parsed = Baseline::load(&text).unwrap();
-        assert_eq!(parsed, b);
-        // Byte-identical re-serialization (deterministic sort).
-        assert_eq!(parsed.to_jsonl(), text);
-        // Sorted by rule_id: a-rule before z-rule.
-        assert_eq!(parsed.entries[0].rule_id, "a-rule");
-        assert_eq!(parsed.entries[0].count, 2);
-    }
-
-    #[test]
-    fn load_rejects_unsupported_schema_version() {
-        let text = "{\"schema_version\":999}\n";
-        match Baseline::load(text) {
-            Err(BaselineError::UnsupportedSchema { found: 999 }) => {}
-            other => panic!("expected UnsupportedSchema, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn load_rejects_empty_and_malformed() {
-        assert!(matches!(Baseline::load("   \n"), Err(BaselineError::Empty)));
-        assert!(matches!(
-            Baseline::load("not json\n"),
-            Err(BaselineError::Parse { what: "header", .. })
-        ));
-        let bad_entry = format!("{{\"schema_version\":{SCHEMA_VERSION}}}\nnope\n");
-        assert!(matches!(
-            Baseline::load(&bad_entry),
-            Err(BaselineError::Parse { what: "entry", .. })
-        ));
-    }
-
-    #[test]
-    fn fingerprint_violation_wrapper_reads_fields_incl_baseline_key() {
-        use std::path::Path as P;
-        // Wrapper agrees with the decomposed call for a line violation.
-        let v = Violation::new("msg")
-            .with_path(P::new("a.rs"))
-            .with_location(2, 1);
-        let bytes = b"x\nbad\ny";
-        assert_eq!(
-            fingerprint("r", &v, Some(bytes)),
-            fp("r", Some("a.rs"), Some(2), None, "msg", Some(bytes))
-        );
-        // A baseline_key overrides the line content.
-        let keyed = Violation::new("msg")
-            .with_path(P::new("a.rs"))
-            .with_location(2, 1)
-            .with_baseline_key("$.license");
-        assert_eq!(
-            fingerprint("r", &keyed, Some(bytes)),
-            fp(
-                "r",
-                Some("a.rs"),
-                Some(2),
-                Some("$.license"),
-                "msg",
-                Some(bytes)
-            )
-        );
-        assert_ne!(
-            fingerprint("r", &keyed, Some(bytes)),
-            fingerprint("r", &v, Some(bytes))
-        );
-    }
-
-    #[test]
-    fn empty_baseline_is_valid_and_suppresses_nothing() {
-        let text = format!("{{\"schema_version\":{SCHEMA_VERSION}}}\n");
-        let b = Baseline::load(&text).unwrap();
-        assert_eq!(b.entries, Vec::new());
-        assert_eq!(b.total(), 0);
-    }
-
-    #[test]
-    fn load_sums_duplicate_fingerprints() {
-        // Two entries with the SAME fingerprint (e.g. a git merge of two
-        // baselines that each recorded the finding) must SUM, not
-        // last-writer-wins, so the suppression budget is the total.
-        let text = format!(
-            "{{\"schema_version\":{SCHEMA_VERSION}}}\n\
-             {{\"rule_id\":\"r\",\"fingerprint\":\"ff\",\"count\":2}}\n\
-             {{\"rule_id\":\"r\",\"fingerprint\":\"ff\",\"count\":3}}\n"
-        );
-        let b = Baseline::load(&text).unwrap();
-        assert_eq!(b.entries.len(), 1, "duplicates collapse to one entry");
-        assert_eq!(b.entries[0].count, 5, "counts sum (2 + 3)");
-        assert_eq!(b.total(), 5);
-    }
-
-    #[test]
-    fn from_fingerprints_advisory_message_is_order_independent() {
-        // A path-identity group collapses violations whose messages differ;
-        // the committed advisory message must not depend on input order.
-        let mk = |msg: &str| FingerprintedViolation {
-            rule_id: "r".into(),
-            path: Some("a.rs".into()),
-            fingerprint: "shared".into(),
-            message: Some(msg.into()),
-        };
-        let one = Baseline::from_fingerprints(None, vec![mk("zeta"), mk("alpha")]);
-        let two = Baseline::from_fingerprints(None, vec![mk("alpha"), mk("zeta")]);
-        assert_eq!(one, two, "advisory message must not depend on input order");
-        assert_eq!(one.entries.len(), 1);
-        assert_eq!(one.entries[0].count, 2);
-        assert_eq!(
-            one.entries[0].message.as_deref(),
-            Some("alpha"),
-            "the lexicographically smallest message is pinned"
-        );
-    }
-
-    // ─── apply (the suppression transform) ──────────────────────────
-
-    use crate::Level;
-    use crate::report::Report;
-    use crate::rule::RuleResult;
-
-    /// A report with one rule emitting violations `(message, line)`.
-    fn report(rule: &str, level: Level, vs: &[(&str, Option<usize>)]) -> Report {
-        let raw = vs
-            .iter()
-            .map(|(m, line)| {
-                let v = Violation::new((*m).to_string()).with_path(Path::new("f.rs"));
-                match line {
-                    Some(l) => v.with_location(*l, 1),
-                    None => v,
-                }
-            })
-            .collect();
-        Report {
-            results: vec![RuleResult::new(
-                std::sync::Arc::from(rule),
-                level,
-                None,
-                raw,
-                false,
-            )],
-        }
-    }
-
-    fn entry(fp: &str, count: u32) -> BaselineEntry {
-        BaselineEntry {
-            rule_id: "r".into(),
-            path: None,
-            fingerprint: fp.into(),
-            count,
-            message: None,
-        }
-    }
-
-    // Stub fingerprinter: each distinct message is its own fingerprint;
-    // identical messages collide (the count/tie-break case). Decouples
-    // the transform test from the hash.
-    fn by_message(_rule: &str, v: &Violation) -> String {
-        v.message.to_string()
-    }
-
-    #[test]
-    fn apply_suppresses_up_to_count_then_reports_new() {
-        let rep = report(
-            "r",
-            Level::Error,
-            &[("X", Some(1)), ("X", Some(2)), ("X", Some(3))],
-        );
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("X", 2)],
-        };
-        let out = apply(&rep, &base, by_message);
-        assert_eq!(out.suppressed_total, 2);
-        assert_eq!(out.live.total_violations(), 1, "the 3rd X is new");
-        assert_eq!(out.stale, Vec::new());
-    }
-
-    #[test]
-    fn apply_reports_unbaselined_as_new() {
-        let rep = report("r", Level::Error, &[("Y", Some(1))]);
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("X", 5)],
-        };
-        let out = apply(&rep, &base, by_message);
-        assert_eq!(out.suppressed_total, 0);
-        assert_eq!(out.live.total_violations(), 1);
-        // X matched nothing → stale with its full count.
-        assert_eq!(out.stale.len(), 1);
-        assert_eq!(out.stale[0].count, 5);
-    }
-
-    #[test]
-    fn apply_detects_partial_stale() {
-        let rep = report("r", Level::Error, &[("X", Some(1))]);
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("X", 3)],
-        };
-        let out = apply(&rep, &base, by_message);
-        assert_eq!(out.suppressed_total, 1);
-        assert_eq!(out.live.total_violations(), 0);
-        assert_eq!(out.stale.len(), 1);
-        assert_eq!(out.stale[0].count, 2, "unfilled remainder");
-    }
-
-    #[test]
-    fn apply_tiebreak_is_deterministic_by_line() {
-        // Same message (same fp), three lines, baseline count 1.
-        let rep = report(
-            "r",
-            Level::Error,
-            &[("X", Some(50)), ("X", Some(1)), ("X", Some(10))],
-        );
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("X", 1)],
-        };
-        let out = apply(&rep, &base, by_message);
-        assert_eq!(out.suppressed_total, 1);
-        // The lowest-ordered occurrence (line 1) is suppressed; lines
-        // 10 and 50 remain live, in sorted order.
-        let live_lines: Vec<usize> = out.live.results[0]
-            .violations
-            .iter()
-            .map(|v| v.line.unwrap())
-            .collect();
-        assert_eq!(live_lines, vec![10, 50]);
-        assert_eq!(out.suppressed[0].violation.line, Some(1));
-    }
-
-    #[test]
-    fn apply_empty_baseline_leaves_everything_live() {
-        let rep = report("r", Level::Error, &[("X", Some(1)), ("Y", Some(2))]);
-        let out = apply(&rep, &Baseline::default(), by_message);
-        assert_eq!(out.suppressed_total, 0);
-        assert_eq!(out.live.total_violations(), 2);
-        assert_eq!(out.stale, Vec::new());
-    }
-
-    #[test]
-    fn apply_preserves_notes_without_fingerprinting_or_suppressing_them() {
-        let rep = Report {
-            results: vec![RuleResult::new(
-                "r".into(),
-                Level::Error,
-                None,
-                vec![
-                    Violation::new("X"),
-                    Violation::new("bounded detail").as_analysis_truncated_note(),
-                ],
-                false,
-            )],
-        };
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("X", 1)],
-        };
-        let mut fingerprint_calls = 0;
-        let out = apply(&rep, &base, |rule, violation| {
-            fingerprint_calls += 1;
-            by_message(rule, violation)
-        });
-
-        assert_eq!(fingerprint_calls, 1, "notes are not baseline candidates");
-        assert!(out.live.results[0].violations.is_empty());
-        assert_eq!(out.live.total_notes(), 1);
-        assert_eq!(
-            out.live.results[0].notes[0].note_kind(),
-            Some(crate::NoteKind::AnalysisTruncated)
-        );
-    }
-
-    #[test]
-    fn apply_suppressing_all_errors_clears_the_exit_signal() {
-        let rep = report("r", Level::Error, &[("X", Some(1))]);
-        assert!(rep.has_errors());
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("X", 1)],
-        };
-        let out = apply(&rep, &base, by_message);
-        assert!(
-            !out.live.has_errors(),
-            "a fully-baselined error report must exit clean"
-        );
-    }
-
-    #[test]
-    fn apply_honors_summed_budget_from_merged_duplicates() {
-        // A merged baseline with the same fingerprint twice (2 + 3) must
-        // suppress all five occurrences, not just the last writer's three.
-        let text = format!(
-            "{{\"schema_version\":{SCHEMA_VERSION}}}\n\
-             {{\"rule_id\":\"r\",\"fingerprint\":\"X\",\"count\":2}}\n\
-             {{\"rule_id\":\"r\",\"fingerprint\":\"X\",\"count\":3}}\n"
-        );
-        let base = Baseline::load(&text).unwrap();
-        let rep = report(
-            "r",
-            Level::Error,
-            &[
-                ("X", Some(1)),
-                ("X", Some(2)),
-                ("X", Some(3)),
-                ("X", Some(4)),
-                ("X", Some(5)),
-            ],
-        );
-        let out = apply(&rep, &base, by_message);
-        assert_eq!(out.suppressed_total, 5, "summed budget suppresses all five");
-        assert_eq!(out.live.total_violations(), 0);
-        assert_eq!(out.stale, Vec::new());
-    }
-
-    #[test]
-    fn apply_live_fingerprints_align_with_live_violations() {
-        // Two rules, each with one suppressed + one live finding. Every
-        // stored live fingerprint must equal recomputing it on the SAME
-        // live violation it sits beside — the invariant the SARIF/JSON
-        // formatters rely on via positional indexing.
-        let lined = |m: &str, l: usize| {
-            Violation::new(m.to_string())
-                .with_path(Path::new("f.rs"))
-                .with_location(l, 1)
-        };
-        let r1 = RuleResult::new(
-            std::sync::Arc::from("r1"),
-            Level::Error,
-            None,
-            vec![lined("A", 1), lined("B", 2)],
-            false,
-        );
-        let r2 = RuleResult::new(
-            std::sync::Arc::from("r2"),
-            Level::Error,
-            None,
-            vec![lined("C", 1), lined("D", 2)],
-            false,
-        );
-        let rep = Report {
-            results: vec![r1, r2],
-        };
-        // Baseline A and C (by_message fingerprints) → B and D stay live.
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("A", 1), entry("C", 1)],
-        };
-        let out = apply(&rep, &base, by_message);
-        for (ri, rr) in out.live.results.iter().enumerate() {
-            for (vi, v) in rr.violations.iter().enumerate() {
-                assert_eq!(
-                    out.live_fingerprints[ri][vi],
-                    by_message(&rr.rule_id, v),
-                    "live_fingerprints[{ri}][{vi}] must match its own violation"
-                );
-            }
-        }
-        assert_eq!(out.live.results[0].violations[0].message.as_ref(), "B");
-        assert_eq!(out.live.results[1].violations[0].message.as_ref(), "D");
-    }
-
-    #[test]
-    fn apply_never_fingerprints_or_suppresses_analysis_failures() {
-        use crate::AnalysisFailureKind;
-
-        let rep = Report {
-            results: vec![RuleResult::new(
-                std::sync::Arc::from("r"),
-                Level::Warning,
-                None,
-                vec![
-                    Violation::new("same").with_path(Path::new("f.rs")),
-                    Violation::new("same")
-                        .with_path(Path::new("f.rs"))
-                        .as_analysis_failure(AnalysisFailureKind::ResourceRead),
-                ],
-                false,
-            )],
-        };
-        let base = Baseline {
-            alint_version: None,
-            entries: vec![entry("same", 2)],
-        };
-        let mut fingerprint_calls = 0;
-        let out = apply(&rep, &base, |rule, violation| {
-            fingerprint_calls += 1;
-            by_message(rule, violation)
-        });
-
-        assert_eq!(
-            fingerprint_calls, 1,
-            "only policy violations are fingerprinted"
-        );
-        assert_eq!(out.suppressed_total, 1);
-        assert!(out.live.results[0].violations.is_empty());
-        assert_eq!(out.live.results[0].analysis_failures.len(), 1);
-        assert!(out.live.has_errors(), "baseline cannot downgrade a failure");
-    }
+    Some(pattern)
 }
+
+#[cfg(test)]
+#[path = "baseline_tests.rs"]
+mod tests;

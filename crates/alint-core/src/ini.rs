@@ -66,7 +66,7 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
     // Tolerate a leading UTF-8 BOM (some Windows editors add one). Without this
     // the first key parses as `\u{feff}key` -- a silent mis-parse, since
     // `str::trim` does NOT strip U+FEFF (it is not White_Space).
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.trim_start_matches('\u{feff}');
     let mut root = Map::new();
     // The current section name; `None` is the global (pre-section) scope, whose
     // keys live at the top level of `root`.
@@ -124,8 +124,10 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
         // `key = value` / `key : value`: split on the earliest separator so a value
         // containing the other separator (a URL's `:`, a query's `=`) survives.
         let Some(idx) = line.find(['=', ':']) else {
+            // The line is not quoted: it may be part of a value, such as a
+            // multi-line secret.
             return Err(format!(
-                "line {lineno}: expected `key = value` (or `key : value`), found `{line}`"
+                "line {lineno}: expected `key = value` (or `key : value`)"
             ));
         };
         let key = line[..idx].trim();
@@ -195,6 +197,105 @@ fn insert_dup_aware(scope: &mut Map<String, Value>, key: String, value: String) 
             scope.insert(key, Value::String(value));
         }
     }
+}
+
+/// One spanned INI key-value entry yielded by [`for_each_entry`].
+pub(crate) struct IniEntry<'a> {
+    /// Section name (`None` for global pre-section keys).
+    pub(crate) section: Option<&'a str>,
+    pub(crate) key: &'a str,
+    pub(crate) key_span: crate::extract::ByteSpan,
+}
+
+/// Validate `text` and visit every INI assignment in source order with its
+/// exact byte span in `text` (honoring leading UTF-8 BOMs, LF/CRLF/CR physical
+/// lines, comments, repeated `[section]` headers, global-vs-section conflict
+/// checks, and indentation-continued multi-line values).
+///
+/// Mirrors [`parse`] + [`crate::structured_format::Format::Ini`] empty-file
+/// handling in a single streaming pass without materializing a JSON tree.
+pub(crate) fn for_each_entry<'a>(
+    text: &'a str,
+    mut visit: impl FnMut(IniEntry<'a>),
+) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    let stripped = text.trim_start_matches('\u{feff}');
+    if stripped.len() > crate::structured_format::MAX_STRUCTURED_BYTES {
+        return Err(format!(
+            "input exceeds the maximum supported size for a structured document ({} bytes)",
+            crate::structured_format::MAX_STRUCTURED_BYTES
+        ));
+    }
+    if stripped
+        .trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let base = text.len() - stripped.len();
+    let mut global_keys: HashSet<&str> = HashSet::new();
+    let mut section: Option<&str> = None;
+    let mut has_cur_key = false;
+    let mut cur_indent = 0usize;
+    for (i, (line_start, raw)) in crate::physical_lines(stripped).enumerate() {
+        let lineno = i + 1;
+        let indent = raw
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if has_cur_key && indent > cur_indent {
+            continue;
+        }
+        let trim_start = raw.len() - raw.trim_start().len();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let Some(name_raw) = rest.strip_suffix(']') else {
+                return Err(format!(
+                    "line {lineno}: malformed section header `{trimmed}` (expected `[name]`)"
+                ));
+            };
+            let name = name_raw.trim();
+            if global_keys.contains(name) {
+                return Err(format!(
+                    "line {lineno}: section `[{name}]` conflicts with a \
+                     top-level key of the same name"
+                ));
+            }
+            section = Some(name);
+            has_cur_key = false;
+            continue;
+        }
+        let Some(sep) = trimmed.find(['=', ':']) else {
+            return Err(format!(
+                "line {lineno}: expected `key = value` (or `key : value`)"
+            ));
+        };
+        let before = &trimmed[..sep];
+        let key_lead = before.len() - before.trim_start().len();
+        let key = before.trim();
+        if key.is_empty() {
+            return Err(format!(
+                "line {lineno}: empty key before `{}`",
+                &trimmed[sep..=sep]
+            ));
+        }
+        if section.is_none() {
+            global_keys.insert(key);
+        }
+        let key_start = base + line_start + trim_start + key_lead;
+        visit(IniEntry {
+            section,
+            key,
+            key_span: crate::extract::ByteSpan::new(key_start, key_start + key.len()),
+        });
+        has_cur_key = true;
+        cur_indent = indent;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,12 +7,12 @@
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/asamarts/alint.git",
+    "url": "https://github.com/zeropier/alint.git",
     "directory": "editors/vscode"
   },
   "homepage": "https://alint.org",
   "bugs": {
-    "url": "https://github.com/asamarts/alint/issues"
+    "url": "https://github.com/zeropier/alint/issues"
   },
   "engines": {
     "vscode": "^1.91.0"
@@ -29,8 +29,21 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "workspaceContains:**/.alint.yml"
+    "workspaceContains:**/.alint.yml",
+    "workspaceContains:**/.alint.yaml",
+    "workspaceContains:**/alint.yml",
+    "workspaceContains:**/alint.yaml"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In Restricted Mode, alint lints the workspace without running anything its config could start: command rules, rules that run Git and custom facts are skipped, remote `extends:` are not fetched, `allow_out_of_root:` is refused, and `{{env.*}}` values are left empty. The workspace's own `alint.path` and `alint.serverArgs` settings are ignored, and **alint: Show effective rules** is off. Trust the workspace to lint with all of them.",
+      "restrictedConfigurations": [
+        "alint.path",
+        "alint.serverArgs"
+      ]
+    }
+  },
   "contributes": {
     "configuration": {
       "title": "alint",
@@ -78,10 +91,11 @@
   "scripts": {
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.js --production",
-    "audit": "npm audit --audit-level=moderate",
+    "audit": "bash ../../ci/scripts/npm-audit.sh",
     "watch": "node esbuild.js --watch",
-    "check-types": "tsc --noEmit",
-    "test": "tsc --noEmit",
+    "check-types": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test:unit": "tsc -p ./tsconfig.test.json && mocha \"./out/test/unit/**/*.test.js\"",
+    "test": "npm run check-types && npm run test:unit",
     "pretest:e2e": "npm run build && tsc -p ./tsconfig.test.json",
     "test:e2e": "node ./out/test/runTest.js",
     "package": "vsce package",
@@ -89,24 +103,25 @@
     "publish:ovsx": "ovsx publish"
   },
   "dependencies": {
-    "tar": "^7.5.22",
-    "vscode-languageclient": "^10.1.2"
+    "vscode-languageclient": "^11.0.1"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.7",
     "@types/node": "^18.19.0",
     "@types/vscode": "~1.91.0",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^4.0.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
-    "glob": "^13.0.6",
+    "glob": "^14.0.6",
     "mocha": "^11.8.0",
-    "ovsx": "^1.3.0",
+    "ovsx": "^1.4.0",
     "typescript": "^7.0.2"
   },
   "overrides": {
     "@azure/msal-node": "7.1.1",
     "diff": "8.0.3",
+    "glob": "$glob",
+    "minimatch": "11.0.10",
     "serialize-javascript": "7.1.4"
   }
 }

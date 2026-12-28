@@ -53,6 +53,43 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) no_gitignore: bool,
 
+    /// Refuse a config whose rules, fixes or facts start processes or run Git.
+    ///
+    /// A repository's own config may run commands: `kind: command` and the
+    /// other spawning rule kinds (at any `require:` depth), spawning fixes
+    /// such as `git_untrack`, and `custom:` facts. Git runs the commands a
+    /// repository's `.git/config` names, so a rule that runs Git (the `git_*`
+    /// kinds, `changeset_requires_path`, `pair_changed_together`,
+    /// `git_tracked_only`, `scope_filter.changed_since`) is refused too, and so
+    /// are `--changed` and `--base`. With this flag such a config fails
+    /// to load with an error naming the rule, before anything runs, and alint
+    /// runs no Git. It leaves a remote `extends:` and the environment to the
+    /// config: lint a repository you do not trust with `--untrusted`, or with
+    /// your own config (`-c`).
+    /// Applies to `check`, `fix`, `baseline`, `list`, `explain`, `facts`,
+    /// `validate-config`, `export-agents-md`, `suggest` (which then runs no
+    /// Git and skips its stale-TODO suggestion) and `lsp`; `test` already
+    /// refuses spawning without `--allow-spawn`, which this flag forbids,
+    /// and runs Git only in the repositories it makes for a test's
+    /// `given.git`.
+    #[arg(long, global = true)]
+    pub(crate) no_spawn: bool,
+
+    /// Lint a repository you do not trust: run nothing, fetch nothing and read
+    /// no environment on its config's behalf.
+    ///
+    /// The language server's untrusted mode, for the command line. A config
+    /// that `--no-spawn` refuses is refused (rules, fixes and facts that start
+    /// processes, rules that run Git, `--changed` and `--base`), naming this
+    /// flag; a remote `extends:` is refused before anything is fetched; so is
+    /// `allow_out_of_root:`, which would let the config read and write outside
+    /// the repository; and `{{env.NAME}}` in the config, `env.*` in a `when:`
+    /// and a legacy `${VAR}` read an empty environment. `--no-spawn` alone leaves those
+    /// three open. Applies where `--no-spawn` does; `lsp` takes every workspace
+    /// as untrusted, whatever the client says.
+    #[arg(long, global = true)]
+    pub(crate) untrusted: bool,
+
     /// Treat warnings as errors for exit-code purposes.
     #[arg(long, global = true)]
     pub(crate) fail_on_warning: bool,
@@ -181,7 +218,12 @@ pub(crate) struct Cli {
     /// the bare `alint --only <id>` lints the current directory like
     /// `alint check --only <id>` - to lint a different path, use the
     /// explicit form `alint check --only <id> <path>`.
-    #[arg(long, global = true, value_name = "RULE_ID")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "RULE_ID",
+        allow_hyphen_values = true
+    )]
     pub(crate) only: Vec<String>,
 
     #[command(subcommand)]
@@ -192,6 +234,19 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    /// The flag that refuses every process this run would start for a config,
+    /// Git included: `--untrusted`, which also refuses remote `extends:` and
+    /// the environment, or `--no-spawn`. `None` when neither is given.
+    pub(crate) fn process_refusal(&self) -> Option<&'static str> {
+        if self.untrusted {
+            Some("--untrusted")
+        } else if self.no_spawn {
+            Some("--no-spawn")
+        } else {
+            None
+        }
+    }
+
     /// The injected registry, or the built-in catalog for ordinary CLI use.
     pub(crate) fn registry(&self) -> alint_core::RuleRegistry {
         self.registry
@@ -210,7 +265,7 @@ pub(crate) enum Command {
         /// Restrict the check to paths changed in Git.
         /// Without `--base`, includes staged, unstaged, and untracked
         /// paths (the right shape for pre-commit). With `--base`, uses
-        /// `git diff --name-only <base>...HEAD` (right shape for
+        /// `git diff --raw --no-renames <base>...HEAD` (right shape for
         /// PR checks). Cross-file rules (`pair`, `for_each_dir`,
         /// `every_matching_has`, `unique_by`, `dir_contains`,
         /// `dir_only_contains`) and existence rules (`file_exists`
@@ -291,9 +346,9 @@ pub(crate) enum Command {
         #[arg(long)]
         fix_only: bool,
         /// Show a unified diff of the fixes that would be applied, writing
-        /// nothing. Reflects the composed result at the chosen tier; the exit
-        /// code matches a real `fix`. Output is a unified diff regardless of
-        /// `--format`.
+        /// nothing. Reflects the composed result of one pass at the chosen
+        /// tier; a real `fix` can still exit nonzero where this exits 0. Output
+        /// is a unified diff regardless of `--format`.
         #[arg(long)]
         diff: bool,
     },
@@ -384,7 +439,11 @@ pub(crate) enum Command {
             short = 'f',
             value_name = "FORMAT",
             default_value = "markdown",
-            value_parser = clap::builder::PossibleValuesParser::new(["markdown", "json"]),
+            ignore_case = true,
+            value_parser = clap::builder::PossibleValuesParser::new([
+                clap::builder::PossibleValue::new("markdown").alias("md"),
+                clap::builder::PossibleValue::new("json"),
+            ]),
         )]
         format: String,
     },
@@ -407,7 +466,12 @@ pub(crate) enum Command {
             short = 'f',
             value_name = "FORMAT",
             default_value = "human",
-            value_parser = clap::builder::PossibleValuesParser::new(["human", "yaml", "json"]),
+            ignore_case = true,
+            value_parser = clap::builder::PossibleValuesParser::new([
+                clap::builder::PossibleValue::new("human").aliases(["pretty", "text"]),
+                clap::builder::PossibleValue::new("yaml").alias("yml"),
+                clap::builder::PossibleValue::new("json"),
+            ]),
         )]
         format: String,
         /// Lower bound on signal strength for proposals. `low`
@@ -460,7 +524,11 @@ pub(crate) enum Command {
             short = 'f',
             value_name = "FORMAT",
             default_value = "human",
-            value_parser = clap::builder::PossibleValuesParser::new(["human", "json"]),
+            ignore_case = true,
+            value_parser = clap::builder::PossibleValuesParser::new([
+                clap::builder::PossibleValue::new("human").aliases(["pretty", "text"]),
+                clap::builder::PossibleValue::new("json"),
+            ]),
         )]
         format: String,
     },
@@ -479,13 +547,19 @@ pub(crate) enum Command {
         /// Output format. `human` prints a one-line success or a
         /// rich error trace; `json` emits a stable
         /// `{"valid": bool, "rule_count": N, "config_path": ...,
-        /// "error": "...?"}` envelope for editor / CI consumption.
+        /// "config_version": N, "error": "...?", "warnings": [...]}`
+        /// envelope for editor / CI consumption (a failure carries no
+        /// `config_version` or `warnings`).
         #[arg(
             long,
             short = 'f',
             value_name = "FORMAT",
             default_value = "human",
-            value_parser = clap::builder::PossibleValuesParser::new(["human", "json"]),
+            ignore_case = true,
+            value_parser = clap::builder::PossibleValuesParser::new([
+                clap::builder::PossibleValue::new("human").aliases(["pretty", "text"]),
+                clap::builder::PossibleValue::new("json"),
+            ]),
         )]
         format: String,
     },

@@ -22,12 +22,11 @@
 //! See `docs/design/v0.7/alint_export_agents_md.md` for the
 //! full design.
 
-mod markdown;
+pub(crate) mod markdown;
 mod splice;
 
-use std::fs;
 use std::io::{IsTerminal as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
@@ -44,11 +43,11 @@ pub enum OutputFormat {
 impl FromStr for OutputFormat {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "markdown" => Ok(Self::Markdown),
+        match s.to_ascii_lowercase().as_str() {
+            "markdown" | "md" => Ok(Self::Markdown),
             "json" => Ok(Self::Json),
-            other => Err(format!(
-                "invalid format {other:?}; expected one of `markdown`, `json`"
+            _ => Err(format!(
+                "invalid format {s:?}; expected one of `markdown`, `json`"
             )),
         }
     }
@@ -77,32 +76,74 @@ pub struct RunOptions {
     pub include_info: bool,
 }
 
-pub fn run(
-    config_path: Option<&Path>,
-    opts: &RunOptions,
-    registry: &alint_core::RuleRegistry,
-) -> Result<ExitCode> {
+pub fn run(opts: &RunOptions, cli: &crate::cli::Cli) -> Result<ExitCode> {
+    if opts.inline && opts.format != OutputFormat::Markdown {
+        bail!("--inline requires --format markdown (JSON output has no HTML splice markers)");
+    }
     let cwd = std::env::current_dir().context("resolving current directory")?;
-    let resolved_config_path = match config_path {
-        Some(p) => p.to_path_buf(),
-        None => alint_dsl::discover(&cwd).ok_or_else(|| {
+    let (resolved_config_path, repo_root) = if let Some(p) = cli.config.first() {
+        (p.clone(), cwd.clone())
+    } else {
+        let found = crate::config_cmd::discover_config(&cwd).ok_or_else(|| {
             anyhow::anyhow!("no .alint.yml found (searched from {})", cwd.display())
-        })?,
+        })?;
+        let root = found
+            .parent()
+            .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf);
+        (found, root)
     };
-    let config = alint_dsl::load_with(
-        &resolved_config_path,
-        &alint_dsl::LoadOptions::with_catalog(registry.catalog()),
-    )
-    .with_context(|| format!("loading {}", resolved_config_path.display()))?;
+    let config =
+        crate::config_cmd::load_for_export(&resolved_config_path, &repo_root, &cli.registry(), cli)
+            .with_context(|| format!("loading {}", resolved_config_path.display()))?;
+    crate::config_cmd::warn_if_experimental(&config, &resolved_config_path);
 
     let directives = collect_directives(&config, opts.include_info);
+    // A version 2 config's named selectors and relations follow its rules,
+    // as in `list`; a version 1 config has none and its output is unchanged.
+    let plan = config.relation_plan.as_deref();
+    // A source's display can be an `extends:` path read from the environment.
+    let redactor = alint_core::EnvironmentRedactor::from_values(&config.environment_values);
+    let redact: crate::inspect::Redact<'_> = &|text| redactor.redact(text);
     let body = match opts.format {
-        OutputFormat::Markdown => markdown::render(&directives, &opts.section_title),
-        OutputFormat::Json => render_json(&directives, &opts.section_title)?,
+        OutputFormat::Markdown => {
+            let objects = plan.map(|plan| crate::inspect::NamedObjects::of(plan, redact));
+            markdown::render(&directives, objects.as_ref(), &opts.section_title)
+        }
+        OutputFormat::Json => render_json(&directives, plan, redact, &opts.section_title)?,
     };
 
-    write_output(&body, opts)?;
+    write_output(&body, opts, &repo_root)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn constraint_fallback_directive(spec: &alint_core::RuleSpec) -> String {
+    let input_sensitive = spec.field_is_sensitive("input");
+    let assert_sensitive = spec.field_is_sensitive("assert");
+    let relation = spec
+        .extra
+        .get("input")
+        .and_then(alint_core::yaml::Value::as_str);
+    let assertion = if assert_sensitive {
+        None
+    } else {
+        spec.extra
+            .get("assert")
+            .and_then(alint_core::yaml::Value::as_mapping)
+            .and_then(|map| map.keys().next())
+            .and_then(alint_core::yaml::Value::as_str)
+    };
+    match (assertion, relation) {
+        (Some(assert_kind), Some(_)) if input_sensitive => {
+            format!("constraint rule ({assert_kind} on <redacted>)")
+        }
+        (Some(assert_kind), Some(rel)) => {
+            format!("constraint rule ({assert_kind} on {rel})")
+        }
+        (Some(assert_kind), None) => format!("constraint rule ({assert_kind})"),
+        (None, Some(_)) if input_sensitive => "constraint rule on <redacted>".to_string(),
+        (None, Some(rel)) => format!("constraint rule on {rel}"),
+        (None, None) => "constraint rule".to_string(),
+    }
 }
 
 /// Convert every config rule into a [`Directive`], filtering by
@@ -116,7 +157,8 @@ fn collect_directives(config: &alint_core::Config, include_info: bool) -> Vec<Di
         .filter(|spec| !matches!(spec.level, Level::Off))
         .filter(|spec| include_info || !matches!(spec.level, Level::Info))
         .map(|spec| {
-            let directive = spec.message.as_ref().map_or_else(
+            let explicit_message = spec.message.as_deref().filter(|m| !m.trim().is_empty());
+            let directive = explicit_message.map_or_else(
                 || match &spec.paths {
                     // No author message: fall back to the kind AND the scope it
                     // applies to, so a generated AGENTS.md directive stays
@@ -126,13 +168,14 @@ fn collect_directives(config: &alint_core::Config, include_info: bool) -> Vec<Di
                         format!("{} rule on <redacted>", spec.kind)
                     }
                     Some(paths) => format!("{} rule on {}", spec.kind, paths.render_scope()),
+                    None if spec.kind == "constraint" => constraint_fallback_directive(spec),
                     None => format!("{} rule", spec.kind),
                 },
                 |message| {
                     if spec.field_is_sensitive("message") {
                         "<redacted>".to_string()
                     } else {
-                        message.clone()
+                        message.to_string()
                     }
                 },
             );
@@ -177,6 +220,10 @@ struct JsonReport<'a> {
     section_title: &'a str,
     generated_at: String,
     directives: Vec<JsonDirective<'a>>,
+    /// A version 2 config's sources and named selectors and relations, as
+    /// `list --format json` shows them; absent for version 1.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    objects: Option<crate::inspect::NamedObjectsJson>,
 }
 
 #[derive(Serialize)]
@@ -187,7 +234,12 @@ struct JsonDirective<'a> {
     policy_url: Option<&'a str>,
 }
 
-fn render_json(directives: &[Directive], section_title: &str) -> Result<String> {
+fn render_json(
+    directives: &[Directive],
+    plan: Option<&alint_core::relation::plan::Plan>,
+    redact: crate::inspect::Redact<'_>,
+    section_title: &str,
+) -> Result<String> {
     let report = JsonReport {
         schema_version: 1,
         format: "agents-md",
@@ -202,6 +254,7 @@ fn render_json(directives: &[Directive], section_title: &str) -> Result<String> 
                 policy_url: d.policy_url.as_deref(),
             })
             .collect(),
+        objects: plan.map(|plan| crate::inspect::named_objects_json(plan, redact)),
     };
     let mut s = serde_json::to_string_pretty(&report).context("encoding json")?;
     s.push('\n');
@@ -219,7 +272,7 @@ fn severity_label(level: Level) -> &'static str {
 
 // ─── output dispatch ──────────────────────────────────────────
 
-fn write_output(body: &str, opts: &RunOptions) -> Result<()> {
+fn write_output(body: &str, opts: &RunOptions, repo_root: &std::path::Path) -> Result<()> {
     match (&opts.output, opts.inline) {
         (None, false) => {
             // stdout — `cmd_export_agents_md` configured the
@@ -242,10 +295,14 @@ fn write_output(body: &str, opts: &RunOptions) -> Result<()> {
             Ok(())
         }
         (Some(path), false) => {
-            fs::write(path, body).with_context(|| format!("writing {}", path.display()))?;
+            let checked = crate::safe_write::check_output(repo_root, path, true, "AGENTS.md")?;
+            crate::safe_write::write_replacing(&checked, body.as_bytes(), "AGENTS.md")?;
             Ok(())
         }
-        (Some(path), true) => splice::splice_inline(path, body),
+        (Some(path), true) => {
+            let checked = crate::safe_write::check_output(repo_root, path, true, "AGENTS.md")?;
+            splice::splice_inline(&checked, body)
+        }
         (None, true) => bail!("--inline requires --output to point at the target file"),
     }
 }
@@ -301,39 +358,11 @@ mod tests {
     }
 
     fn spec(id: &str, level: Level, msg: Option<&str>) -> alint_core::RuleSpec {
-        alint_core::RuleSpec {
-            id: id.into(),
-            kind: "file_exists".into(),
-            level,
-            paths: None,
-            message: msg.map(str::to_string),
-            policy_url: None,
-            when: None,
-            expect_matches: false,
-            sensitive: false,
-            sensitive_fields: std::collections::BTreeSet::new(),
-            fix: None,
-            scope_filter: None,
-            extra: yaml_serde::Mapping::new(),
-        }
+        alint_core::RuleSpec::new(id, "file_exists", level).with_message(msg.map(str::to_string))
     }
 
     fn config_with(rules: Vec<alint_core::RuleSpec>) -> alint_core::Config {
-        alint_core::Config {
-            version: 1,
-            requires: None,
-            rules,
-            facts: Vec::new(),
-            extends: Vec::new(),
-            vars: std::collections::HashMap::new(),
-            respect_gitignore: true,
-            ignore: Vec::new(),
-            fix_size_limit: None,
-            nested_configs: false,
-            allow_out_of_root: alint_core::AllowOutOfRoot::default(),
-            baseline: None,
-            compatibility: Vec::new(),
-        }
+        alint_core::Config::new(1, rules).with_fix_size_limit(None)
     }
 
     #[test]
@@ -440,11 +469,80 @@ mod tests {
             directive: "no debugger statements".into(),
             policy_url: None,
         }];
-        let s = render_json(&directives, "Lint rules enforced by alint").unwrap();
+        let s = render_json(
+            &directives,
+            None,
+            &|text| std::borrow::Cow::Borrowed(text),
+            "Lint rules enforced by alint",
+        )
+        .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["format"], "agents-md");
         assert_eq!(parsed["directives"][0]["rule_id"], "no-debugger");
         assert_eq!(parsed["directives"][0]["severity"], "error");
+        // A version 1 config has no named selectors or relations.
+        let keys: Vec<&String> = parsed.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "directives",
+                "format",
+                "generated_at",
+                "schema_version",
+                "section_title"
+            ]
+        );
+    }
+
+    #[test]
+    fn whitespace_only_message_falls_back_and_constraint_names_assertion_and_relation() {
+        let mut ws_spec = spec("blank-msg", Level::Error, Some("   \t "));
+        ws_spec.kind = "file_exists".into();
+        ws_spec.paths = Some(alint_core::PathsSpec::Single("README.md".into()));
+        let mut constraint_spec = spec("unique-names", Level::Error, None);
+        constraint_spec.kind = "constraint".into();
+        constraint_spec.extra.insert(
+            "input",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("\"packages\"").unwrap(),
+        );
+        constraint_spec.extra.insert(
+            "assert",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("unique: { key: [name] }")
+                .unwrap(),
+        );
+        let mut sensitive_input = spec("secret-input", Level::Error, None);
+        sensitive_input.kind = "constraint".into();
+        sensitive_input.extra.insert(
+            "input",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("\"secret-rel\"").unwrap(),
+        );
+        sensitive_input.extra.insert(
+            "assert",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("equal: { field: v }").unwrap(),
+        );
+        sensitive_input.sensitive_fields.insert("input".into());
+        let mut sensitive_assert = spec("secret-assert", Level::Error, None);
+        sensitive_assert.kind = "constraint".into();
+        sensitive_assert.extra.insert(
+            "input",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("\"packages\"").unwrap(),
+        );
+        sensitive_assert.extra.insert(
+            "assert",
+            alint_core::yaml::from_str::<alint_core::yaml::Value>("equal: { field: v }").unwrap(),
+        );
+        sensitive_assert.sensitive_fields.insert("assert".into());
+        let mut cfg = alint_core::Config::default();
+        cfg.rules = vec![ws_spec, constraint_spec, sensitive_input, sensitive_assert];
+        let dirs = collect_directives(&cfg, false);
+        let blank = dirs.iter().find(|d| d.rule_id == "blank-msg").unwrap();
+        assert_eq!(blank.directive, "file_exists rule on README.md");
+        let constr = dirs.iter().find(|d| d.rule_id == "unique-names").unwrap();
+        assert_eq!(constr.directive, "constraint rule (unique on packages)");
+        let sec_in = dirs.iter().find(|d| d.rule_id == "secret-input").unwrap();
+        assert_eq!(sec_in.directive, "constraint rule (equal on <redacted>)");
+        let sec_as = dirs.iter().find(|d| d.rule_id == "secret-assert").unwrap();
+        assert_eq!(sec_as.directive, "constraint rule on packages");
     }
 }

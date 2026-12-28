@@ -30,9 +30,8 @@ impl Rule for NoSymlinksRule {
     }
 
     fn scope_matches_any(&self, index: &alint_core::FileIndex) -> bool {
-        index
-            .entries
-            .iter()
+        self.scope
+            .candidates(index)
             .map(|entry| entry.path.as_ref())
             .chain(index.escaping_symlinks().iter().map(AsRef::as_ref))
             .any(|path| self.scope.matches(path, index))
@@ -47,13 +46,17 @@ impl Rule for NoSymlinksRule {
         // it), so a `files()`-only scan silently missed dir symlinks (M4). The
         // per-entry `symlink_metadata` re-stat below is what actually decides —
         // a regular directory is never flagged.
-        for entry in &ctx.index.entries {
+        for entry in self.scope.candidates(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
             let full = ctx.root.join(&entry.path);
-            let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(e) => {
+                    violations.push(crate::io::io_error_violation(&entry.path, &e));
+                    continue;
+                }
             };
             if meta.file_type().is_symlink() {
                 let msg = self
@@ -228,7 +231,7 @@ mod tests {
         std::fs::write(root.join("realdir/f.txt"), b"hi").unwrap();
         symlink(root.join("realdir"), root.join("linkdir")).unwrap();
 
-        let idx = alint_core::walk(root, &alint_core::WalkOptions::default()).unwrap();
+        let idx = alint_core::walk(root, &crate::test_support::walk_options()).unwrap();
         assert!(
             idx.entries
                 .iter()
@@ -269,7 +272,7 @@ mod tests {
         std::fs::write(root.join("real.txt"), b"in-tree").unwrap();
         symlink(outside.path().join("secret.txt"), root.join("escape")).unwrap();
 
-        let idx = alint_core::walk(root, &alint_core::WalkOptions::default()).unwrap();
+        let idx = alint_core::walk(root, &crate::test_support::walk_options()).unwrap();
         assert!(
             !idx.entries
                 .iter()
@@ -336,5 +339,57 @@ mod tests {
         let v = rule.evaluate(&ctx(tmp.path(), &idx)).unwrap();
         assert_eq!(v.len(), 1, "only in-scope symlink should fire: {v:?}");
         assert_eq!(v[0].path.as_deref(), Some(std::path::Path::new("pkg/link")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_mode_flags_escaping_dangling_and_cyclic_symlinks() {
+        use std::collections::HashSet;
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("ok.txt"), b"ok").unwrap();
+        symlink(outside.path().join("secret.txt"), root.join("esc")).unwrap();
+        symlink("nonexistent", root.join("dangling")).unwrap();
+        symlink("self_loop", root.join("self_loop")).unwrap();
+
+        let full = alint_core::walk(root, &crate::test_support::walk_options()).unwrap();
+        let changed: HashSet<PathBuf> = [
+            PathBuf::from("esc"),
+            PathBuf::from("dangling"),
+            PathBuf::from("self_loop"),
+        ]
+        .into_iter()
+        .collect();
+        let spec = std::sync::Arc::new(spec_yaml(
+            "id: t\nkind: no_symlinks\npaths: \"**/*\"\nlevel: error\n",
+        ));
+        let registry = crate::builtin_registry();
+        let rule = registry.build(&spec).unwrap();
+        let engine = alint_core::Engine::from_entries(
+            vec![alint_core::RuleEntry::new(rule).with_spec(spec)],
+            registry,
+        )
+        .with_changed_paths(changed);
+        let report = engine.run(root, &full).unwrap();
+        let mut flagged: Vec<_> = report.results[0]
+            .violations
+            .iter()
+            .filter_map(|v| v.path.as_deref())
+            .collect();
+        flagged.sort();
+        assert_eq!(
+            flagged,
+            vec![
+                std::path::Path::new("dangling"),
+                std::path::Path::new("esc"),
+                std::path::Path::new("self_loop"),
+            ],
+            "{report:?}"
+        );
     }
 }

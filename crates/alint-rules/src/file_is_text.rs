@@ -1,8 +1,8 @@
 //! `file_is_text` — every file in scope must be detected as text (not binary).
 //!
-//! Detection uses `content_inspector` on the first 8 KiB of each file
-//! (magic-byte + heuristic analysis). UTF-8, UTF-16 (with BOM), and plain
-//! 7-bit ASCII are treated as text.
+//! Detection uses an internal heuristic on the first 8 KiB of each file
+//! (BOM, NUL-byte, magic-header, and control-byte analysis). UTF-8, UTF-16/32
+//! (with BOM), Latin-1, and plain 7-bit ASCII are treated as text.
 
 use std::path::Path;
 
@@ -24,16 +24,12 @@ impl Rule for FileIsTextRule {
 
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
-            if entry.size == 0 {
-                // Empty files are text by convention.
-                continue;
-            }
             // Bounded read: only the first TEXT_INSPECT_LEN
-            // bytes feed `content_inspector`. Solo runs read
+            // bytes feed `classify_bytes`. Solo runs read
             // just that prefix; the dispatch-flip path receives
             // the whole file from the engine and inspects only
             // the prefix.
@@ -168,7 +164,7 @@ mod tests {
              level: warning\n",
         );
         let rule = build(&spec).unwrap();
-        // Bytes with NUL + binary tail; content_inspector
+        // Bytes with NUL + binary tail; `classify_bytes`
         // should classify as Binary.
         let mut binary = vec![0u8; 16];
         binary.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
@@ -205,5 +201,48 @@ mod tests {
         let (tmp, idx) = tempdir_with_files(&[("img.bin", &[0u8; 64])]);
         let v = rule.evaluate(&ctx(tmp.path(), &idx)).unwrap();
         assert!(v.is_empty(), "out-of-scope shouldn't fire: {v:?}");
+    }
+
+    #[test]
+    fn evaluate_handles_boms_latin1_nul_free_binary_and_8k_window_boundary() {
+        let spec = spec_yaml(
+            "id: t\n\
+             kind: file_is_text\n\
+             paths: \"**/*\"\n\
+             level: warning\n",
+        );
+        let rule = build(&spec).unwrap();
+        let mut nul_at_8191 = vec![b'a'; TEXT_INSPECT_LEN];
+        nul_at_8191[TEXT_INSPECT_LEN - 1] = 0;
+        let mut nul_at_8192 = vec![b'a'; TEXT_INSPECT_LEN + 1];
+        nul_at_8192[TEXT_INSPECT_LEN] = 0;
+
+        let (tmp, idx) = tempdir_with_files(&[
+            ("utf16.txt", b"\xFF\xFEh\x00i\x00"),
+            ("latin1.properties", b"name=caf\xe9\n"),
+            ("bom_pdf.dat", b"\xEF\xBB\xBF%PDF-1.7\n"),
+            ("nul_inside.dat", &nul_at_8191),
+            ("nul_past.dat", &nul_at_8192),
+        ]);
+        let v = rule.evaluate(&ctx(tmp.path(), &idx)).unwrap();
+        let paths: Vec<_> = v
+            .iter()
+            .map(|x| x.path.as_deref().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["bom_pdf.dat", "nul_inside.dat"]);
+    }
+
+    #[test]
+    fn rule_major_missing_zero_byte_file_emits_resource_read_failure() {
+        let spec = spec_yaml("id: t\nkind: file_is_text\npaths: \"**/*\"\nlevel: warning\n");
+        let rule = build(&spec).unwrap();
+        let (tmp, idx) = tempdir_with_files(&[("empty.txt", b"")]);
+        std::fs::remove_file(tmp.path().join("empty.txt")).unwrap();
+        let v = rule.evaluate(&ctx(tmp.path(), &idx)).unwrap();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(
+            v[0].analysis_failure_kind(),
+            Some(alint_core::AnalysisFailureKind::ResourceRead)
+        );
     }
 }

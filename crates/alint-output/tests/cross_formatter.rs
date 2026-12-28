@@ -801,6 +801,76 @@ fn json_with_baseline_validates_against_published_schema() {
     }
 }
 
+/// `related_locations` and `related_locations_omitted` on a violation, a note
+/// and a baselined finding validate, and the schema keeps their types.
+#[test]
+fn json_with_related_locations_validates_against_published_schema() {
+    use alint_core::{RelatedLocation, SourceRange};
+    use alint_output::{BaselineMarks, ResultMarks, SuppressedFinding};
+    let related = |message: &'static str| {
+        let mut finding = Violation::new(message)
+            .with_path(std::path::Path::new("a.json"))
+            .with_related_locations([
+                RelatedLocation::new("b.json", "the source row")
+                    .with_range(SourceRange::new(2, 3, 2, 9).unwrap()),
+                RelatedLocation::new("c.json", "a row with another value"),
+            ]);
+        finding.related_locations_omitted = 4;
+        finding
+    };
+    let report = Report {
+        results: vec![RuleResult::new(
+            "constraint".into(),
+            Level::Error,
+            None,
+            vec![related("live"), related("a note").as_note()],
+            false,
+        )],
+    };
+    let marks = BaselineMarks {
+        per_result: vec![ResultMarks {
+            live_fingerprints: vec!["fp-live".into()],
+            suppressed: vec![SuppressedFinding {
+                violation: related("old"),
+                fingerprint: "fp-old".into(),
+            }],
+        }],
+        suppressed_total: 1,
+    };
+    let mut buf = Vec::new();
+    alint_output::write_json_with_baseline(&report, Some(&marks), true, &mut buf).unwrap();
+    let instance: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    for finding in [
+        &instance["results"][0]["violations"][0],
+        &instance["results"][0]["notes"][0],
+        &instance["baselined"][0],
+    ] {
+        assert_eq!(
+            finding["related_locations"][0]["end_column"], 9,
+            "{finding}"
+        );
+        assert_eq!(finding["related_locations_omitted"], 4, "{finding}");
+    }
+    let errors = schema_errors(&instance, CHECK_REPORT_SCHEMA);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+
+    let mut wrong = instance.clone();
+    wrong["results"][0]["violations"][0]["related_locations_omitted"] = serde_json::json!("4");
+    assert!(
+        !schema_errors(&wrong, CHECK_REPORT_SCHEMA).is_empty(),
+        "the omitted count must stay an integer"
+    );
+    let mut unlabelled = instance;
+    unlabelled["baselined"][0]["related_locations"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("label");
+    assert!(
+        !schema_errors(&unlabelled, CHECK_REPORT_SCHEMA).is_empty(),
+        "a related location must keep its label"
+    );
+}
+
 // AUDIT R2 MED-1: `github` / `markdown` (like `human`) must neutralize terminal
 // control bytes from an attacker-named path or message -- previewing either format
 // in a terminal on an untrusted repo must not fire an escape sequence. No raw ESC or
@@ -855,4 +925,66 @@ fn report_with_a_proposed_edit() -> Report {
         inserted: String::new(),
     }];
     report
+}
+
+#[test]
+fn agent_md_example_validates_against_schema_and_uses_no_em_dash() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let schema: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("schemas/v1/agent-report.json")).unwrap(),
+    )
+    .unwrap();
+    let validator = jsonschema::validator_for(&schema).expect("agent schema compiles");
+
+    for rel in [
+        "docs/site/reference/output-formats/agent.md",
+        "docs/site/concepts/agents/the-agent-surface.md",
+    ] {
+        let md = std::fs::read_to_string(root.join(rel)).unwrap();
+        let mut in_json = false;
+        let mut buf = String::new();
+        let mut checked = 0usize;
+        for line in md.lines() {
+            let t = line.trim();
+            if t == "```json" {
+                in_json = true;
+                buf.clear();
+                continue;
+            }
+            if in_json && t == "```" {
+                in_json = false;
+                let doc: serde_json::Value = serde_json::from_str(&buf)
+                    .unwrap_or_else(|e| panic!("{rel}: invalid JSON example: {e}\n{buf}"));
+                let errors: Vec<String> = validator
+                    .iter_errors(&doc)
+                    .map(|e| format!("{e} at {}", e.instance_path()))
+                    .collect();
+                assert!(
+                    errors.is_empty(),
+                    "{rel}: agent JSON example violates schemas/v1/agent-report.json:\n{errors:#?}"
+                );
+                for v in doc["violations"].as_array().unwrap() {
+                    let instr = v["agent_instruction"].as_str().unwrap();
+                    assert!(
+                        !instr.contains('\u{2014}'),
+                        "{rel}: agent_instruction must not contain an em-dash: {instr:?}"
+                    );
+                }
+                checked += 1;
+                continue;
+            }
+            if in_json {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+        assert!(
+            checked > 0,
+            "{rel}: expected at least one JSON example block"
+        );
+    }
 }

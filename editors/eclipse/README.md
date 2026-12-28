@@ -1,6 +1,6 @@
 # alint for Eclipse
 
-Repository-structure linting from [alint](https://github.com/asamarts/alint)
+Repository-structure linting from [alint](https://github.com/zeropier/alint)
 in Eclipse, via the `alint lsp` language server and
 [LSP4E](https://projects.eclipse.org/projects/technology.lsp4e). This is
 an **honorable mention** — config via LSP4E, not a first-party packaged
@@ -24,6 +24,20 @@ Requires the `alint` binary on `PATH`.
 > `org.eclipse.lsp4e.languageServer` extension pointing at `alint lsp`.
 > A first-party Eclipse plugin is out of scope — open an issue if you
 > need one.
+
+## Workspace trust
+
+Until the server is told a workspace is trusted, it runs nothing the
+repository's `.alint.yml` could start: command rules, rules that run Git
+and `custom:` facts are skipped, a remote `extends:` is not fetched,
+`allow_out_of_root:` is refused, and `{{env.*}}` values are left unset.
+Every other rule lints. See
+[Workspace trust](https://alint.org/docs/cli/lsp/#workspace-trust).
+
+LSP4E's preference UI does not send initialization options, so the
+server stays untrusted here. To lint with command rules, start it with
+your own config, which is trusted as `alint check -c` is:
+`alint lsp -c /path/to/your/alint.yml`.
 
 ## Known limitation
 

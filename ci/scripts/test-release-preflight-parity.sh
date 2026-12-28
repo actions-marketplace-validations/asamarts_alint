@@ -11,6 +11,11 @@
 #      [workspace.package].rust-version by ci/scripts/msrv.sh; no workflow may
 #      hand-copy a numeric `toolchain:` pin that could drift from what every
 #      published crate advertises.
+#
+#   3. Local preflight parity. RELEASING.md and CONTRIBUTING.md say the local
+#      ci/scripts/preflight.sh mirrors CI, so every script the release
+#      preflight runs is run by preflight.sh too, or named in CONTRIBUTING.md's
+#      "Not in `preflight.sh`" list, which names nothing else.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -33,9 +38,27 @@ EXEMPT = {
     'ci/scripts/reference-perf-gate.sh': 'relation-layer perf gate against v0.18.2, run on the change itself; a release re-measures wall-clock on the bench host',
     'ci/scripts/supply-chain-artifacts.sh': 'release.yml runs it in its own supply-chain job',
     'ci/scripts/check-secrets-inventory.sh': 'repo-config drift gate; ci.yml runs it unconditionally on the tag',
+    'ci/scripts/check-action-pins.sh': 'repo-config drift gate; ci.yml runs it unconditionally on the tag',
+    'ci/scripts/check-docs-overlay-since.py': 'compares main with the latest release tag; on a tag push that tag is HEAD, so no line is new',
 }
 
-script_re = re.compile(r'ci/scripts/[A-Za-z0-9_.-]+\.(?:sh|py)')
+# On the preflight side, a script counts as run only where a line of a step
+# starts with it (after `run:`, environment assignments, or `bash`/`python3`):
+# a mention inside another command, such as an install line's
+# `$(ci/scripts/x.sh --print-version)`, runs no gate. On the ci.yml side any
+# mention counts, so a script ci.yml runs some other way (`./ci/scripts/x.sh`,
+# `timeout 600 ci/scripts/x.sh`) is still required of the preflight:
+# over-counting there only asks the preflight for more.
+any_script_re = re.compile(r'(ci/scripts/[A-Za-z0-9_.-]+\.(?:sh|py))\b')
+script_re = re.compile(
+    r'^\s*(?:-\s+)?(?:run:\s*(?:\|\s*)?)?(?:[A-Z_][A-Z0-9_]*=\S*\s+)*'
+    r'(?:(?:bash|python3|sh)\s+)?(ci/scripts/[A-Za-z0-9_.-]+\.(?:sh|py))\b',
+    re.MULTILINE,
+)
+assert script_re.findall('        run: ci/scripts/a.sh\n          X=1 bash ci/scripts/b.sh --x') \
+    == ['ci/scripts/a.sh', 'ci/scripts/b.sh']
+assert script_re.findall('        run: cargo install w --version "$(ci/scripts/c.sh --print-version)"') == []
+assert any_script_re.findall('        run: timeout 600 ./ci/scripts/d.sh') == ['ci/scripts/d.sh']
 
 
 def code(path):
@@ -57,7 +80,7 @@ preflight = job(release, 'preflight')
 if not preflight:
     failures.append('release.yml: preflight job not found')
 
-ci_scripts = set(script_re.findall(ci))
+ci_scripts = set(any_script_re.findall(ci))
 pre_scripts = set(script_re.findall(preflight))
 for script in sorted(ci_scripts - pre_scripts - set(EXEMPT)):
     failures.append(f'release.yml preflight does not run {script} (ci.yml does); '
@@ -98,6 +121,35 @@ for where, body in (('ci.yml msrv job', msrv_job), ('release.yml preflight job',
         if 'ci/scripts/' in line and re.search(r'\|\|\s*(true|:)(\s|$)|;\s*(true|exit 0)(\s|$)', line):
             failures.append(f'{where}: a gate result is swallowed: {line.strip()!r}')
 
+
+
+def not_in_preflight(text):
+    """The scripts the bullets of the "Not in `preflight.sh`" list name."""
+    m = re.search(r'^Not in `preflight\.sh`:(?:.+\n)+\n(?P<list>(?:- .*\n(?:  .*\n)*)+)', text,
+                  re.MULTILINE)
+    return None if m is None else set(any_script_re.findall(m.group('list')))
+
+
+assert not_in_preflight('Not in `preflight.sh`: ci/scripts/z.sh is\nnot.\n\n'
+                        '- `ci/scripts/a.sh`: why.\n- `ci/scripts/b.sh` and\n'
+                        '  `ci/scripts/c.py`: why.\n\nci/scripts/d.sh\n') \
+    == {'ci/scripts/a.sh', 'ci/scripts/b.sh', 'ci/scripts/c.py'}
+
+local = set(any_script_re.findall(code('ci/scripts/preflight.sh')))
+listed = not_in_preflight(Path('CONTRIBUTING.md').read_text(encoding='utf-8'))
+if listed is None:
+    failures.append('CONTRIBUTING.md: no "Not in `preflight.sh`:" list of scripts')
+    listed = set()
+for script in sorted(pre_scripts - local - listed):
+    failures.append(f'release.yml preflight runs {script}, which ci/scripts/preflight.sh does not; '
+                    'run it there or name it in CONTRIBUTING.md\'s "Not in `preflight.sh`" list')
+for script in sorted(listed - pre_scripts):
+    failures.append(f'CONTRIBUTING.md\'s "Not in `preflight.sh`" list names {script}, which the '
+                    'release preflight does not run; remove it')
+for script in sorted(listed & local):
+    failures.append(f'CONTRIBUTING.md\'s "Not in `preflight.sh`" list names {script}, which '
+                    'ci/scripts/preflight.sh runs; remove it')
+
 if failures:
     for f in failures:
         print(f'[release-preflight-parity] {f}', file=sys.stderr)
@@ -135,4 +187,5 @@ if [[ "$(bash ci/scripts/msrv.sh --print)" != "$live" && "$(bash ci/scripts/msrv
   exit 1
 fi
 
-echo "[release-preflight-parity] OK - preflight mirrors ci.yml gates; MSRV derived from Cargo.toml"
+echo "[release-preflight-parity] OK - preflight mirrors ci.yml gates; local preflight's gaps listed;" \
+  "MSRV derived from Cargo.toml"

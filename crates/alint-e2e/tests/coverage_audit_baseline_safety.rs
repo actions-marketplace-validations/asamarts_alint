@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use alint_core::baseline::fingerprint;
-use alint_core::{Engine, RuleEntry, WalkOptions, walk};
+use alint_core::{Engine, RuleEntry, walk};
 use alint_rules::builtin_registry;
 use alint_testkit::{PolicyTest, Runner, RunnerOptions, TestStep};
 
@@ -60,12 +60,12 @@ struct Finding {
 /// `RuleResult`'s `rule_id` can be resolved back to its kind. Falls back to
 /// the `rule_id` itself for rules pulled in via `extends:` (ruleset instances).
 fn id_to_kind(config: &str) -> BTreeMap<String, String> {
-    fn walk(v: &yaml_serde::Value, out: &mut BTreeMap<String, String>) {
+    fn walk(v: &ayaml::Value, out: &mut BTreeMap<String, String>) {
         match v {
-            yaml_serde::Value::Mapping(m) => {
+            ayaml::Value::Mapping(m) => {
                 if let (Some(id), Some(kind)) = (
-                    m.get("id").and_then(yaml_serde::Value::as_str),
-                    m.get("kind").and_then(yaml_serde::Value::as_str),
+                    m.get("id").and_then(ayaml::Value::as_str),
+                    m.get("kind").and_then(ayaml::Value::as_str),
                 ) {
                     out.insert(id.to_string(), kind.to_string());
                 }
@@ -73,12 +73,12 @@ fn id_to_kind(config: &str) -> BTreeMap<String, String> {
                     walk(c, out);
                 }
             }
-            yaml_serde::Value::Sequence(s) => s.iter().for_each(|c| walk(c, out)),
+            ayaml::Value::Sequence(s) => s.iter().for_each(|c| walk(c, out)),
             _ => {}
         }
     }
     let mut out = BTreeMap::new();
-    let Ok(v) = yaml_serde::from_str::<yaml_serde::Value>(config) else {
+    let Ok(v) = alint_core::yaml::from_str::<ayaml::Value>(config) else {
         return out;
     };
     walk(&v, &mut out);
@@ -234,7 +234,7 @@ fn collect_from_multi_fixtures(
             entries.push(RuleEntry::new(rule));
         }
         let engine = Engine::from_entries(entries, registry);
-        let index = walk(&tree, &WalkOptions::default()).expect("walk multi fixture");
+        let index = walk(&tree, &support::walk_options()).expect("walk multi fixture");
         let report = engine.run(&tree, &index).expect("run multi fixture");
         let mut findings = Vec::new();
         findings_of(&report, &id_kind, &tree, &mut findings);
@@ -263,7 +263,7 @@ fn every_kind_emits_baseline_safe_fingerprints() {
         &manifest
             .parent()
             .expect("crates directory")
-            .join("alint-dsl/ruleset-tests/v1"),
+            .join("alint-dsl/ruleset-tests"),
         &mut runs,
         &mut fired,
     );

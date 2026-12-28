@@ -1,7 +1,7 @@
 //! End-to-end contract for selected-rule `explain --trace` execution.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn alint_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_alint"))
@@ -12,7 +12,7 @@ fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    Command::new(alint_bin())
+    crate::hermetic::command(alint_bin())
         .args(args)
         .current_dir(root)
         .env("NO_COLOR", "1")
@@ -176,6 +176,33 @@ rules:
         &["explain", "selected", "--trace", "--format", "json"],
     ));
     assert_eq!(document["result"]["status"], "satisfied");
+}
+
+/// The trace walks the tree as `check` does: a gitignored file is out of scope
+/// unless the configuration says `respect_gitignore: false` or the command line
+/// says `--no-gitignore`.
+#[test]
+fn trace_walk_follows_the_gitignore_settings() {
+    for (setting, flag, expected) in [
+        ("", None, "satisfied"),
+        ("respect_gitignore: false\n", None, "violated"),
+        ("", Some("--no-gitignore"), "violated"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path().join(".alint.yml"),
+            format!(
+                "version: 1\n{setting}rules:\n  - id: no-text\n    kind: file_absent\n    \
+                 paths: \"*.txt\"\n    level: error\n"
+            ),
+        );
+        write(root.path().join(".gitignore"), "ignored.txt\n");
+        write(root.path().join("ignored.txt"), "x\n");
+        let mut args = vec!["explain", "no-text", "--trace", "--format", "json"];
+        args.extend(flag);
+        let document = json(&run(root.path(), &args));
+        assert_eq!(document["result"]["status"], expected, "{setting} {flag:?}");
+    }
 }
 
 #[test]
@@ -460,6 +487,9 @@ fn environment_derived_policy_urls_are_redacted_across_consumers() {
         vec!["explain", "secret-url", "--format", "json"],
         vec!["explain", "secret-url", "--trace", "--format", "json"],
         vec!["check", "--only", "secret-url", "--format", "json"],
+        vec!["explain", "secret-url"],
+        vec!["list"],
+        vec!["list", "--format", "json"],
     ] {
         let output = run(root.path(), &args);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -538,7 +568,7 @@ fn invalid_trace_flag_combinations_and_limits_exit_two() {
 fn base_implies_changed_and_is_recorded() {
     let root = fixture();
     let git = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = crate::hermetic::git()
             .arg("-C")
             .arg(root.path())
             .args(args)

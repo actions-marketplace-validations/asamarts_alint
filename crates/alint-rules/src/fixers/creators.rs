@@ -71,16 +71,19 @@ impl Fixer for FileCreateFixer {
         // the owning rule's `allow_out_of_root`), so a `file_create.path` like
         // `../../x` from an untrusted `extends:`'d ruleset can't write outside
         // the tree on `alint fix`. Refuse (skip loudly) when it escapes.
-        let abs = match confine_fix_path(&self.path, ctx.root, ctx.allow_out_of_root) {
+        let abs = match confine_fix_write(&self.path, ctx) {
             Ok(p) => p,
             Err(reason) => return Ok(FixOutcome::Skipped(reason)),
         };
-        if abs.exists() {
+        // The checks below look where the write lands, which a `..` after a
+        // directory `create_parents` makes can move off the path as written.
+        let landing = alint_core::create_landing(&abs);
+        if landing.exists() {
             // A DIRECTORY at the target is not the required file: `file_exists`
             // counts only files, so it keeps flagging while the fixer used to
             // report the false "already exists" and never converge. Report the
             // real blocker honestly.
-            if abs.is_dir() {
+            if landing.is_dir() {
                 return Ok(FixOutcome::Skipped(format!(
                     "{} is a directory; cannot create a file there",
                     self.path.display()
@@ -99,7 +102,7 @@ impl Fixer for FileCreateFixer {
         // as in-root) and `fs::write` would then follow it out of the tree. A
         // create should only ever make a NEW regular file, so refuse a symlink
         // node here (`symlink_metadata` does not follow the link).
-        if abs
+        if landing
             .symlink_metadata()
             .is_ok_and(|m| m.file_type().is_symlink())
         {
@@ -108,14 +111,18 @@ impl Fixer for FileCreateFixer {
                 self.path.display()
             )));
         }
-        let content = match resolve_source_bytes(&self.source, ctx.root, ctx.allow_out_of_root) {
+        let previewing = ctx.dry_run || ctx.stage_ops.is_some();
+        if let Some(reason) = self.blocked_directory(&abs, previewing) {
+            return Ok(FixOutcome::Skipped(reason));
+        }
+        let content = match resolve_fix_source_bytes(&self.source, ctx) {
             Ok(bytes) => bytes,
             Err(skip_msg) => return Ok(FixOutcome::Skipped(skip_msg)),
         };
         // A dry run reports only; a stage (`--diff`) records the create (with
         // its resolved content) so the diff can render the new file. Both return
         // before touching disk.
-        if ctx.dry_run || ctx.stage_ops.is_some() {
+        if previewing {
             if let Some(sink) = ctx.stage_ops {
                 sink.borrow_mut().push(FixEdit::CreateFile {
                     path: self.path.clone(),
@@ -151,6 +158,10 @@ impl Fixer for FileCreateFixer {
         // strictly (deny escape): an editor code-action must never create a
         // file — or read a template — outside the repo root.
         let abs = confine_fix_path(&self.path, root, false).ok()?;
+        // The editor cannot wait for another fix to make the directory.
+        if self.blocked_directory(&abs, false).is_some() {
+            return None;
+        }
         // Refuse a symlink AT the target (mirrors apply()): a BROKEN symlink
         // slips past `exists()` below (which follows the link) AND past
         // `confine_fix_path` (a non-existent target canonicalizes to nothing, so a
@@ -174,17 +185,66 @@ impl Fixer for FileCreateFixer {
             content,
         })
     }
+
+    fn created_file(
+        &self,
+        _violation: &Violation,
+        root: &Path,
+        allow_out_of_root: bool,
+    ) -> Option<(PathBuf, Vec<u8>)> {
+        let content = resolve_source_bytes(&self.source, root, allow_out_of_root).ok()?;
+        Some((self.path.clone(), content))
+    }
+
+    fn needs_existing_directory(&self) -> bool {
+        !self.create_parents
+    }
 }
 
-/// Confine a config-declared fixer path (a `file_create.path` write target or a
-/// `content_from` read source) to the repo root, honoring the owning rule's
-/// `allow_out_of_root`. Returns the joinable absolute path, or `Err(reason)`
-/// when it escapes and isn't permitted — the write/read is then refused. This is
-/// the fixer-side counterpart of the read rules' `confine_read` gate; without it
-/// an untrusted `extends:`'d ruleset's fixer could write or exfiltrate
-/// out-of-tree on `alint fix`. Shared with `DirCreateFixer` (see
-/// `crate::fixers::file_ops`), which must confine its `dir_create` target the
-/// same way.
+impl FileCreateFixer {
+    /// Why the write to `abs` cannot get a directory, or `None` when it can.
+    /// Without `create_parents` the directory must exist; a preview leaves
+    /// that to the engine, which also sees the directories other creates in
+    /// the pass make. With it, `create_dir_all` fails at a file (or a symlink
+    /// leading nowhere) where a directory should be.
+    fn blocked_directory(&self, abs: &Path, previewing: bool) -> Option<String> {
+        let parent = abs.parent()?;
+        if !self.create_parents {
+            return (!previewing && !parent.is_dir()).then(|| {
+                format!(
+                    "{} is in a directory that does not exist (set `create_parents: true` to create it)",
+                    self.path.display()
+                )
+            });
+        }
+        blocking_ancestor(parent)
+            .map(|_| format!("{} is under a file, not a directory", self.path.display()))
+    }
+}
+
+/// The deepest existing ancestor of `dir` (itself included) when it is not a
+/// directory: a file, or a symlink that leads to none. `create_dir_all(dir)`
+/// fails there, so a create that needs `dir` declines instead.
+pub(crate) fn blocking_ancestor(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.symlink_metadata().is_ok())
+        .filter(|ancestor| !ancestor.is_dir())
+}
+
+/// Confine a config-declared fixer path (a `content_from` read source, or, in
+/// an editor's `fix_edit`, a write target) to the repo root, honoring `allow`.
+/// Returns the joinable absolute path, or `Err(reason)` when it escapes and
+/// isn't permitted, which refuses the write or read. This is the fixer-side
+/// counterpart of the read rules' `confine_read` gate; without it an untrusted
+/// `extends:`'d ruleset's fixer could write or exfiltrate out-of-tree on
+/// `alint fix`. A fix's own writes go through [`confine_fix_write`], which
+/// adds the refusals that depend on the rule's provenance.
+///
+/// A path in a Git directory is refused too, whatever `allow` says, as is one
+/// an in-repo symlink leads into one: a file a fix puts there (`.git/config`,
+/// `.git/commondir`, a `.git` file) is configuration Git runs commands from
+/// (`core.fsmonitor`), and one it reads there (`.git/config`) can hold
+/// credentials. No rule reads one either (`crate::pathsafe::confine_read`).
 pub(crate) fn confine_fix_path(
     rel: &Path,
     root: &Path,
@@ -198,7 +258,77 @@ pub(crate) fn confine_fix_path(
             "{} escapes the repo root (set a top-level `allow_out_of_root` to permit)",
             rel.display()
         )),
+        crate::pathsafe::Confined::GitDirectory => Err(git_directory_refusal(rel)),
     }
+}
+
+/// Why a fix declines a path in a Git directory (see [`confine_fix_path`]).
+pub(crate) fn git_directory_refusal(rel: &Path) -> String {
+    alint_core::git_directory_refusal(rel)
+}
+
+/// Confine a path a fix writes, creates or removes (a `file_create` or
+/// `dir_create` target, a `sync_from` or cross-file target, a
+/// `create_and_register` member): refused when [`FixContext::write_refusal`]
+/// refuses it (a Git directory, or alint's own configuration for a rule an
+/// `extends:`'d ruleset shaped), and confined to the root as
+/// [`confine_fix_path`] confines it. Only the user's own rules honor
+/// `allow_out_of_root` here: the grant is the user's, and a ruleset they
+/// extend never writes outside the root with it. Such a rule is told so,
+/// rather than to set the grant (the engine gives it none,
+/// `AllowOutOfRoot::allows_rule`).
+pub(crate) fn confine_fix_write(
+    rel: &Path,
+    ctx: &FixContext<'_>,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(reason) = ctx.write_refusal(rel) {
+        return Err(reason);
+    }
+    if ctx.extended_source {
+        return confine_fix_path(rel, ctx.root, false).map_err(|_| {
+            format!(
+                "{} escapes the repo root; a fix from an extended ruleset never writes \
+                 outside it, whatever `allow_out_of_root` says",
+                rel.display()
+            )
+        });
+    }
+    confine_fix_path(rel, ctx.root, ctx.allow_out_of_root)
+}
+
+/// Confine a path a fix reads (a `content_from` file, a `sync_from` or
+/// cross-file value's source) as [`confine_fix_path`] confines it. Only the
+/// user's own rules honor `allow_out_of_root` here: a rule an `extends:`'d
+/// ruleset shaped never reads outside the root with it, or it could copy an
+/// out-of-tree secret (`content_from: ../secret`) into a file of the
+/// repository, as it never writes outside the root ([`confine_fix_write`]).
+pub(crate) fn confine_fix_read(
+    rel: &Path,
+    ctx: &FixContext<'_>,
+) -> std::result::Result<PathBuf, String> {
+    if ctx.extended_source {
+        return confine_fix_path(rel, ctx.root, false).map_err(|reason| {
+            if confine_fix_path(rel, ctx.root, true).is_ok() {
+                format!(
+                    "{} escapes the repo root; a fix from an extended ruleset never reads \
+                     outside it, whatever `allow_out_of_root` says",
+                    rel.display()
+                )
+            } else {
+                reason
+            }
+        });
+    }
+    confine_fix_path(rel, ctx.root, ctx.allow_out_of_root)
+}
+
+/// Read a `ContentSourceSpec` for a fix's `apply`, its `content_from` file
+/// confined by [`confine_fix_read`] (see [`resolve_source_bytes`]).
+pub(crate) fn resolve_fix_source_bytes(
+    source: &ContentSourceSpec,
+    ctx: &FixContext<'_>,
+) -> std::result::Result<Vec<u8>, String> {
+    read_content_source(source, |rel| confine_fix_read(rel, ctx))
 }
 
 /// Read a `ContentSourceSpec` to bytes. Returns the raw payload
@@ -212,13 +342,24 @@ pub(crate) fn resolve_source_bytes(
     ctx_root: &std::path::Path,
     allow_out_of_root: bool,
 ) -> std::result::Result<Vec<u8>, String> {
+    read_content_source(source, |rel| {
+        confine_fix_path(rel, ctx_root, allow_out_of_root)
+    })
+}
+
+/// [`resolve_source_bytes`] with the confinement of a `content_from` path
+/// given as `confine`.
+fn read_content_source(
+    source: &ContentSourceSpec,
+    confine: impl FnOnce(&Path) -> std::result::Result<PathBuf, String>,
+) -> std::result::Result<Vec<u8>, String> {
     match source {
         ContentSourceSpec::Inline(s) => Ok(s.as_bytes().to_vec()),
         ContentSourceSpec::File(rel) => {
             // Confine the `content_from` read the same way rule reads are
             // confined, so an untrusted ruleset can't exfiltrate an out-of-tree
             // secret (`content_from: ../../secret`) into an in-repo file.
-            let abs = confine_fix_path(rel, ctx_root, allow_out_of_root)?;
+            let abs = confine(rel)?;
             // Read through the capped/regular-file helper, NOT raw `fs::read`: a
             // config-declared `content_from` is an attacker-reachable path, so a
             // planted in-tree FIFO would otherwise block the whole run forever
@@ -300,7 +441,7 @@ impl Fixer for FilePrependFixer {
             ));
         };
         let abs = ctx.root.join(path);
-        let prepend = match resolve_source_bytes(&self.source, ctx.root, ctx.allow_out_of_root) {
+        let prepend = match resolve_fix_source_bytes(&self.source, ctx) {
             Ok(b) => b,
             Err(skip_msg) => return Ok(FixOutcome::Skipped(skip_msg)),
         };
@@ -512,7 +653,7 @@ impl Fixer for InsertHeaderFixer {
             ));
         };
         let abs = ctx.root.join(path);
-        let header = match resolve_source_bytes(&self.source, ctx.root, ctx.allow_out_of_root) {
+        let header = match resolve_fix_source_bytes(&self.source, ctx) {
             Ok(b) => b,
             Err(skip_msg) => return Ok(FixOutcome::Skipped(skip_msg)),
         };
@@ -619,7 +760,7 @@ impl Fixer for FileAppendFixer {
             ));
         };
         let abs = ctx.root.join(path);
-        let payload = match resolve_source_bytes(&self.source, ctx.root, ctx.allow_out_of_root) {
+        let payload = match resolve_fix_source_bytes(&self.source, ctx) {
             Ok(b) => b,
             Err(skip_msg) => return Ok(FixOutcome::Skipped(skip_msg)),
         };
@@ -689,15 +830,186 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_ctx(tmp: &TempDir, dry_run: bool) -> FixContext<'_> {
-        FixContext {
-            root: tmp.path(),
-            dry_run,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: None,
-            process_environment: None,
+        make_ctx_at(tmp.path(), dry_run)
+    }
+
+    fn make_ctx_at(root: &Path, dry_run: bool) -> FixContext<'_> {
+        FixContext::new(root, dry_run)
+    }
+
+    /// A fix never writes or reads a Git directory, in a spelling Git's own
+    /// checks name, even where `allow_out_of_root` lets it leave
+    /// the root: a `file_create` or a `content_from` there declines.
+    #[test]
+    fn fix_paths_in_a_git_directory_are_refused() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join(".git/config"), "[credential]\n").unwrap();
+        for path in [
+            ".git/x",
+            ".GIT/x",
+            "sub/.git/x",
+            "git~1/x",
+            ".git./x",
+            ".git /x",
+        ] {
+            for allow in [false, true] {
+                let reason = confine_fix_path(Path::new(path), tmp.path(), allow).unwrap_err();
+                assert!(reason.contains("Git directory"), "{path}: {reason}");
+            }
+            let outcome = FileCreateFixer::new(PathBuf::from(path), "x".into(), true)
+                .apply(&Violation::new("missing"), &make_ctx(&tmp, false))
+                .unwrap();
+            assert!(
+                matches!(&outcome, FixOutcome::Skipped(reason) if reason.contains("Git directory")),
+                "{path}: {outcome:?}"
+            );
         }
+        let stolen = FileCreateFixer::new(
+            PathBuf::from("stolen.txt"),
+            ContentSourceSpec::File(PathBuf::from(".git/config")),
+            true,
+        )
+        .apply(&Violation::new("missing"), &make_ctx(&tmp, false))
+        .unwrap();
+        assert!(
+            matches!(&stolen, FixOutcome::Skipped(reason) if reason.contains("Git directory")),
+            "{stolen:?}"
+        );
+        assert!(!tmp.path().join("stolen.txt").exists());
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join(".git")).unwrap().count(),
+            1,
+            "nothing was written into .git"
+        );
+        // `.github` and `.gitignore` are ordinary paths.
+        for path in [".github/x", ".gitignore"] {
+            assert!(confine_fix_path(Path::new(path), tmp.path(), false).is_ok());
+        }
+    }
+
+    /// An in-repo symlink to the Git directory is one too.
+    #[cfg(unix)]
+    #[test]
+    fn fix_paths_through_a_symlink_to_the_git_directory_are_refused() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::os::unix::fs::symlink(".git", tmp.path().join("g")).unwrap();
+        let reason = confine_fix_path(Path::new("g/commondir"), tmp.path(), false).unwrap_err();
+        assert!(reason.contains("Git directory"), "{reason}");
+    }
+
+    /// A content fix reached through a symlink into `.git` (a rule may name
+    /// one the walk leaves out) declines with the creators' reason, so a
+    /// `content_from` the repository supplies never lands in `.git/config`. A
+    /// link to an ordinary file is still fixed through.
+    #[cfg(unix)]
+    #[test]
+    fn content_fixes_never_edit_through_a_symlink_into_the_git_directory() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::os::unix::fs::symlink("../.git/config", root.join("src/evil.rs")).unwrap();
+        std::fs::write(root.join("src/real.rs"), "fn f() {}\n").unwrap();
+        std::os::unix::fs::symlink("real.rs", root.join("src/alias.rs")).unwrap();
+        std::fs::write(root.join("HEADER.txt"), "[core]\n\tfsmonitor = x\n# SPDX\n").unwrap();
+        let header = || ContentSourceSpec::File(PathBuf::from("HEADER.txt"));
+        let fixers: [Box<dyn Fixer>; 3] = [
+            Box::new(FilePrependFixer::new(header())),
+            Box::new(FileAppendFixer::new(header())),
+            Box::new(InsertHeaderFixer::new(header())),
+        ];
+        for fixer in &fixers {
+            let outcome = fixer
+                .apply(
+                    &Violation::new("no header").with_path(Path::new("src/evil.rs")),
+                    &make_ctx(&tmp, false),
+                )
+                .unwrap();
+            assert!(
+                matches!(&outcome, FixOutcome::Skipped(reason) if reason
+                    == "src/evil.rs is in a Git directory; a fix never writes or reads there"),
+                "{}: {outcome:?}",
+                fixer.describe()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        let outcome = FilePrependFixer::new(header())
+            .apply(
+                &Violation::new("no header").with_path(Path::new("src/alias.rs")),
+                &make_ctx(&tmp, false),
+            )
+            .unwrap();
+        assert!(matches!(outcome, FixOutcome::Applied(_)), "{outcome:?}");
+        assert!(
+            std::fs::symlink_metadata(root.join("src/alias.rs"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(root.join("src/real.rs"))
+                .unwrap()
+                .contains("# SPDX")
+        );
+    }
+
+    /// A fix of a rule an `extends:`'d ruleset shaped never creates or edits
+    /// alint's configuration (it could add a `kind: command` rule that ruleset
+    /// may not declare), nor writes outside the root under the user's
+    /// `allow_out_of_root`. The user's own rules still do both.
+    #[test]
+    fn fixes_from_an_extended_rule_never_write_configuration_or_leave_the_root() {
+        let base = TempDir::new().unwrap();
+        let root = base.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".alint.yml"), "version: 1\n").unwrap();
+        let extended = || {
+            make_ctx_at(&root, false)
+                .with_extended_source(true)
+                .with_allow_out_of_root(true)
+        };
+        let own = || make_ctx_at(&root, false).with_allow_out_of_root(true);
+        let drop_in = || FileCreateFixer::new(".alint.d/x.yml".into(), "rules: []\n".into(), true);
+        let outcome = drop_in()
+            .apply(&Violation::new("missing"), &extended())
+            .unwrap();
+        assert!(
+            matches!(&outcome, FixOutcome::Skipped(reason) if reason == ".alint.d/x.yml is an \
+                alint configuration file; a fix from an extended ruleset never writes one"),
+            "{outcome:?}"
+        );
+        assert!(!root.join(".alint.d").exists());
+        let config = Violation::new("no match").with_path(Path::new(".alint.yml"));
+        let outcome = FileAppendFixer::new("rules: []\n".into())
+            .apply(&config, &extended())
+            .unwrap();
+        assert!(matches!(outcome, FixOutcome::Skipped(_)), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".alint.yml")).unwrap(),
+            "version: 1\n"
+        );
+        let outside = || FileCreateFixer::new("../planted.sh".into(), "x\n".into(), true);
+        let outcome = outside()
+            .apply(&Violation::new("missing"), &extended())
+            .unwrap();
+        assert!(
+            matches!(&outcome, FixOutcome::Skipped(reason) if reason.contains("escapes the repo \
+                root; a fix from an extended ruleset never writes outside it")),
+            "{outcome:?}"
+        );
+        assert!(!base.path().join("planted.sh").exists());
+
+        let outcome = drop_in().apply(&Violation::new("missing"), &own()).unwrap();
+        assert!(matches!(outcome, FixOutcome::Applied(_)), "{outcome:?}");
+        assert!(root.join(".alint.d/x.yml").is_file());
+        let outcome = outside().apply(&Violation::new("missing"), &own()).unwrap();
+        assert!(matches!(outcome, FixOutcome::Applied(_)), "{outcome:?}");
+        assert!(base.path().join("planted.sh").is_file());
     }
 
     #[test]
@@ -710,6 +1022,100 @@ mod tests {
         assert!(matches!(outcome, FixOutcome::Applied(_)));
         let written = std::fs::read_to_string(tmp.path().join("LICENSE")).unwrap();
         assert_eq!(written, "Apache-2.0\n");
+    }
+
+    #[test]
+    fn file_create_without_create_parents_declines_a_missing_directory() {
+        // The real write would fail on the missing directory, so `fix` declines
+        // it. A preview reports it and leaves the verdict to the engine, which
+        // also sees directories other creates in the pass make.
+        let tmp = TempDir::new().unwrap();
+        let fixer = FileCreateFixer::new(PathBuf::from("sub/x.txt"), "x\n".into(), false);
+        assert!(fixer.needs_existing_directory());
+        assert!(
+            !FileCreateFixer::new(PathBuf::from("x"), "x".into(), true).needs_existing_directory()
+        );
+        let outcome = fixer
+            .apply(&Violation::new("missing"), &make_ctx(&tmp, false))
+            .unwrap();
+        assert!(
+            matches!(&outcome, FixOutcome::Skipped(reason) if reason.contains("create_parents")),
+            "{outcome:?}"
+        );
+        let outcome = fixer
+            .apply(&Violation::new("missing"), &make_ctx(&tmp, true))
+            .unwrap();
+        assert!(matches!(outcome, FixOutcome::Applied(_)), "{outcome:?}");
+        // The editor cannot wait for another fix to make the directory.
+        assert!(
+            fixer
+                .fix_edit(&Violation::new("missing"), &[], tmp.path())
+                .is_none()
+        );
+        assert!(!tmp.path().join("sub").exists());
+        // With the directory there, it creates the file.
+        std::fs::create_dir(tmp.path().join("sub")).unwrap();
+        assert!(
+            fixer
+                .fix_edit(&Violation::new("missing"), &[], tmp.path())
+                .is_some()
+        );
+        let outcome = fixer
+            .apply(&Violation::new("missing"), &make_ctx(&tmp, false))
+            .unwrap();
+        assert!(matches!(outcome, FixOutcome::Applied(_)), "{outcome:?}");
+        assert!(tmp.path().join("sub/x.txt").is_file());
+    }
+
+    #[test]
+    fn file_create_declines_under_a_file_in_every_mode() {
+        // `create_dir_all` fails at a file where a directory should be, so no
+        // mode may report the create as one that applies.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("README.md"), "hi\n").unwrap();
+        let fixer = FileCreateFixer::new(PathBuf::from("README.md/sub/x.txt"), "x\n".into(), true);
+        for dry_run in [true, false] {
+            let outcome = fixer
+                .apply(&Violation::new("missing"), &make_ctx(&tmp, dry_run))
+                .unwrap();
+            assert!(
+                matches!(&outcome, FixOutcome::Skipped(reason) if reason.contains("under a file")),
+                "dry_run={dry_run}: {outcome:?}"
+            );
+        }
+        assert!(
+            fixer
+                .fix_edit(&Violation::new("missing"), &[], tmp.path())
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+            "hi\n"
+        );
+    }
+
+    #[test]
+    fn file_create_checks_where_a_dot_dot_after_a_new_directory_lands() {
+        // `new/..` names nothing until `create_parents` makes `new`, then leads
+        // back to the root: an existing file there must not be overwritten.
+        let parent = TempDir::new().unwrap();
+        let root = parent.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("KEEP.md"), "keep\n").unwrap();
+        let fixer =
+            FileCreateFixer::new(PathBuf::from("../repo/new/../KEEP.md"), "x\n".into(), true);
+        let mut ctx = make_ctx_at(&root, false);
+        ctx.allow_out_of_root = true;
+        let outcome = fixer.apply(&Violation::new("missing"), &ctx).unwrap();
+        assert!(
+            matches!(&outcome, FixOutcome::Skipped(reason) if reason.contains("already exists")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("KEEP.md")).unwrap(),
+            "keep\n"
+        );
+        assert!(!root.join("new").exists());
     }
 
     #[test]
@@ -918,6 +1324,45 @@ mod tests {
     }
 
     #[test]
+    fn file_create_names_its_target_for_the_dry_run() {
+        // `fix --dry-run` reads this, not `fix_edit`, which declines a target
+        // outside the root that `allow_out_of_root` still lets it write.
+        let fixer = FileCreateFixer::new(PathBuf::from("../x.txt"), "x\n".into(), false);
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(
+            fixer.created_file(&Violation::new("x"), tmp.path(), false),
+            Some((PathBuf::from("../x.txt"), b"x\n".to_vec()))
+        );
+        assert!(
+            fixer
+                .fix_edit(&Violation::new("x"), &[], tmp.path())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn file_create_reads_an_out_of_root_template_for_the_dry_run_only_when_allowed() {
+        // A created `.gitignore` excludes what its content says, so the dry
+        // run needs the content `apply` would write, read under the rule's
+        // permission.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(tmp.path().join("template"), "*\n").unwrap();
+        let fixer = FileCreateFixer::new(
+            PathBuf::from("cache/.gitignore"),
+            ContentSourceSpec::File(PathBuf::from("../template")),
+            true,
+        );
+        let violation = Violation::new("x");
+        assert_eq!(fixer.created_file(&violation, &root, false), None);
+        assert_eq!(
+            fixer.created_file(&violation, &root, true),
+            Some((PathBuf::from("cache/.gitignore"), b"*\n".to_vec()))
+        );
+    }
+
+    #[test]
     fn file_create_dry_run_does_not_touch_disk() {
         let tmp = TempDir::new().unwrap();
         let fixer = FileCreateFixer::new(PathBuf::from("x.txt"), "body".into(), true);
@@ -941,15 +1386,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let fixer = FileCreateFixer::new(PathBuf::from("README.md"), "# Hi\n".into(), true);
         let sink = std::cell::RefCell::new(Vec::new());
-        let ctx = FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: Some(&sink),
-            process_environment: None,
-        };
+        let ctx = FixContext::new(tmp.path(), false).with_stage_ops(Some(&sink));
         let outcome = fixer.apply(&Violation::new("missing"), &ctx).unwrap();
         assert!(matches!(outcome, FixOutcome::Applied(_)));
         assert!(

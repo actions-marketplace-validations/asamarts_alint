@@ -73,9 +73,37 @@ impl Rule for DirContainsRule {
         true
     }
 
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        let manifest_sensitive = self
+            .select_scope
+            .sensitive_manifest_sources()
+            .next()
+            .is_some();
+        for path in self.select_scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        for dir in self.select_scope.candidate_dirs(ctx.index) {
+            if !self.select_scope.matches(&dir.path, ctx.index) {
+                continue;
+            }
+            visit(&dir.path);
+            for &child_idx in ctx.index.children_of(&dir.path) {
+                visit(&ctx.index.entries[child_idx].path);
+            }
+        }
+    }
+
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        for dir in ctx.index.dirs() {
+        for dir in self.select_scope.candidate_dirs(ctx.index) {
             if !self.select_scope.matches(&dir.path, ctx.index) {
                 continue;
             }
@@ -132,8 +160,8 @@ impl Rule for DirContainsRule {
 
 impl DirContainsRule {
     fn format_message(&self, dir: &Path, glob: &str) -> String {
+        let dir_str = crate::slash(dir);
         if let Some(user) = self.message.as_deref() {
-            let dir_str = dir.display().to_string();
             let glob_str = glob.to_string();
             return alint_core::template::render_message(user, |ns, key| match (ns, key) {
                 ("ctx", "dir") => Some(dir_str.clone()),
@@ -141,7 +169,7 @@ impl DirContainsRule {
                 _ => None,
             });
         }
-        format!("{} is missing a child matching {:?}", dir.display(), glob)
+        format!("{dir_str} is missing a child matching {glob:?}")
     }
 }
 
@@ -246,18 +274,7 @@ mod tests {
 
     fn eval(rule: &DirContainsRule, files: &[(&str, bool)]) -> Vec<Violation> {
         let idx = index(files);
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &idx,
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let ctx = Context::new(Path::new("/"), &idx);
         rule.evaluate(&ctx).unwrap()
     }
 
@@ -333,7 +350,7 @@ mod tests {
 select: 'packages/*'
 require: 'README.md'
 ";
-        let opts: Options = yaml_serde::from_str(yaml).unwrap();
+        let opts: Options = alint_core::yaml::from_str(yaml).unwrap();
         assert!(matches!(opts.require, RequireList::One(_)));
     }
 

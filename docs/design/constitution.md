@@ -1,6 +1,6 @@
 # alint constitution
 
-Status: living document. Last reviewed 2026-06-10.
+Status: living document. Last reviewed 2026-12-03.
 
 These are alint's load-bearing invariants: the properties that must hold on every change,
 stated once so they stop being re-derived each cycle. Each invariant names its enforcing
@@ -14,11 +14,27 @@ wins and this document is wrong.
 ## Correctness and behavior
 
 1. Determinism. Output (report, violations, fixes) is byte-identical across runs on the same
-   input. No reliance on HashMap iteration order or filesystem readdir order. Enforced by the
-   post-walk sort and per-rule output sorting; see ADR-0003.
-2. Cross-file dispatch. A rule with `requires_full_index() == true` must have
-   `path_scope() == None`. Enforced by `v010_cross_file_kinds_require_full_index_and_no_path_scope`
-   and by build-time rejection of `scope_filter:` on cross-file rules. See ADR-0003.
+   input and explicit analysis time (`--as-of` / `ALINT_AS_OF`, defaulting to HEAD commit time;
+   see ADR-0020). No reliance on HashMap iteration order, wall clock, or filesystem readdir order.
+   Enforced by the post-walk sort, per-rule output sorting, and the `rules-do-not-read-wall-clock`
+   dogfood rule; see ADR-0003 and ADR-0020.
+2. Cross-file dispatch. A rule with `requires_full_index() == true` evaluates over the whole index,
+   never the `--changed` subset. A path scope it declares (for `constraint`, its trigger scope)
+   decides only whether it runs under `--changed`, never what it sees (ADR-0034 decision 3,
+   amending ADR-0003; ADR-0037). Enforced by:
+   - `every_full_index_kind_receives_the_full_index_under_changed`
+     (`crates/alint-e2e/tests/changed_full_index.rs`), over every kind the registry marks
+     full-index, with no list of its own: in every scenario of the policy-test corpus (the e2e
+     scenarios and the bundled rulesets' tests) that configures one inline, over an inline tree,
+     in a config that loads, whenever the rule runs under `--changed` it receives what a full run
+     hands it (the index, a per-file rule's files, each relation it reads with every row's cells),
+     and every such kind runs under `--changed` in some scenario;
+   - `metadata_inventory_matches_the_audited_v019_shape`, which pins the six full-index kinds that
+     declare a scope (`constraint`, `file_absent`, `file_exists`, `key_parity`,
+     `max_files_per_directory`, `no_case_conflicts`);
+   - build-time rejection of `scope_filter:` on cross-file rules
+     (`reject_scope_filter_on_cross_file` in `alint-core/src/scope_filter.rs`); `constraint` takes
+     `scope_filter:` only in its selectors.
 3. Bounded analysis reads. Whole-file analysis reads (not fixers) go through
    `crate::io::read_capped` (256 MiB `MAX_ANALYZE_BYTES`); over-cap files produce a clear
    violation, never a silent skip or OOM.

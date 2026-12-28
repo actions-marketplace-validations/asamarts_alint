@@ -1,9 +1,64 @@
 use super::*;
 
+mod constraint;
+mod constraint_changed;
+mod constraint_families;
+mod constraint_phase5b;
+mod constraint_phase5c;
+mod constraint_set;
+mod extends_costs;
 mod hardening;
 mod loading;
 mod nested_config;
 mod remote_trust;
+mod resource_budgets;
+mod version_two;
+mod version_two_names;
+mod version_two_places;
+mod version_two_rows;
+mod version_two_schema;
+mod yaml_errors;
+
+/// Run `job` on a thread with a stack of `stack` bytes, and fail unless it
+/// returns within `limit` (a hang leaves the thread behind, but fails the test).
+pub(crate) fn on_thread<T: Send + 'static>(
+    stack: usize,
+    limit: std::time::Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || drop(sender.send(job())))
+        .unwrap();
+    receiver
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("did not finish within {limit:?}"))
+}
+
+/// A directory path to put below a temporary directory, for a test that
+/// something does not grow with a path: about 2.4 KB, or 800 bytes on macOS,
+/// whose paths stop at 1,024 bytes, and 100 on Windows, whose paths are short
+/// unless long paths are on. Its length also bounds a long path written
+/// another way.
+fn deep_dir() -> String {
+    let depth = if cfg!(windows) {
+        1
+    } else if cfg!(target_os = "macos") {
+        4
+    } else {
+        12
+    };
+    (0..depth)
+        .map(|level| {
+            format!(
+                "{}{level:02}",
+                "d".repeat(if cfg!(windows) { 98 } else { 198 })
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 fn test_registry() -> &'static alint_core::RuleRegistry {
     static REGISTRY: std::sync::LazyLock<alint_core::RuleRegistry> =
@@ -134,4 +189,35 @@ fn load_extending_top(remote_body: &str, top_body: &str) -> alint_core::Config {
     let cfg = load_with(&config_path, &opts).unwrap();
     drop(tmp);
     cfg
+}
+
+/// `Config::new` gives every field the value a file that sets only `version`
+/// and `rules` loads with.
+#[test]
+fn config_new_matches_a_minimal_loaded_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".alint.yml");
+    std::fs::write(&path, "version: 1\nrules: []\n").unwrap();
+    let loaded = load(&path).unwrap();
+    let built = Config::new(1, Vec::new());
+    assert_eq!(built.version, loaded.version);
+    assert_eq!(built.requires.is_none(), loaded.requires.is_none());
+    assert_eq!(built.extends.len(), loaded.extends.len());
+    assert_eq!(built.ignore, loaded.ignore);
+    assert_eq!(built.respect_gitignore, loaded.respect_gitignore);
+    assert_eq!(built.vars, loaded.vars);
+    assert_eq!(built.facts.len(), loaded.facts.len());
+    assert_eq!(built.rules.len(), loaded.rules.len());
+    assert_eq!(built.fix_size_limit, loaded.fix_size_limit);
+    assert_eq!(built.nested_configs, loaded.nested_configs);
+    assert_eq!(
+        format!("{:?}", built.allow_out_of_root),
+        format!("{:?}", loaded.allow_out_of_root)
+    );
+    assert_eq!(built.baseline, loaded.baseline);
+    assert!(built.environment_values.is_empty() && loaded.environment_values.is_empty());
+    assert!(
+        built.relation_plan.is_none() && loaded.relation_plan.is_none(),
+        "a version 1 config carries no plan"
+    );
 }

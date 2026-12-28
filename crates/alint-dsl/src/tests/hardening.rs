@@ -319,6 +319,51 @@ fn nested_configs_enabled_matches_load() {
 }
 
 #[test]
+fn nested_configs_enabled_resolves_no_extends_and_reads_no_environment() {
+    // The language server asked this of a nested `.alint.yml` it was deciding
+    // whether to trust. Resolving that config's `extends:` interpolated an
+    // environment variable into the URL and connected to the host it named.
+    #[derive(Debug, Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+    impl EnvironmentProvider for Recording {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.lock().unwrap().push(name.to_string());
+            Some("canary".to_string())
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().join(".alint.yml");
+    std::fs::write(
+        &top,
+        format!(
+            "version: 1\nnested_configs: true\nextends:\n  - \
+             \"https://127.0.0.1:{port}/{{{{env.AUDIT_CANARY}}}}.yml#sha256-{}\"\nrules: []\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let environment = std::sync::Arc::new(Recording::default());
+    let opts = LoadOptions {
+        environment: environment.clone(),
+        cache: Some(extends::Cache::at(tmp.path().join("cache"))),
+        fetcher: Some(extends::Fetcher::new(std::time::Duration::from_secs(2))),
+        ..LoadOptions::with_catalog(test_catalog())
+    };
+    let enabled = nested_configs_enabled_with(&top, &opts);
+    assert_eq!(*environment.0.lock().unwrap(), Vec::<String>::new());
+    assert!(
+        listener
+            .accept()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
+        "a connection reached the listener"
+    );
+    assert!(enabled.unwrap());
+}
+
+#[test]
 fn remote_yaml_tags_cannot_hide_fields_from_the_trust_gates() {
     // Audit R2 (CRITICAL): the gates read raw mappings with `get("kind")` /
     // `as_str()`, which miss a tagged KEY (`!x kind:`) or a tagged VALUE
@@ -361,6 +406,11 @@ fn remote_yaml_tags_cannot_hide_fields_from_the_trust_gates() {
         (
             "kind: file_exists\n    paths: README.md\n    \
              __alint_internal_field_sources: {paths: forged}",
+            "reserved internal field",
+        ),
+        (
+            "kind: file_exists\n    paths: README.md\n    \
+             __alint_internal_provenance: {extended: 999}",
             "reserved internal field",
         ),
     ];
@@ -637,6 +687,10 @@ fn untrusted_remote_when_cannot_read_the_environment() {
         vars: {cond: \"env.FAKE_SECRET matches '^g'\"}\n";
     let err = try_load_extending(remote, top).unwrap_err().to_string();
     assert!(err.contains("reads `env.FAKE_SECRET`"), "{err}");
+    assert!(
+        err.contains("example.invalid"),
+        "error should resolve interned provenance source: {err}"
+    );
 
     // Unaffected: a remote `when` on facts, and a remote instance of a template
     // whose env read the user wrote literally.
@@ -774,6 +828,10 @@ fn untrusted_remote_when_cannot_read_an_env_derived_var() {
         err.contains("rule `probe`: `when:` reads `vars.token`"),
         "{err}"
     );
+    assert!(
+        err.contains("example.invalid"),
+        "error should resolve interned provenance source: {err}"
+    );
 }
 
 #[test]
@@ -831,6 +889,27 @@ fn env_derived_var_mark_follows_the_effective_value_across_sources() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn untrusted_remote_template_error_leaves_out_a_template_id_read_from_the_environment() {
+    // The same refusal, with the instance's `extends_template` read from the
+    // environment: the error says "a template" instead of quoting the id.
+    let raw = "{{env.ALINT_TEST_UNSET_TOKEN | default('s3cret')}}";
+    let top = format!(
+        "templates:\n  - id: canary-template\n    kind: file_exists\n    \
+         paths: README.md\n    level: warning\nrules:\n  - id: r\n    \
+         extends_template: \"{{{{env.ALINT_TEST_UNSET_TPL | default('canary-template')}}}}\"\n    \
+         vars:\n      token: \"{raw}\"\n"
+    );
+    let remote = "version: 1\ntemplates:\n  - id: canary-template\n    \
+        message: \"leaked {{ vars.token }}\"\nrules: []\n";
+    let err = try_load_extending(remote, &top).unwrap_err().to_string();
+    assert!(
+        err.contains("a template substitutes `{{vars.token}}`"),
+        "{err}"
+    );
+    assert!(!err.contains("canary-template"), "{err}");
 }
 
 #[test]
@@ -1138,4 +1217,199 @@ fn direct_parse_enforces_literal_requirement_and_records_inline_source() {
             "{error}"
         );
     }
+}
+
+/// The parser names the field an error is in, so a requirement error names it
+/// once, with one location, through `parse`, `load` and an interpolated file.
+#[test]
+fn requirement_errors_name_the_field_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (body, field) in [
+        ("requires:\n  alint: '1.x'\n", "requires.alint: "),
+        ("requires:\n  alint: [1]\n", "requires.alint: "),
+        ("requires: 3\n", "requires: "),
+    ] {
+        let plain = format!("version: 1\n{body}rules: []\n");
+        // A `{{` anywhere sends the loader down its interpolating path.
+        let interpolated = format!("# {{{{x}}}}\n{plain}");
+        let path = tmp.path().join(".alint.yml");
+        let mut errors = vec![parse(&plain).unwrap_err().to_string()];
+        for contents in [&plain, &interpolated] {
+            std::fs::write(&path, contents).unwrap();
+            errors.push(load(&path).unwrap_err().to_string());
+        }
+        for error in errors {
+            assert_eq!(error.matches("requires").count(), 1, "{body:?}: {error}");
+            assert!(error.contains(field), "{body:?}: {error}");
+            assert!(error.matches(" line ").count() <= 1, "{body:?}: {error}");
+        }
+    }
+}
+
+/// A distinct value per name, so a test can tell which were recorded.
+#[derive(Debug)]
+struct NamedEnvironment;
+impl crate::EnvironmentProvider for NamedEnvironment {
+    fn get(&self, name: &str) -> Option<String> {
+        Some(format!("value-of-{}", name.to_lowercase()))
+    }
+}
+
+#[test]
+fn raw_config_rerun_keeps_the_type_interpolation_gave_each_value() {
+    #[derive(Debug)]
+    struct TypedEnvironment;
+    impl crate::EnvironmentProvider for TypedEnvironment {
+        fn get(&self, name: &str) -> Option<String> {
+            Some(
+                match name {
+                    "NUMBER" => "123456789012",
+                    "FLAG" => "true",
+                    // `version`'s maximum: the rerun moving it up fails.
+                    "MAX" => "4294967295",
+                    "NEGATIVE" => "-5",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        }
+    }
+    let parse = |document: &str| {
+        crate::loader::parse_config_interpolated_with_environment(
+            document,
+            Path::new(".alint.yml"),
+            &TypedEnvironment,
+            &crate::loader::TEST_ROOT,
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string()
+    };
+    // A number, a bool or a number at the edge of its range before an
+    // unrelated error: the error does not quote them, so it stays readable.
+    for value in [
+        "fix_size_limit: '{{env.NUMBER}}'",
+        "respect_gitignore: '{{env.FLAG}}'",
+        "version: '{{env.MAX}}'",
+    ] {
+        let error = parse(&format!("{value}\nnested_configs: maybe\nrules: []\n"));
+        assert!(
+            error.contains("maybe") && !error.contains("<redacted>"),
+            "{value}: {error}"
+        );
+    }
+    // An error that quotes the value stays redacted.
+    let error = parse("fix_size_limit: '{{env.NEGATIVE}}'\nrules: []\n");
+    assert!(
+        error.contains("<redacted>") && !error.contains("-5"),
+        "{error}"
+    );
+    let error = parse("nested_configs: '{{env.NUMBER}}'\nrules: []\n");
+    assert!(
+        error.contains("<redacted>") && !error.contains("123456789012"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_extends_filter_read_from_the_environment_leaves_the_url_readable() {
+    let raw = crate::loader::parse_config_interpolated_with_environment(
+        "version: 1\nextends:\n  - url: ./base.yml\n    only: ['{{env.VALUE}}']\n  \
+         - url: './{{env.VALUE}}.yml'\n  - '{{env.VALUE}}'\n  - ./plain.yml\nrules: []\n",
+        Path::new(".alint.yml"),
+        &NamedEnvironment,
+        &crate::loader::TEST_ROOT,
+    )
+    .unwrap();
+    assert_eq!(raw.extends_environment, [false, true, true, false]);
+    // The filter's value is still removed from errors.
+    assert!(
+        raw.environment_values
+            .contains(&"value-of-value".to_string()),
+        "{:?}",
+        raw.environment_values
+    );
+}
+
+#[test]
+fn intra_file_duplicate_rule_template_and_fact_ids_are_rejected_with_extends() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("base.yml"), "version: 1\nrules: []\n").unwrap();
+
+    // Duplicate rule id in the same file with extends:
+    let dup_rule = tmp.path().join("dup-rule.yml");
+    std::fs::write(
+        &dup_rule,
+        "version: 1\nextends: [./base.yml]\nrules:\n  - id: r\n    kind: file_exists\n    paths: a\n    level: error\n  - id: r\n    kind: file_exists\n    paths: b\n    level: warning\n",
+    )
+    .unwrap();
+    let err = load(&dup_rule).unwrap_err().to_string();
+    assert!(err.contains("duplicate rule id"), "{err}");
+
+    // Duplicate template id in the same file with extends:
+    let dup_tmpl = tmp.path().join("dup-tmpl.yml");
+    std::fs::write(
+        &dup_tmpl,
+        "version: 1\nextends: [./base.yml]\ntemplates:\n  - id: t\n    kind: file_exists\n    paths: a\n    level: error\n  - id: t\n    kind: file_exists\n    paths: b\n    level: error\nrules: []\n",
+    )
+    .unwrap();
+    let err = load(&dup_tmpl).unwrap_err().to_string();
+    assert!(err.contains("duplicate template id"), "{err}");
+
+    // Duplicate fact id in the same file with extends:
+    let dup_fact = tmp.path().join("dup-fact.yml");
+    std::fs::write(
+        &dup_fact,
+        "version: 1\nextends: [./base.yml]\nfacts:\n  - id: f\n    any_file_exists: a\n  - id: f\n    any_file_exists: b\nrules: []\n",
+    )
+    .unwrap();
+    let err = load(&dup_fact).unwrap_err().to_string();
+    assert!(err.contains("duplicate fact id"), "{err}");
+}
+
+#[test]
+fn drop_in_can_disable_allow_out_of_root_and_empty_selective_is_confined() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().join(".alint.yml");
+    std::fs::write(&top, "version: 1\nallow_out_of_root: true\nrules: []\n").unwrap();
+    let drop_in_dir = tmp.path().join(".alint.d");
+    std::fs::create_dir_all(&drop_in_dir).unwrap();
+    std::fs::write(
+        drop_in_dir.join("99-lockdown.yml"),
+        "version: 1\nallow_out_of_root: false\nrules: []\n",
+    )
+    .unwrap();
+    let cfg = load(&top).unwrap();
+    assert!(
+        cfg.allow_out_of_root.is_confined(),
+        "drop-in allow_out_of_root: false must override root allow_out_of_root: true"
+    );
+
+    // Empty `{}` selective map is confined and allowed even under untrusted load.
+    let empty_sel = tmp.path().join("empty-sel.yml");
+    std::fs::write(&empty_sel, "version: 1\nallow_out_of_root: {}\nrules: []\n").unwrap();
+    let opts = LoadOptions {
+        out_of_root_policy: crate::OutOfRootPolicy::Deny,
+        ..Default::default()
+    };
+    let cfg = load_with(&empty_sel, &opts).unwrap();
+    assert!(cfg.allow_out_of_root.is_confined());
+}
+
+#[test]
+fn nested_configs_enabled_handles_bom_and_rejects_null_like_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bom_cfg = tmp.path().join("bom.yml");
+    std::fs::write(
+        &bom_cfg,
+        "\u{feff}nested_configs: true\nversion: 1\nrules: []\n",
+    )
+    .unwrap();
+    assert!(nested_configs_enabled(&bom_cfg).unwrap());
+    assert!(load(&bom_cfg).unwrap().nested_configs);
+
+    let null_cfg = tmp.path().join("null.yml");
+    std::fs::write(&null_cfg, "nested_configs: null\nversion: 1\nrules: []\n").unwrap();
+    assert!(nested_configs_enabled(&null_cfg).is_err());
+    assert!(load(&null_cfg).is_err());
 }

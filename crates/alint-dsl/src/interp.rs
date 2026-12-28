@@ -19,7 +19,7 @@
 //!
 //! See `docs/design/v0.11/variable_interpolation.md`.
 
-use yaml_serde::Value;
+use ayaml::Value;
 
 /// Rule-entry keys whose values are never interpolated. Rule identity,
 /// type, and severity must be stable across environments — env-driven
@@ -33,6 +33,49 @@ const SKIP_KEYS: &[&str] = &["id", "kind", "level"];
 /// a rule spec, possibly with nested rules under `require:`). Entering
 /// one turns on [`SKIP_KEYS`] suppression for the whole subtree.
 const RULE_BEARING_KEYS: &[&str] = &["rules", "templates"];
+
+/// Where in a config a value sits, which decides the keys that stay literal
+/// and whether a value that took a substitution is re-typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// A whole config document: each top-level key decides the scope of its
+    /// value.
+    Document,
+    /// Outside a rule (`vars:`, `facts:`, `extends:`, ...): a value that took
+    /// a substitution and reads as a number or a bool is re-typed.
+    Plain,
+    /// Inside a rule or template entry (a [`RULE_BEARING_KEYS`] key, at any
+    /// depth): [`SKIP_KEYS`] stay literal, and a value is re-typed as in
+    /// [`Scope::Plain`]. Nested rules (a `for_each_dir`'s `require:`) inherit
+    /// it.
+    Rule,
+    /// Inside version 2's `selectors:` or `relations:`, at this position: a
+    /// substituted value stays text (a glob, a `JSONPath`, a pattern, a value
+    /// to compare: `in: ["{{env.NODE_MAJOR}}"]` compares with `18`, not the
+    /// number 18), but in a field that takes a boolean
+    /// ([`crate::v2::Position`]), where one that spells a boolean reads as
+    /// one (`optional: "{{env.OPTIONAL}}"`).
+    Objects(crate::v2::Position),
+}
+
+impl Scope {
+    /// The scope of the value under `key` of a mapping in this scope.
+    fn below(self, key: Option<&str>) -> Self {
+        use crate::v2::Position;
+        match self {
+            Self::Rule => self,
+            Self::Objects(position) => Self::Objects(position.below(key)),
+            Self::Document if key == Some("relations") => Self::Objects(Position::Relations),
+            Self::Document if key == Some("selectors") => Self::Objects(Position::Text),
+            Self::Document | Self::Plain
+                if key.is_some_and(|key| RULE_BEARING_KEYS.contains(&key)) =>
+            {
+                Self::Rule
+            }
+            Self::Document | Self::Plain => Self::Plain,
+        }
+    }
+}
 
 /// An interpolation failure, carried back to the loader which maps it
 /// onto [`alint_core::Error`] with the offending config site prepended.
@@ -93,49 +136,90 @@ pub(crate) fn interpolate_value<F>(value: &mut Value, env: &F) -> Result<(), Int
 where
     F: Fn(&str) -> Option<String>,
 {
-    walk(value, env, false)
+    walk(value, env, Scope::Document, None, None)
 }
 
-/// `in_rule_scope` is `true` while descending through a rule / template
-/// entry (anything under a top-level [`RULE_BEARING_KEYS`] key), where
-/// [`SKIP_KEYS`] must stay literal. It latches on: once inside a rule,
-/// nested rules (e.g. a `for_each_dir`'s `require:` list) inherit it.
-fn walk<F>(value: &mut Value, env: &F, in_rule_scope: bool) -> Result<(), InterpError>
+/// [`interpolate_value`] of `value`, which sits in `scope` of a config, then
+/// every scalar that took a substitution replaced by one of the same type
+/// that differs from it ([`alint_core::mask_configuration_field`], numbers
+/// moved as `numbers` names): the copy a load error is rerun on. An error
+/// that recurs on it cannot quote an environment value, and one about an
+/// unrelated field still recurs, because each masked value keeps the type
+/// interpolation gave it.
+pub(crate) fn interpolate_masked<F>(
+    value: &mut Value,
+    env: &F,
+    numbers: alint_core::NumberMask,
+    scope: Scope,
+) -> Result<(), InterpError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    walk(value, env, scope, Some(numbers), None)
+}
+
+/// `scope` is where `value` sits ([`Scope`]). `field` is the key it sits
+/// under (`None` for a list's item); inside a rule, it decides how the value
+/// is masked ([`alint_core::mask_configuration_field`]).
+fn walk<F>(
+    value: &mut Value,
+    env: &F,
+    scope: Scope,
+    mask: Option<alint_core::NumberMask>,
+    field: Option<&str>,
+) -> Result<(), InterpError>
 where
     F: Fn(&str) -> Option<String>,
 {
     match value {
         Value::String(s) => {
             let result = interpolate_scalar(s, env)?;
+            let substituted = result.substituted;
             // Re-type only when the value was fully resolved (no
             // deferred `{{...}}` remains) AND interpolation actually
             // substituted something — so an interpolated integer-field
             // value validates as a number rather than a string, while
             // pre-existing literal strings are never silently re-typed.
-            if result.substituted && !result.text.contains("{{") {
-                *value = retype_scalar(result.text);
-            } else {
+            // A selector's or relation's value stays text, but in a field
+            // that takes a boolean.
+            if !result.substituted || result.text.contains("{{") {
                 *s = result.text;
+            } else {
+                *value = match scope {
+                    Scope::Objects(crate::v2::Position::Boolean) => retype_boolean(result.text),
+                    Scope::Objects(crate::v2::Position::Integer) => retype_integer(result.text),
+                    Scope::Objects(_) => Value::String(result.text),
+                    Scope::Document | Scope::Plain | Scope::Rule => retype_scalar(result.text),
+                };
+            }
+            if let (true, Some(numbers)) = (substituted, mask) {
+                // A rule's field decides how its value is masked.
+                let field = field.filter(|_| scope == Scope::Rule);
+                crate::core_yaml::mask_configuration_field(
+                    field.unwrap_or_default(),
+                    value,
+                    numbers,
+                );
             }
             Ok(())
         }
         Value::Sequence(seq) => {
+            // A document that is a list holds no top-level keys.
+            let scope = scope.below(None);
             for v in seq.iter_mut() {
-                walk(v, env, in_rule_scope)?;
+                walk(v, env, scope, mask, None)?;
             }
             Ok(())
         }
         Value::Mapping(map) => {
             for (k, v) in &mut *map {
                 let key = k.as_str();
-                if in_rule_scope && key.is_some_and(|kk| SKIP_KEYS.contains(&kk)) {
+                if scope == Scope::Rule && key.is_some_and(|kk| SKIP_KEYS.contains(&kk)) {
                     continue;
                 }
-                // A top-level `rules:` / `templates:` key turns the
-                // skip on for its subtree; once on, it stays on.
-                let child_scope =
-                    in_rule_scope || key.is_some_and(|kk| RULE_BEARING_KEYS.contains(&kk));
-                walk(v, env, child_scope)?;
+                // A `rules:` / `templates:` key turns the skip on for its
+                // subtree; once on, it stays on.
+                walk(v, env, scope.below(key), mask, key)?;
             }
             Ok(())
         }
@@ -203,6 +287,19 @@ pub(crate) fn reads_env(input: &str) -> bool {
     };
     let _ = interpolate_scalar(input, &probe);
     read.get()
+}
+
+/// The names `input` reads from the environment, in order. Runs the real span
+/// resolver with a probe lookup, like [`reads_env`], so it agrees with
+/// [`interpolate_scalar`] on every boundary.
+pub(crate) fn env_names(input: &str) -> Vec<String> {
+    let names = std::cell::RefCell::new(Vec::new());
+    let probe = |name: &str| {
+        names.borrow_mut().push(name.to_owned());
+        Some("x".to_owned())
+    };
+    let _ = interpolate_scalar(input, &probe);
+    names.into_inner()
 }
 
 enum SpanResult {
@@ -317,14 +414,30 @@ fn retype_scalar(text: String) -> Value {
     // A bare number / bool literal is short; anything long is a string regardless.
     // Skip the YAML re-parse for a long value so a huge INTERPOLATED value (e.g. an
     // attacker-controlled `{{env.X}}` holding a `[[[…` flow bomb, substituted AFTER
-    // the config's own flow-depth guard already ran) can't be handed to libyaml to
-    // chew on super-linearly.
+    // the config's own flow-depth guard already ran) never reaches the parser.
     if text.len() > 1024 {
         return Value::String(text);
     }
-    match yaml_serde::from_str::<Value>(&text) {
+    match alint_core::yaml::from_str::<Value>(&text) {
         Ok(v @ (Value::Number(_) | Value::Bool(_))) => v,
         _ => Value::String(text),
+    }
+}
+
+/// [`retype_scalar`] for a version 2 field that takes a boolean: a value
+/// that spells one reads as one, and anything else (a number too) stays the
+/// text it is, for the decode to refuse as the boolean it is not.
+fn retype_boolean(text: String) -> Value {
+    match retype_scalar(text.clone()) {
+        boolean @ Value::Bool(_) => boolean,
+        _ => Value::String(text),
+    }
+}
+
+fn retype_integer(text: String) -> Value {
+    match text.trim().parse::<i64>() {
+        Ok(n) => Value::from(n),
+        Err(_) => Value::String(text),
     }
 }
 
@@ -338,9 +451,153 @@ fn looks_like_typo(input: &str, target: &str) -> bool {
     levenshtein(input, target) <= 1
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+/// `text`'s characters, which a [`Within`] weighs other names against:
+/// collected once however many names a suggestion weighs.
+pub(crate) fn chars_of(text: &str) -> Vec<char> {
+    let chars: Vec<char> = text.chars().collect();
+    #[cfg(test)]
+    DISTANCE_CHARS.with(|read| read.set(read.get() + chars.len()));
+    chars
+}
+
+/// The Levenshtein distance from `wanted` to a text fed to it a piece at a
+/// time, while that distance is at most `limit`. A distance within `limit`
+/// needs a path that stays within `limit` cells of the table's diagonal, so
+/// each character fed computes one row of `2 * limit + 1` cells, and a row
+/// whose cells all exceed `limit` ends the walk: no longer text comes back
+/// within it.
+///
+/// A config's names are untrusted, so a suggestion must cost neither the
+/// product of two long names nor a long name's length once per name it is
+/// weighed against: `wanted` is read once ([`chars_of`]); a name whose length
+/// cannot come within `limit` is skipped before a character of it is read
+/// ([`Within::may_reach`]); a name is read only as far as it can come within
+/// `limit`; and a prefix that many names share (an alias) is fed once, to a
+/// state each of them then continues from a clone of.
+#[derive(Debug, Clone)]
+pub(crate) struct Within<'w> {
+    wanted: &'w [char],
+    limit: usize,
+    /// The characters fed so far: the row `band` holds.
+    fed: usize,
+    /// Row `fed`'s cells for the columns `fed - limit ..= fed + limit`; a
+    /// column outside `0..=wanted.len()` holds `limit + 1`, as does any cell
+    /// past `limit`.
+    band: Vec<usize>,
+    /// The next row, as it is computed.
+    next: Vec<usize>,
+}
+
+impl<'w> Within<'w> {
+    pub(crate) fn new(wanted: &'w [char], limit: usize) -> Self {
+        let over = limit + 1;
+        // Row 0: column `j` holds `j`.
+        let band = (0..=2 * limit)
+            .map(|k| match k.checked_sub(limit) {
+                Some(column) if column <= wanted.len() => column.min(over),
+                _ => over,
+            })
+            .collect();
+        Self {
+            wanted,
+            limit,
+            fed: 0,
+            band,
+            next: vec![over; 2 * limit + 1],
+        }
+    }
+
+    /// Whether a text `bytes` long, fed next, could end within the limit: it
+    /// holds between a quarter of its bytes and all of them as characters.
+    pub(crate) fn may_reach(&self, bytes: usize) -> bool {
+        let wanted = self.wanted.len();
+        self.fed + bytes + self.limit >= wanted
+            && self.fed + bytes.div_ceil(4) <= wanted + self.limit
+    }
+
+    /// Feed `text`; `false` (and the text read no further) once no text that
+    /// starts with what has been fed can end within the limit.
+    pub(crate) fn feed(&mut self, text: &str) -> bool {
+        text.chars().all(|character| self.step(character))
+    }
+
+    /// The distance from `wanted` to the text fed, when it is within the
+    /// limit.
+    pub(crate) fn distance(&self) -> Option<usize> {
+        // Column `wanted.len()` of row `fed`.
+        let k = (self.wanted.len() + self.limit).checked_sub(self.fed)?;
+        self.band
+            .get(k)
+            .copied()
+            .filter(|distance| *distance <= self.limit)
+    }
+
+    /// Compute the row of one more character; `false` when none of its
+    /// cells is within the limit.
+    fn step(&mut self, character: char) -> bool {
+        #[cfg(test)]
+        DISTANCE_CHARS.with(|read| read.set(read.get() + 1));
+        let over = self.limit + 1;
+        let row = self.fed + 1;
+        let mut alive = false;
+        self.next.fill(over);
+        for k in 0..self.next.len() {
+            // Column `row - limit + k`; one left of column 0 holds `over`.
+            let Some(column) = (row + k).checked_sub(self.limit) else {
+                continue;
+            };
+            if column > self.wanted.len() {
+                break;
+            }
+            #[cfg(test)]
+            DISTANCE_CELLS.with(|cells| cells.set(cells.get() + 1));
+            let cell = if column == 0 {
+                row.min(over)
+            } else {
+                // Row `fed`'s band starts a column left of this one's, so the
+                // cell above-left is at `k` and the one above at `k + 1`.
+                let diagonal = self.band[k] + usize::from(self.wanted[column - 1] != character);
+                let above = self.band.get(k + 1).map_or(over, |cell| cell + 1);
+                let left = k.checked_sub(1).map_or(over, |left| self.next[left] + 1);
+                diagonal.min(above).min(left).min(over)
+            };
+            self.next[k] = cell;
+            alive |= cell <= self.limit;
+        }
+        std::mem::swap(&mut self.band, &mut self.next);
+        self.fed = row;
+        alive
+    }
+}
+
+/// The Levenshtein distance between `a` and `b` when it is at most `limit`
+/// ([`Within`]).
+#[cfg(test)]
+pub(crate) fn levenshtein_within(a: &str, b: &str, limit: usize) -> Option<usize> {
+    let a = chars_of(a);
+    let mut within = Within::new(&a, limit);
+    if !within.may_reach(b.len()) || !within.feed(b) {
+        return None;
+    }
+    within.distance()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The edit-distance cells [`levenshtein`] and [`Within`] computed on
+    /// this thread: the tests bound the work a suggestion does.
+    pub(crate) static DISTANCE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The characters [`chars_of`] collected and [`Within`] read on this
+    /// thread: a suggestion that copied or read a long name once per name it
+    /// weighs it against computes few cells, and this counts what it read.
+    pub(crate) static DISTANCE_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
+    let a = chars_of(a);
+    let b = chars_of(b);
+    #[cfg(test)]
+    DISTANCE_CELLS.with(|cells| cells.set(cells.get() + a.len() * b.len()));
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0usize; b.len() + 1];
     for (i, ca) in a.iter().enumerate() {
@@ -386,9 +643,9 @@ mod tests {
     #[test]
     fn retype_scalar_skips_long_values_without_reparse() {
         // A short bare number / bool re-types; a long value stays a String WITHOUT a
-        // super-linear YAML re-parse -- so a `[[[…` flow bomb substituted from an
+        // YAML re-parse -- so a `[[[…` flow bomb substituted from an
         // attacker-controlled `{{env.X}}` (after the config's own flow guard) can
-        // never reach libyaml here.
+        // never reach the parser here.
         assert!(matches!(retype_scalar("72".to_string()), Value::Number(_)));
         assert!(matches!(
             retype_scalar("true".to_string()),
@@ -568,7 +825,7 @@ mod tests {
     #[test]
     fn walker_skips_id_kind_level_inside_rule_scope() {
         let env = fake_env(&[("X", "SUBBED")]);
-        let mut v: Value = yaml_serde::from_str(
+        let mut v: Value = alint_core::yaml::from_str(
             "rules:\n  - id: \"{{env.X}}\"\n    kind: \"{{env.X}}\"\n    \
              level: \"{{env.X}}\"\n    paths: \"{{env.X}}\"",
         )
@@ -591,7 +848,8 @@ mod tests {
         // interpolate. Regression guard for the previously-global skip.
         let env = fake_env(&[("X", "prod")]);
         let mut v: Value =
-            yaml_serde::from_str("vars:\n  level: \"{{env.X}}\"\n  id: \"{{env.X}}\"").unwrap();
+            alint_core::yaml::from_str("vars:\n  level: \"{{env.X}}\"\n  id: \"{{env.X}}\"")
+                .unwrap();
         interpolate_value(&mut v, &env).unwrap();
         let vars = v.as_mapping().unwrap()["vars"].as_mapping().unwrap();
         assert_eq!(vars["level"].as_str().unwrap(), "prod");
@@ -604,7 +862,8 @@ mod tests {
         // YAML list or mapping must stay a string, never silently
         // become a Sequence/Mapping in a string-typed field.
         let env = fake_env(&[("L", "[a, b]"), ("M", "{k: v}")]);
-        let mut v: Value = yaml_serde::from_str("a: \"{{env.L}}\"\nb: \"{{env.M}}\"").unwrap();
+        let mut v: Value =
+            alint_core::yaml::from_str("a: \"{{env.L}}\"\nb: \"{{env.M}}\"").unwrap();
         interpolate_value(&mut v, &env).unwrap();
         let map = v.as_mapping().unwrap();
         assert_eq!(map["a"].as_str().unwrap(), "[a, b]");
@@ -621,7 +880,8 @@ mod tests {
     fn walker_retypes_resolved_integer_field() {
         let env = fake_env(&[]);
         let mut v: Value =
-            yaml_serde::from_str("subject_max_length: \"{{env.MAX | default('72')}}\"").unwrap();
+            alint_core::yaml::from_str("subject_max_length: \"{{env.MAX | default('72')}}\"")
+                .unwrap();
         interpolate_value(&mut v, &env).unwrap();
         let n = v.as_mapping().unwrap()["subject_max_length"]
             .as_u64()
@@ -632,7 +892,7 @@ mod tests {
     #[test]
     fn walker_retypes_resolved_bool_field() {
         let env = fake_env(&[("FLAG", "true")]);
-        let mut v: Value = yaml_serde::from_str("if_present: \"{{env.FLAG}}\"").unwrap();
+        let mut v: Value = alint_core::yaml::from_str("if_present: \"{{env.FLAG}}\"").unwrap();
         interpolate_value(&mut v, &env).unwrap();
         assert_eq!(v.as_mapping().unwrap()["if_present"].as_bool(), Some(true));
     }
@@ -640,7 +900,7 @@ mod tests {
     #[test]
     fn walker_keeps_string_when_value_stays_templated() {
         let env = fake_env(&[]);
-        let mut v: Value = yaml_serde::from_str("message: \"{{vars.x}}\"").unwrap();
+        let mut v: Value = alint_core::yaml::from_str("message: \"{{vars.x}}\"").unwrap();
         interpolate_value(&mut v, &env).unwrap();
         // Deferred vars span stays a string for the later pass.
         assert_eq!(
@@ -653,11 +913,24 @@ mod tests {
     fn walker_recurses_into_sequences() {
         let env = fake_env(&[("DIR", "pkgs")]);
         let mut v: Value =
-            yaml_serde::from_str("paths:\n  - \"{{env.DIR}}/a\"\n  - \"{{env.DIR}}/b\"").unwrap();
+            alint_core::yaml::from_str("paths:\n  - \"{{env.DIR}}/a\"\n  - \"{{env.DIR}}/b\"")
+                .unwrap();
         interpolate_value(&mut v, &env).unwrap();
         let seq = v.as_mapping().unwrap()["paths"].as_sequence().unwrap();
         assert_eq!(seq[0].as_str().unwrap(), "pkgs/a");
         assert_eq!(seq[1].as_str().unwrap(), "pkgs/b");
+    }
+
+    #[test]
+    fn env_names_lists_each_name_the_resolver_reads() {
+        assert_eq!(
+            env_names("{{env.A}}-{{ env.B | default('x') }}{{vars.C}}{{env.A}}"),
+            ["A", "B", "A"]
+        );
+        assert_eq!(
+            env_names("plain {{vars.X}} {{ctx.Y}}"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -681,5 +954,53 @@ mod tests {
         assert_eq!(levenshtein("en", "env"), 1);
         // `secrets` shares an `e` with `env`, so distance is 6 not 7.
         assert_eq!(levenshtein("secrets", "env"), 6);
+    }
+
+    /// The banded distance agrees with the full one wherever that is within
+    /// the limit, and is `None` past it: every pair of strings of up to five
+    /// characters over a three-letter alphabet, and some longer ones.
+    #[test]
+    fn the_bounded_distance_is_the_distance_within_its_limit() {
+        let mut words = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..5 {
+            last = last
+                .iter()
+                .flat_map(|word| ['a', 'b', 'é'].map(|c| format!("{word}{c}")))
+                .collect();
+            words.extend(last.iter().cloned());
+        }
+        for a in &words {
+            for b in &words {
+                let distance = levenshtein(a, b);
+                for limit in 0..=3 {
+                    let expected = (distance <= limit).then_some(distance);
+                    assert_eq!(
+                        levenshtein_within(a, b, limit),
+                        expected,
+                        "{a:?} {b:?} {limit}"
+                    );
+                }
+            }
+        }
+        let long = "selector-".repeat(30);
+        for other in [
+            format!("{long}x"),
+            format!("x{long}"),
+            format!("{}ab", &long[1..]),
+            format!("{}ab", &long[1..long.len() - 1]),
+            long.replacen("sel", "les", 1),
+            long.replacen("sel", "les", 2),
+            long.clone(),
+        ] {
+            let expected = Some(levenshtein(&long, &other)).filter(|distance| *distance <= 2);
+            assert_eq!(levenshtein_within(&long, &other, 2), expected, "{other}");
+            assert_eq!(levenshtein_within(&other, &long, 2), expected, "{other}");
+        }
+        assert_eq!(levenshtein_within(&long, &format!("x{long}"), 2), Some(1));
+        assert_eq!(
+            levenshtein_within(&long, &long.replacen("sel", "les", 2), 2),
+            None
+        );
     }
 }

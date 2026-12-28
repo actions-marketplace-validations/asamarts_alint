@@ -45,6 +45,41 @@ pub fn sanitize_terminal_multiline(s: &str) -> Cow<'_, str> {
     sanitize_terminal_impl(s, true)
 }
 
+/// Escape bidi, zero-width, and other display-deceptive characters (plus
+/// DEL/C1 controls) for human-readable XML text such as `JUnit` `<failure>` /
+/// `<error>` messages and bodies (#600).
+///
+/// Leaves C0 control characters untouched so the XML encoder can strip
+/// XML-1.0-illegal C0 bytes (including `ESC`) and normalize `\t`/`\n`/`\r`
+/// according to element vs attribute rules.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn sanitize_xml_display(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b < 0x7f) {
+        return Cow::Borrowed(s);
+    }
+    let needs_escape = |c: char| {
+        let cp = c as u32;
+        (0x7f..=0x9f).contains(&cp) || is_deceptive_on_display(c)
+    };
+    if !s.chars().any(needs_escape) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        use std::fmt::Write as _;
+        let cp = c as u32;
+        if (0x7f..=0x9f).contains(&cp) {
+            let _ = write!(out, "\\x{cp:02x}");
+        } else if is_deceptive_on_display(c) {
+            let _ = write!(out, "\\u{{{cp:04x}}}");
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn sanitize_terminal_impl(s: &str, preserve_newlines: bool) -> Cow<'_, str> {
     // Printable ASCII needs no escaping: every character the slow path escapes
     // is a C0/DEL/C1 control or non-ASCII. Nearly every path, message and rule
@@ -220,6 +255,31 @@ mod tests {
             "\u{1F468}",
         ] {
             assert!(matches!(sanitize_terminal(s), Cow::Borrowed(_)), "{s:?}");
+            assert!(matches!(sanitize_xml_display(s), Cow::Borrowed(_)), "{s:?}");
         }
+    }
+
+    #[test]
+    fn sanitize_xml_display_escapes_bidi_zw_del_c1_and_tags_while_preserving_c0() {
+        // Pure ASCII < 0x7f (including C0 controls handled by XML encoder) borrows unchanged.
+        let ascii_with_c0 = "line1\n\t\r\x1b[31mplain";
+        assert!(matches!(
+            sanitize_xml_display(ascii_with_c0),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(sanitize_xml_display(ascii_with_c0), ascii_with_c0);
+
+        // Ordinary non-ASCII borrows unchanged.
+        let benign = "caf\u{e9} \u{1F600}";
+        assert!(matches!(sanitize_xml_display(benign), Cow::Borrowed(_)));
+
+        // DEL, C1 controls (NEL, CSI), bidi overrides/isolates, zero-width, BOM, ALM, and tags.
+        let evil =
+            "a\x7f\u{85}\u{9b}\u{202E}\u{2066}\u{2069}\u{200B}\u{180E}\u{FEFF}\u{061C}\u{E0069}b";
+        let out = sanitize_xml_display(evil);
+        assert_eq!(
+            out,
+            "a\\x7f\\x85\\x9b\\u{202e}\\u{2066}\\u{2069}\\u{200b}\\u{180e}\\u{feff}\\u{061c}\\u{e0069}b"
+        );
     }
 }

@@ -44,7 +44,7 @@ impl Rule for NoCaseConflictsRule {
         // comparing full file paths alone (`Docs/a.md` vs `docs/b.md`) misses
         // them. Keyed by the actual path so a shared directory counts once.
         let mut entities: BTreeMap<String, std::sync::Arc<std::path::Path>> = BTreeMap::new();
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -110,15 +110,14 @@ impl Rule for NoCaseConflictsRule {
 impl NoCaseConflictsRule {
     /// One violation per member of a colliding set of same-directory paths.
     fn report(&self, paths: &[std::sync::Arc<std::path::Path>], violations: &mut Vec<Violation>) {
-        let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        for p in paths {
+        let names: Vec<String> = paths.iter().map(crate::slash).collect();
+        for (p, own_name) in paths.iter().zip(&names) {
             let msg = self.message.clone().unwrap_or_else(|| {
                 format!(
-                    "case-insensitive collision: {} (collides with: {})",
-                    p.display(),
+                    "case-insensitive collision: {own_name} (collides with: {})",
                     names
                         .iter()
-                        .filter(|n| *n != &p.display().to_string())
+                        .filter(|n| *n != own_name)
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(", ")

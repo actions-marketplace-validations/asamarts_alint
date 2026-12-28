@@ -21,7 +21,7 @@
         },
         {
           "const": "numeric",
-          "description": "Leading-integer order; entries without a leading integer (or with one too large even for `i128` -- 39+ digits) fall back to `lexical` so a mixed block degrades predictably rather than panicking.",
+          "description": "Leading-integer order over arbitrary-length signed integers; entries with a leading integer always sort before non-numeric entries (which sort lexically), guaranteeing a strict total order on any input.",
           "type": "string"
         }
       ]
@@ -140,7 +140,7 @@
         },
         {
           "const": "no_dangling",
-          "description": "Every path-shaped reference must resolve to a path on disk.",
+          "description": "Every path-shaped reference must resolve to a path in the walked tree.",
           "type": "string"
         },
         {
@@ -223,7 +223,7 @@
           "$ref": "#/$defs/FileGraphRequireMap"
         }
       ],
-      "description": "`require:` is either a bare string (`acyclic`) or a map (`{ forbidden_edges: [...] }`). A scalar and a map are structurally distinct, so an untagged enum decodes them unambiguously (the proven `cross_file_value_equals` `targets:` pattern - not the externally-tagged-enum-from-map trap `crate::extract` documents)."
+      "description": "`require:` is either a bare string (`acyclic`) or a map (`{ forbidden_edges: [...] }`)."
     },
     "FileGraphResolve": {
       "description": "How a content-extracted reference string is turned into a path.",
@@ -440,6 +440,20 @@
       ],
       "type": "object"
     },
+    "NoDuplicateKeysFormat": {
+      "description": "Explicit `format:` override values for `no_duplicate_keys`. XML is intentionally excluded: sibling elements legitimately repeat in XML and duplicate XML attributes are already parse errors in `roxmltree`.",
+      "enum": [
+        "json",
+        "yaml",
+        "yml",
+        "toml",
+        "dotenv",
+        "properties",
+        "ini",
+        "hcl"
+      ],
+      "type": "string"
+    },
     "Normalize": {
       "oneOf": [
         {
@@ -471,7 +485,7 @@
           "type": "array"
         }
       ],
-      "description": "`normalize:` accepts a single transform (`trim`) or an ordered list (`[trim, semver-minor]`), applied left-to-right. A scalar vs a sequence are structurally distinct, so an untagged enum decodes them unambiguously."
+      "description": "`normalize:` accepts a single transform (`trim`) or an ordered list (`[trim, semver-minor]`), applied left-to-right."
     },
     "NormalizeTransform": {
       "oneOf": [
@@ -521,10 +535,10 @@
     },
     "RegistryOrphansSpec": {
       "additionalProperties": false,
-      "description": "Enable the reverse-completeness check: on-disk artefacts under the `space` glob that no entry references. Findings use the rule's top-level `level`; omit `orphans` to disable the reverse check.",
+      "description": "Enable the reverse-completeness check: paths in the walked tree under the `space` glob that no entry references. Findings use the rule's top-level `level`; omit `orphans` to disable the reverse check.",
       "properties": {
         "space": {
-          "description": "Glob of on-disk artefacts that should each be referenced.",
+          "description": "Glob of walked paths that should each be referenced.",
           "type": "string"
         }
       },
@@ -563,7 +577,7 @@
         },
         {
           "const": "resolves",
-          "description": "Each extracted source path must exist on disk (file or dir).",
+          "description": "Each extracted source path must resolve to a file or dir in the walked tree.",
           "type": "string"
         },
         {
@@ -822,6 +836,12 @@
         },
         {
           "additionalProperties": false,
+          "not": {
+            "required": [
+              "only",
+              "except"
+            ]
+          },
           "properties": {
             "except": {
               "description": "Drop these rule ids from the extended config.",
@@ -853,93 +873,63 @@
     },
     "extract_spec": {
       "additionalProperties": false,
-      "description": "Exactly one of: toml/json/yaml/xml/dotenv/properties/ini/hcl (RFC 9535 `JSONPath` string), lines (object; optional `comment` prefix, default `#`), regex (string; capture group 1 is the value), `whole_file` (object `{}`; the entire file content as one value, for byte-level `cross_file` comparison; the non-literal skip does not apply).",
-      "maxProperties": 1,
+      "description": "Exactly one of: toml/json/yaml/xml/dotenv/properties/ini/hcl (RFC 9535 `JSONPath` string), lines (object; optional `comment` prefix, default `#`), regex (string; capture group 1 is the value), `whole_file` (object `{}`; the entire file content as one value, for byte-level `cross_file` comparison; the non-literal skip does not apply). `json:` may additionally carry `strict: true` for RFC 8259 JSON parsing.",
+      "else": {
+        "maxProperties": 1,
+        "minProperties": 1
+      },
+      "if": {
+        "required": [
+          "strict"
+        ]
+      },
+      "maxProperties": 2,
       "minProperties": 1,
       "properties": {
         "dotenv": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "hcl": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "ini": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "json": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "lines": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/LinesOpts"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/LinesOpts"
         },
         "properties": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "regex": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
+        },
+        "strict": {
+          "description": "When `true` alongside `json:`, parse using strict RFC 8259 JSON (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files). Rejected with any non-`json` extractor.",
+          "type": "boolean"
         },
         "toml": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "whole_file": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/WholeFileOpts"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/WholeFileOpts"
         },
         "xml": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "yaml": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
+      },
+      "then": {
+        "maxProperties": 2,
+        "minProperties": 2,
+        "required": [
+          "json"
+        ]
       },
       "type": "object"
     },
@@ -1043,7 +1033,7 @@
       ],
       "properties": {
         "id": {
-          "$ref": "#/$defs/rule_id"
+          "$ref": "#/$defs/fact_id"
         }
       },
       "required": [
@@ -1052,10 +1042,24 @@
       "type": "object",
       "unevaluatedProperties": false
     },
+    "fact_id": {
+      "description": "Identifier for a fact declaration, usable in `when:` expressions as `facts.<id>`. Begins with an ASCII letter or underscore, followed by ASCII letters, digits, or underscores.",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "type": "string"
+    },
     "fact_structured_extract": {
       "additionalProperties": false,
       "description": "Parse each candidate file and extract strings at one RFC 9535 JSONPath before applying the fact's pattern. Parse failures and non-string values are non-matches.",
-      "maxProperties": 1,
+      "else": {
+        "maxProperties": 1,
+        "minProperties": 1
+      },
+      "if": {
+        "required": [
+          "strict"
+        ]
+      },
+      "maxProperties": 2,
       "minProperties": 1,
       "properties": {
         "dotenv": {
@@ -1073,6 +1077,10 @@
         "properties": {
           "type": "string"
         },
+        "strict": {
+          "description": "When `true` alongside `json:`, parse using strict RFC 8259 JSON (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files). Rejected with any non-`json` extractor.",
+          "type": "boolean"
+        },
         "toml": {
           "type": "string"
         },
@@ -1082,6 +1090,13 @@
         "yaml": {
           "type": "string"
         }
+      },
+      "then": {
+        "maxProperties": 2,
+        "minProperties": 2,
+        "required": [
+          "json"
+        ]
       },
       "type": "object"
     },
@@ -1220,7 +1235,7 @@
             },
             "timeout": {
               "description": "Per-invocation timeout in seconds (default 30).",
-              "minimum": 0,
+              "minimum": 1,
               "type": "integer"
             }
           },
@@ -1241,6 +1256,12 @@
         "create_and_register": {
           "additionalProperties": false,
           "description": "`create_and_register`: ensure a `cross_file` `relation: registered` member both exists and is listed in each target's manifest array, applying only the unmet repair. An existing-but-unregistered member is APPENDED to the list (a single-file structured edit); a MISSING NAMED member is CREATED from `content` / `content_from` below and then registered (two independent idempotent fixes the fixpoint applies in order -- no multi-file transaction). A **content-injecting** op (it writes a ruleset-chosen value into a manifest, and a ruleset-authored file), so an untrusted remote `extends:` demotes it to a suggestion (auto-fix.md 5.5). **`Unsafe` by default** (mutates a manifest / creates a file), `Safe`-promotable. Members + targets come from the host rule.",
+          "not": {
+            "required": [
+              "content",
+              "content_from"
+            ]
+          },
           "properties": {
             "applicability": {
               "description": "Per-rule tier override (`safe` / `unsafe` / `suggestion` / `never`). An inherited (`extends:`'d) config may only demote, never promote; a remote `extends:` not listed in `trusted_extends:` demotes content-changing ops to `suggestion`.",
@@ -1694,6 +1715,18 @@
         "insert_header": {
           "additionalProperties": false,
           "description": "The `insert_header` op (Phase 4): insert the host `file_header` rule's required header at the top of a violating file, AFTER any leading BOM, shebang (`#!...`), or XML declaration (`<?xml ...?>`) -- the differentiator over `file_prepend`, which prepends at BOF (after any BOM, but blind to a shebang / XML declaration) and would push a shebang off line 1. Content comes from `content` / `content_from` (as `file_prepend`). **`Safe` by default** (the insertion point is the one canonical header spot and the content is inert; at least as safe as the `Safe` `file_prepend` it refines, and safer on a file with a shebang / XML declaration, which `file_prepend` would displace); **content-injecting** in the W2 partition (the header bytes are ruleset-authored, so an untrusted remote demotes it). NOTE: because the header can land below line 1, the host rule's `pattern` must be able to match below the first line (use an unanchored pattern or `(?m)`); a `^`-anchored pattern that only matches line 1 cannot be satisfied once the header sits under a shebang.",
+          "oneOf": [
+            {
+              "required": [
+                "content"
+              ]
+            },
+            {
+              "required": [
+                "content_from"
+              ]
+            }
+          ],
           "properties": {
             "applicability": {
               "description": "Per-rule tier override (`safe` / `unsafe` / `suggestion` / `never`). An inherited (`extends:`'d) config may only demote, never promote; a remote `extends:` not listed in `trusted_extends:` demotes content-changing ops to `suggestion`.",
@@ -2381,7 +2414,7 @@
       "type": "object"
     },
     "rule_cross_file": {
-      "description": "A `source` file must hold a `relation` to one or more `targets` (or the filesystem). Value relations extract values: `equals` (default - every target value equals the single source value; the released `cross_file_value_equals`), `subset` / `superset` / `set_equals` (the source's extracted set vs each target's set). `identical` compares whole files byte-for-byte (no `extract`; optional `skip_header_lines`). `resolves` checks that each path the source extracts exists on disk (`source.extract`, no `targets` - the forward half of `registry_paths_resolve`). `targets` is a `{ files: <glob>, extract }` map or a `[{ file, extract }]` list. `normalize` relaxes value comparison. Non-literal values are skipped, not failed. `cross_file_value_equals` is a byte-compatible alias (relation defaults to equals). The per-relation shape (which of `source.extract` / `targets` is present) is validated at load.",
+      "description": "A `source` file must hold a `relation` to one or more `targets` (or the walked tree). Value relations extract values: `equals` (default - every target value equals the single source value; the released `cross_file_value_equals`), `subset` / `superset` / `set_equals` (the source's extracted set vs each target's set). `identical` compares whole files byte-for-byte (no `extract`; optional `skip_header_lines`). `resolves` checks that each path the source extracts is in the walked tree (`source.extract`, no `targets` - the forward half of `registry_paths_resolve`). `targets` is a `{ files: <glob>, extract }` map or a `[{ file, extract }]` list. `normalize` relaxes value comparison. Non-literal values are skipped, not failed. `cross_file_value_equals` is a byte-compatible alias (relation defaults to equals). The per-relation shape (which of `source.extract` / `targets` is present) is validated at load.",
       "not": {
         "anyOf": [
           {
@@ -2439,7 +2472,7 @@
         },
         "relation": {
           "$ref": "#/$defs/Relation",
-          "description": "The assertion checked between the source and each target: `equals` (default), `subset`, `superset`, `set_equals`, `identical` (whole file byte-for-byte), or `resolves` (each path the source extracts exists on disk)."
+          "description": "The assertion checked between the source and each target: `equals` (default), `subset`, `superset`, `set_equals`, `identical` (whole file byte-for-byte), or `resolves` (each path the source extracts resolves in the walked tree)."
         },
         "skip_header_lines": {
           "default": null,
@@ -2464,7 +2497,7 @@
               "type": "null"
             }
           ],
-          "description": "The file(s) compared against the source, one relation check per target. Absent for `resolves` (the target is the filesystem)."
+          "description": "The file(s) compared against the source, one relation check per target. Absent for `resolves` (the target is the walked tree)."
         }
       },
       "required": [
@@ -2490,7 +2523,7 @@
       "properties": {
         "git_tracked_only": {
           "default": false,
-          "description": "Restrict matches to directories that contain at least one git-tracked file. Repository unavailability is an analysis failure when enabled. Default `false`.",
+          "description": "Restrict matches to directories that contain at least one git-tracked file, including one that only an ignore file hides from the walk. Repository unavailability is an analysis failure when enabled. Default `false`.",
           "type": "boolean"
         },
         "kind": {
@@ -2613,7 +2646,7 @@
         },
         "git_tracked_only": {
           "default": false,
-          "description": "Restrict matches to directories that contain at least one git-tracked file. Repository unavailability is an analysis failure when enabled. Default `false`.",
+          "description": "Restrict matches to directories that contain at least one git-tracked file, including one that only an ignore file hides from the walk. Repository unavailability is an analysis failure when enabled. Default `false`.",
           "type": "boolean"
         },
         "kind": {
@@ -2898,7 +2931,7 @@
       "type": "object"
     },
     "rule_executable_bit": {
-      "description": "Assert that every file in scope either has the Unix +x bit set (`require: true`) or does not (`require: false`). No-op on non-Unix platforms. No fix op (chmod auto-apply deferred).",
+      "description": "Assert that every file in scope either has the Unix +x bit set (`require: true`) or does not (`require: false`). No-op on non-Unix platforms. Supports the `chmod` fix op (safe by default on Unix).",
       "properties": {
         "expect_matches": {
           "default": false,
@@ -3007,7 +3040,7 @@
         },
         "git_tracked_only": {
           "default": false,
-          "description": "Restrict matches to files tracked in git's index: entries present in the walked tree but not in `git ls-files` are skipped. Repository unavailability is an analysis failure when enabled. Default `false`.",
+          "description": "Restrict matches to files tracked in git's index: entries present in the walked tree but not in `git ls-files` are skipped, and a tracked file that only an ignore file hides from the walk is seen. Repository unavailability is an analysis failure when enabled. Default `false`.",
           "type": "boolean"
         },
         "kind": {
@@ -3170,7 +3203,7 @@
         },
         "git_tracked_only": {
           "default": false,
-          "description": "Restrict matches to files tracked in git's index: entries present in the walked tree but not in `git ls-files` are skipped. Repository unavailability is an analysis failure when enabled. Default `false`.",
+          "description": "Restrict matches to files tracked in git's index: entries present in the walked tree but not in `git ls-files` are skipped, and a tracked file that only an ignore file hides from the walk is seen. Repository unavailability is an analysis failure when enabled. Default `false`.",
           "type": "boolean"
         },
         "kind": {
@@ -4648,7 +4681,7 @@
       "type": "object"
     },
     "rule_id": {
-      "description": "Stable identifier beginning with a lowercase ASCII letter, followed by lowercase ASCII letters, digits, underscores, or hyphens. Shared by rules, facts, and templates; effective rule ids must be unique after composition.",
+      "description": "Stable identifier beginning with a lowercase ASCII letter, followed by lowercase ASCII letters, digits, underscores, or hyphens. Shared by rules and templates; effective rule ids must be unique after composition.",
       "pattern": "^[a-z][a-z0-9_-]*$",
       "type": "string"
     },
@@ -4717,7 +4750,7 @@
       "type": "object"
     },
     "rule_indent_style": {
-      "description": "Every non-blank line must indent with the configured style. `tabs` rejects any leading space; `spaces` rejects any leading tab and optionally requires the leading-space count to be a multiple of `width`. Check-only - tab-width-aware reindentation is deferred.",
+      "description": "Every non-blank line must indent with the configured style. `tabs` rejects any leading space; `spaces` rejects any leading tab and optionally requires the leading-space count to be a multiple of `width`. Supports the `indent_style` fix op (unsafe by default; converts pure-tab leads to spaces when `style: spaces` and `width > 0`).",
       "properties": {
         "expect_matches": {
           "default": false,
@@ -4922,6 +4955,11 @@
         },
         "scope_filter": {
           "$ref": "#/$defs/scope_filter"
+        },
+        "strict": {
+          "default": false,
+          "description": "When true, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4967,6 +5005,11 @@
         },
         "scope_filter": {
           "$ref": "#/$defs/scope_filter"
+        },
+        "strict": {
+          "default": false,
+          "description": "When true, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -5014,6 +5057,11 @@
         },
         "scope_filter": {
           "$ref": "#/$defs/scope_filter"
+        },
+        "strict": {
+          "default": false,
+          "description": "When true, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -5024,6 +5072,28 @@
       "type": "object"
     },
     "rule_json_schema_passes": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "strict",
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "format": {
+                "const": "json"
+              }
+            }
+          }
+        }
+      ],
       "description": "Validate every JSON / YAML / TOML / XML / dotenv / properties / INI / HCL file in `paths` against the JSON Schema at `schema_path`. Each schema-violation error becomes one violation; a target that fails to parse produces one parse-error violation. Format is detected from the target's extension; pass `format:` to override.",
       "not": {
         "anyOf": [
@@ -5063,6 +5133,11 @@
         },
         "scope_filter": {
           "$ref": "#/$defs/scope_filter"
+        },
+        "strict": {
+          "default": false,
+          "description": "When `true`, enforce strict RFC 8259 JSON parsing on JSON targets (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7). Rejected at build time when `format:` is explicitly non-JSON.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -5072,6 +5147,28 @@
       "type": "object"
     },
     "rule_key_parity": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "strict",
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "format": {
+                "const": "json"
+              }
+            }
+          }
+        }
+      ],
       "description": "One reference file and a glob of peers must declare the same key set. The reference is read literally even when ignored; peers come from the index. Supports JSON, YAML, TOML, dotenv, INI, Java properties, Android string resources and .NET .resx; nested keys are leaf paths, arrays are values, and duplicate keys are not parity violations.",
       "not": {
         "anyOf": [
@@ -5098,6 +5195,11 @@
         ]
       },
       "properties": {
+        "allow_missing_peers": {
+          "default": false,
+          "description": "Report an absent literal peer, or a `peers` glob that selects no file, as an informational note instead of an analysis failure. For a peer that exists only on developer machines, such as a gitignored `.env`.",
+          "type": "boolean"
+        },
         "direction": {
           "$ref": "#/$defs/Direction",
           "description": "Which differences to report."
@@ -5111,11 +5213,11 @@
               "type": "null"
             }
           ],
-          "description": "Key format. Inferred from the extension when omitted; `.env` and `.env.*` infer dotenv, while `.xml` and `.resx` need an explicit dialect."
+          "description": "Key format. Inferred from the extension when omitted; `.env` and `.env.*` infer dotenv and `.resx` infers resx, while an Android `.xml` file needs `android-strings`."
         },
         "ignore_keys": {
           "default": [],
-          "description": "Key-path globs to omit: `*` within a segment, `**` across segments.",
+          "description": "Keys to omit, written as they appear in findings. In dotenv, properties, and `.resx` files a pattern matches the key name, where `*` stops at a `.` and `**` crosses it; a name shown in bracket form (`['']`, `['[x']`) is written that way too. In every other format a pattern is a key path: `*` matches within one segment, a `**` segment matches any number of segments (at the end of a pattern, at least one), and `['a.b']` names a segment that contains a dot.",
           "items": {
             "type": "string"
           },
@@ -5125,7 +5227,7 @@
           "const": "key_parity"
         },
         "peers": {
-          "description": "Glob selecting the peer files. The reference is excluded automatically.",
+          "description": "Glob selecting the peer files. The reference is excluded automatically. A value without glob metacharacters is a literal path, read even when gitignored (`peers: .env`).",
           "type": "string"
         },
         "plurals": {
@@ -5136,9 +5238,14 @@
           "description": "The authoritative key file.",
           "type": "string"
         },
+        "strict": {
+          "default": false,
+          "description": "When `true` on JSON files, enforce strict RFC 8259 JSON parsing (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7). Rejected at build time for non-JSON formats.",
+          "type": "boolean"
+        },
         "strip_root": {
           "default": false,
-          "description": "When every compared file has one top-level key (Rails' `en:`), compare below it.",
+          "description": "Compare below each file's single top-level key, as in Rails locale files (`en:`, `fr:`). JSON, YAML, and TOML only. A file with keys must have exactly one top-level key, an object, or it is an analysis failure.",
           "type": "boolean"
         }
       },
@@ -5267,6 +5374,9 @@
         },
         {
           "$ref": "#/$defs/rule_json_schema_passes"
+        },
+        {
+          "$ref": "#/$defs/rule_no_duplicate_keys"
         },
         {
           "$ref": "#/$defs/rule_commented_out_code"
@@ -6002,6 +6112,76 @@
       ],
       "type": "object"
     },
+    "rule_no_duplicate_keys": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "strict",
+              "format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "format": {
+                "const": "json"
+              }
+            }
+          }
+        }
+      ],
+      "description": "Reject duplicate keys at any depth across YAML, JSON, dotenv, properties, INI, TOML, and HCL files.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "fix"
+            ]
+          }
+        ]
+      },
+      "properties": {
+        "expect_matches": {
+          "default": false,
+          "description": "Require the rule's effective file scope (`paths:` plus `scope_filter:`) to match at least one file. Checked after `when:` and against the full repository even under `--changed`. Unsupported for existence and selector rules, whose empty sets have kind-specific meaning.",
+          "type": "boolean"
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NoDuplicateKeysFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override the auto-detected file format. When omitted, inferred per file from its extension (`.json`, `.yaml`/`.yml`, `.toml`, `.properties`, `.ini`/`.cfg`/`.editorconfig`, `.hcl`/`.tf`/`.tfvars`/`.nomad`, or `.env`/`.env.*`). Explicit `format: xml` is rejected at config load."
+        },
+        "kind": {
+          "const": "no_duplicate_keys"
+        },
+        "paths": {
+          "$ref": "#/$defs/paths_spec"
+        },
+        "scope_filter": {
+          "$ref": "#/$defs/scope_filter"
+        },
+        "strict": {
+          "default": false,
+          "description": "When `true`, enforce strict RFC 8259 JSON parsing on JSON files (rejecting comments, trailing commas, leading UTF-8 BOM, and empty files; ADR-0050 D7). Rejected at build time when `format:` is explicitly non-JSON.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "type": "object"
+    },
     "rule_no_empty_files": {
       "description": "Flag zero-byte files. Fixable via `file_remove`, which deletes the empty file.",
       "properties": {
@@ -6231,6 +6411,17 @@
       ],
       "type": "object"
     },
+    "rule_or_override": {
+      "description": "A rule entry in a config that uses `extends:` - either a full rule (`kind:` or `extends_template:`) or a field-level override of an inherited rule (`id:` without `kind:`/`extends_template:`).",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/rule"
+        },
+        {
+          "$ref": "#/$defs/rule_override"
+        }
+      ]
+    },
     "rule_ordered_block": {
       "description": "The lines between a `start` / `end` marker pair must stay sorted (and, with `unique`, free of duplicates) under `comparator`. Both markers are optional: omit `end` to sort from `start` to EOF, omit both to sort the whole file (the markerless 'this file is one sorted list' form). The generic form of per-project keep-sorted scripts. Per-file: markers match the trimmed line; blank lines inside a block are ignored.",
       "properties": {
@@ -6308,6 +6499,84 @@
       },
       "required": [
         "paths"
+      ],
+      "type": "object"
+    },
+    "rule_override": {
+      "additionalProperties": true,
+      "description": "Field-level override of a rule inherited via `extends:`. Requires `id:` and omits `kind:` and `extends_template:`; any field set here overrides that field on the inherited rule (`fix: null` or `scope_filter: null` clears it).",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "required": [
+              "extends_template"
+            ]
+          }
+        ]
+      },
+      "properties": {
+        "expect_matches": {
+          "description": "Override the inherited rule's empty-scope assertion.",
+          "type": "boolean"
+        },
+        "fix": {
+          "description": "Override the inherited rule's auto-fix strategy, or set `null` to clear an inherited fixer.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/fix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/rule_id"
+        },
+        "level": {
+          "$ref": "#/$defs/level",
+          "description": "Override the inherited rule's severity (`error`, `warning`, `info`, or `off` to disable)."
+        },
+        "message": {
+          "description": "Override the inherited rule's failure message.",
+          "type": "string"
+        },
+        "paths": {
+          "$ref": "#/$defs/paths_spec",
+          "description": "Override the inherited rule's target path globs."
+        },
+        "policy_url": {
+          "description": "Override the inherited rule's policy justification URL.",
+          "format": "uri",
+          "type": "string"
+        },
+        "scope_filter": {
+          "description": "Override the inherited rule's `scope_filter:`, or set `null` to clear an inherited filter.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/scope_filter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sensitive": {
+          "description": "Override whether the inherited rule's findings are redacted.",
+          "type": "boolean"
+        },
+        "when": {
+          "description": "Override the inherited rule's fact-based `when:` condition.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
       ],
       "type": "object"
     },
@@ -6629,7 +6898,7 @@
       "type": "object"
     },
     "rule_registry_paths_resolve": {
-      "description": "A manifest enumerates path entries; each must resolve to an on-disk artefact. `extract` selects how the entry list is pulled (structured-query toml/json/yaml/xml/dotenv/properties/ini/hcl, a line list, or regex capture group 1). Optional `orphans` adds the reverse check: on-disk artefacts under `space` that no entry references. Non-literal entries (interpolation / antiquotation) are skipped, not failed.",
+      "description": "A manifest enumerates path entries; each must resolve to a path in the walked tree, so an entry that an ignore file or `ignore:` excludes does not resolve. `extract` selects how the entry list is pulled (structured-query toml/json/yaml/xml/dotenv/properties/ini/hcl, a line list, or regex capture group 1). Optional `orphans` adds the reverse check: walked paths under `space` that no entry references. Non-literal entries (interpolation / antiquotation) are skipped, not failed.",
       "not": {
         "anyOf": [
           {
@@ -6678,7 +6947,7 @@
         },
         "expect": {
           "$ref": "#/$defs/Expect",
-          "description": "Constrain the kind each entry must resolve to on disk: `any` (default), `file`, or `dir`."
+          "description": "Constrain the kind each entry must resolve to: `any` (default), `file`, or `dir`. Entries resolve against the walked tree, so a path an ignore file or `ignore:` excludes does not resolve."
         },
         "extract": {
           "$ref": "#/$defs/extract_spec",
@@ -6723,7 +6992,7 @@
       "type": "object"
     },
     "rule_shebang_has_executable": {
-      "description": "Every file that starts with `#!` must have the Unix +x bit set. The inverse of `executable_has_shebang`. No-op on non-Unix. No fix op (chmod auto-apply deferred).",
+      "description": "Every file that starts with `#!` must have the Unix +x bit set. The inverse of `executable_has_shebang`. No-op on non-Unix. Supports the `chmod` fix op (safe by default on Unix).",
       "properties": {
         "expect_matches": {
           "default": false,
@@ -7359,19 +7628,40 @@
       "type": "object"
     }
   },
-  "$id": "https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json",
+  "$id": "https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Schema for .alint.yml configuration files. Authoritative reference: docs/design/ARCHITECTURE.md in the alint repository.",
+  "else": {
+    "properties": {
+      "rules": {
+        "items": {
+          "$ref": "#/$defs/rule"
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "extends": {
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [
+      "extends"
+    ]
+  },
   "properties": {
     "allow_out_of_root": {
-      "description": "Top-level-only escape hatch for path confinement: permit rules to read a config-declared path that escapes the repo root. `true` allows every rule; a map `{ kinds: [...], rules: [...] }` allows only the listed rule kinds / ids. Absent or `false` keeps the secure default (every config-derived path read is confined). REJECTED from `extends:`'d rulesets - only the user's own top-level config may set it. Applies to file reads (currently `registry_paths_resolve` source, `json_schema_passes` schema_path, `pair_hash` target); resolve/index checks stay confined. Permitted reads emit an informational note. See docs/design/v0.12/allow_out_of_root.md.",
+      "description": "Top-level-only escape hatch for path confinement: permit the top-level config's own rules (and their fixes) to read or write a config-declared path outside the repo root, and (with `true`) let local `extends:` resolve outside the repo root. `true` allows every top-level rule; a map `{ kinds: [...], rules: [...] }` allows only the listed rule kinds / ids. Absent or `false` keeps the secure default (every config-derived path read and write is confined). REJECTED from `extends:`'d rulesets, nested configs, `--untrusted`, untrusted LSP workspaces, and `alint test`, and never covers rules shaped by an `extends:` ruleset or nested config or paths inside any Git directory. Permitted rule reads emit an informational note. See docs/design/v0.12/allow_out_of_root.md.",
       "oneOf": [
         {
           "type": "boolean"
         },
         {
           "additionalProperties": false,
+          "minProperties": 1,
           "properties": {
             "kinds": {
               "description": "Rule kinds permitted to read out of the repo root.",
@@ -7426,6 +7716,27 @@
       },
       "type": "array"
     },
+    "limits": {
+      "additionalProperties": false,
+      "description": "Top-level-only overrides for relation and key-extraction resource limits. Honored only from the user's own top-level config (and `.alint.d/` drop-ins): refused from `extends:`'d or nested configs.",
+      "properties": {
+        "findings_per_rule": {
+          "default": 10000,
+          "description": "Maximum number of findings emitted per `key_parity`, `constraint`, or `no_duplicate_keys` rule before truncation with an analysis failure. Default: 10000; valid range: 1..=1000000.",
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "key_path_bytes_per_decode": {
+          "default": 33554432,
+          "description": "Maximum bytes of decoded key paths retained for a single file decode (`key_parity`, version 2 `entries:`, and version 2 `records:`). Default: 32 MiB; valid range: 1..=17179869184 (16 GiB).",
+          "maximum": 17179869184,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "nested_configs": {
       "default": false,
       "description": "Opt in to discovery of nested `.alint.yml` / `.alint.yaml` files in subdirectories. When true, the loader walks the tree from this config's directory (honoring `.gitignore` + `ignore`) and finds any nested config files. Each nested rule's path-like scope fields (`paths`, `select`, `primary`) are automatically prefixed with the nested config's relative directory, so rules declared in `packages/frontend/.alint.yml` apply only under `packages/frontend/**`. Id collisions across configs are rejected with a clear error - per-subtree overrides aren't supported in this release (use `when:` on the root rule for that). Only the root config sets this; nested configs can't spawn further nested discovery.",
@@ -7452,9 +7763,6 @@
     },
     "rules": {
       "description": "Rules evaluated against the repository tree.",
-      "items": {
-        "$ref": "#/$defs/rule"
-      },
       "type": "array"
     },
     "templates": {
@@ -7475,7 +7783,7 @@
       "additionalProperties": {
         "type": "string"
       },
-      "description": "Free-form string variables referenced from rule messages as {{vars.<name>}} and from `when` clauses as vars.<name>.",
+      "description": "Free-form string variables exposed to `when:` clauses as `vars.<name>` and to `command` rules as `ALINT_VAR_<NAME>`. (Template `{{vars.<name>}}` substitution uses each template instance's `vars:`, not top-level `vars:`.)",
       "type": "object"
     },
     "version": {
@@ -7486,6 +7794,15 @@
   "required": [
     "version"
   ],
+  "then": {
+    "properties": {
+      "rules": {
+        "items": {
+          "$ref": "#/$defs/rule_or_override"
+        }
+      }
+    }
+  },
   "title": "alint configuration (v1)",
   "type": "object"
 }

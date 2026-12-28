@@ -24,10 +24,10 @@
 //! version.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::Write;
-use std::path::Path;
 
-use alint_core::{Level, ProposedEdit, Report, RuleResult, Violation};
+use alint_core::{Level, ProposedEdit, Report};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -78,9 +78,10 @@ struct AgentViolation<'a> {
     line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     column: Option<usize>,
-    /// The rule's violation message verbatim, suitable for human
-    /// review. Mirror of the `message` field in `--format=json`.
-    human_message: &'a str,
+    /// The rule's violation message sanitized against terminal escapes, bidi
+    /// controls, and zero-width characters (#600), suitable for human and
+    /// agent review.
+    human_message: Cow<'a, str>,
     /// Templated remediation phrasing optimised for an LLM to act
     /// on. Composed from severity, message, location, fix
     /// availability, and policy URL — see `build_agent_instruction`.
@@ -107,7 +108,7 @@ struct AgentViolation<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     proposed_edit: Option<&'a [ProposedEdit]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    policy_url: Option<&'a str>,
+    policy_url: Option<Cow<'a, str>>,
 }
 #[derive(Serialize)]
 struct AgentAnalysisFailure<'a> {
@@ -119,51 +120,86 @@ struct AgentAnalysisFailure<'a> {
     line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     column: Option<usize>,
-    human_message: &'a str,
+    human_message: Cow<'a, str>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn write_agent(report: &Report, w: &mut dyn Write) -> std::io::Result<()> {
-    let mut violations: Vec<AgentViolation<'_>> = Vec::new();
+    let total_violations: usize = report
+        .results
+        .iter()
+        .filter(|r| r.level != Level::Off)
+        .map(|r| r.violations.len())
+        .sum();
+    let total_failures: usize = report
+        .results
+        .iter()
+        .map(|r| r.analysis_failures.len())
+        .sum();
+    let mut violations: Vec<AgentViolation<'_>> = Vec::with_capacity(total_violations);
     let mut by_sev = BySeverity {
         error: 0,
         warning: 0,
         info: 0,
     };
     let mut fixable_violations = 0;
-    let mut analysis_failures = Vec::new();
+    let mut analysis_failures = Vec::with_capacity(total_failures);
 
     for r in &report.results {
-        for v in &r.violations {
-            match r.level {
-                Level::Error => by_sev.error += 1,
-                Level::Warning => by_sev.warning += 1,
-                Level::Info => by_sev.info += 1,
-                Level::Off => {} // off rules don't produce violations, but be explicit
+        if r.level != Level::Off && !r.violations.is_empty() {
+            let severity = severity_str(r.level);
+            let safe_rule_id = crate::sanitize::sanitize_terminal(&r.rule_id);
+            let safe_policy_url = r
+                .policy_url
+                .as_deref()
+                .map(crate::sanitize::sanitize_terminal);
+            for v in &r.violations {
+                match r.level {
+                    Level::Error => by_sev.error += 1,
+                    Level::Warning => by_sev.warning += 1,
+                    Level::Info => by_sev.info += 1,
+                    Level::Off => {} // off rules don't produce violations, but be explicit
+                }
+                // Per-VIOLATION fixability, not per-rule `r.is_fixable`: an agent
+                // acts on a single violation, and `fix_command` is documented as the
+                // argv to fix THIS violation. A rule with a fixer that skips this
+                // violation (an unconvertible stem) -- or an Unsafe-tier fixer a bare
+                // `alint fix` only suggests -- must not advertise a fix here, or an
+                // agent runs the command, the violation persists, and it loops.
+                if v.is_fixable {
+                    fixable_violations += 1;
+                }
+                let file = v.report_path().map(crate::slash_path_cow);
+                let line = v.report_line();
+                let column = v.report_column();
+                let human_message =
+                    crate::sanitize::sanitize_terminal_multiline(v.message.as_ref());
+                let agent_instruction = build_agent_instruction(
+                    severity,
+                    &human_message,
+                    file.as_deref(),
+                    line,
+                    column,
+                    v.is_fixable,
+                    &safe_rule_id,
+                    safe_policy_url.as_deref(),
+                );
+                violations.push(AgentViolation {
+                    rule_id: r.rule_id.as_ref(),
+                    severity,
+                    file,
+                    line,
+                    column,
+                    human_message,
+                    agent_instruction,
+                    fix_available: v.is_fixable,
+                    fix_command: v
+                        .is_fixable
+                        .then(|| vec!["fix", "--only", r.rule_id.as_ref()]),
+                    proposed_edit: crate::utf8_proposed_edits(v),
+                    policy_url: safe_policy_url.clone(),
+                });
             }
-            // Per-VIOLATION fixability, not per-rule `r.is_fixable`: an agent
-            // acts on a single violation, and `fix_command` is documented as the
-            // argv to fix THIS violation. A rule with a fixer that skips this
-            // violation (an unconvertible stem) -- or an Unsafe-tier fixer a bare
-            // `alint fix` only suggests -- must not advertise a fix here, or an
-            // agent runs the command, the violation persists, and it loops.
-            if v.is_fixable {
-                fixable_violations += 1;
-            }
-            violations.push(AgentViolation {
-                rule_id: r.rule_id.as_ref(),
-                severity: severity_str(r.level),
-                file: v.report_path().map(Path::to_string_lossy),
-                line: v.line,
-                column: v.column,
-                human_message: v.message.as_ref(),
-                agent_instruction: build_agent_instruction(r, v),
-                fix_available: v.is_fixable,
-                fix_command: v
-                    .is_fixable
-                    .then(|| vec!["fix", "--only", r.rule_id.as_ref()]),
-                proposed_edit: crate::utf8_proposed_edits(v),
-                policy_url: r.policy_url.as_deref(),
-            });
         }
         analysis_failures.extend(
             r.analysis_failures
@@ -171,10 +207,12 @@ pub fn write_agent(report: &Report, w: &mut dyn Write) -> std::io::Result<()> {
                 .map(|failure| AgentAnalysisFailure {
                     rule_id: r.rule_id.as_ref(),
                     kind: failure.kind.as_str(),
-                    file: failure.report_path().map(Path::to_string_lossy),
-                    line: failure.line,
-                    column: failure.column,
-                    human_message: failure.message.as_ref(),
+                    file: failure.report_path().map(crate::slash_path_cow),
+                    line: failure.report_line(),
+                    column: failure.report_column(),
+                    human_message: crate::sanitize::sanitize_terminal_multiline(
+                        failure.message.as_ref(),
+                    ),
                 }),
         );
     }
@@ -231,26 +269,41 @@ fn severity_str(level: Level) -> &'static str {
 ///   To resolve: this is a repository-level rule with no
 ///   specific file location; resolve the underlying invariant
 ///   the rule enforces."`
-fn build_agent_instruction(rule: &RuleResult, violation: &Violation) -> String {
-    let mut out = String::new();
-    out.push_str(severity_str(rule.level));
+#[allow(clippy::too_many_arguments)]
+fn build_agent_instruction(
+    severity: &str,
+    human_message: &str,
+    file: Option<&str>,
+    line: Option<usize>,
+    column: Option<usize>,
+    is_fixable: bool,
+    safe_rule_id: &str,
+    safe_policy_url: Option<&str>,
+) -> String {
+    let extra = file.map_or(112, |p| p.len() + 32)
+        + if is_fixable {
+            safe_rule_id.len() + 48
+        } else {
+            0
+        }
+        + safe_policy_url.map_or(0, |u| u.len() + 40);
+    let mut out = String::with_capacity(severity.len() + human_message.len() + 20 + extra);
+    out.push_str(severity);
     out.push_str(": ");
-    out.push_str(&violation.message);
+    out.push_str(human_message);
     if !out.ends_with('.') {
         out.push('.');
     }
 
     out.push_str(" To resolve: ");
-    match violation.report_path() {
+    match file {
         Some(path) => {
             out.push_str("edit ");
-            out.push_str(&path.display().to_string());
-            if let Some(line) = violation.line {
-                out.push(':');
-                out.push_str(&line.to_string());
-                if let Some(column) = violation.column {
-                    out.push(':');
-                    out.push_str(&column.to_string());
+            out.push_str(&crate::sanitize::sanitize_terminal(path));
+            if let Some(line) = line {
+                let _ = write!(out, ":{line}");
+                if let Some(column) = column {
+                    let _ = write!(out, ":{column}");
                 }
             }
         }
@@ -263,13 +316,13 @@ fn build_agent_instruction(rule: &RuleResult, violation: &Violation) -> String {
         }
     }
 
-    if violation.is_fixable {
+    if is_fixable {
         out.push_str(" (or run `alint fix --only ");
-        out.push_str(&rule.rule_id);
+        out.push_str(safe_rule_id);
         out.push_str("` to apply the auto-fix)");
     }
 
-    if let Some(url) = rule.policy_url.as_deref() {
+    if let Some(url) = safe_policy_url {
         out.push_str(". See ");
         out.push_str(url);
         out.push_str(" for the policy this rule enforces");
@@ -521,5 +574,107 @@ mod tests {
         assert_eq!(v["summary"]["total_violations"], 4);
         assert_eq!(v["summary"]["passing_rules"], 1);
         assert_eq!(v["summary"]["failing_rules"], 3);
+    }
+
+    #[test]
+    fn bidi_zero_width_and_esc_escaped_in_agent_messages_but_not_file_field() {
+        use alint_core::{AnalysisFailure, AnalysisFailureKind};
+
+        let raw_path = "a\x1b[31m\u{202E}\u{200B}\u{180E}Z.txt";
+        let raw_msg = format!("file is forbidden: {raw_path}");
+        let raw_url = "https://example.invalid/\u{202E}\u{200B}\x1b[31mpolicy";
+        let mut violation = Violation::new(raw_msg.clone()).with_path(PathBuf::from(raw_path));
+        violation.is_fixable = true;
+        let result = RuleResult {
+            rule_id: "no-\u{202E}txt".into(),
+            level: Level::Error,
+            policy_url: Some(raw_url.into()),
+            violations: vec![violation],
+            notes: Vec::new(),
+            is_fixable: true,
+            analysis_failures: vec![
+                AnalysisFailure::new(AnalysisFailureKind::ResourceParse, raw_msg)
+                    .with_path(PathBuf::from(raw_path)),
+            ],
+        };
+        let out = run(vec![result]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let viol = &v["violations"][0];
+        assert_eq!(viol["file"].as_str(), Some(raw_path));
+        for field in ["human_message", "agent_instruction", "policy_url"] {
+            let s = viol[field].as_str().unwrap();
+            for raw in ['\x1b', '\u{202E}', '\u{200B}', '\u{180E}'] {
+                assert!(
+                    !s.contains(raw),
+                    "raw U+{:04X} survived in agent.{field}: {s}",
+                    raw as u32
+                );
+            }
+            assert!(s.contains("\\x1b"), "missing ESC escape in {field}: {s}");
+            assert!(
+                s.contains("\\u{202e}"),
+                "missing bidi escape in {field}: {s}"
+            );
+            assert!(
+                s.contains("\\u{200b}"),
+                "missing zwsp escape in {field}: {s}"
+            );
+        }
+        assert!(
+            viol["human_message"]
+                .as_str()
+                .unwrap()
+                .contains("\\u{180e}"),
+            "missing mvs escape in human_message"
+        );
+        assert!(
+            viol["agent_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("no-\\u{202e}txt"),
+            "fix hint rule_id must be sanitized in agent_instruction"
+        );
+
+        let af = &v["analysis_failures"][0];
+        assert_eq!(af["file"].as_str(), Some(raw_path));
+        let af_msg = af["human_message"].as_str().unwrap();
+        assert!(!af_msg.contains('\x1b'));
+        assert!(!af_msg.contains('\u{202E}'));
+        assert!(af_msg.contains("\\x1b"));
+        assert!(af_msg.contains("\\u{202e}"));
+    }
+
+    #[test]
+    fn level_off_violations_are_skipped_and_excluded_from_counts() {
+        let results = vec![
+            RuleResult {
+                rule_id: "active".into(),
+                level: Level::Warning,
+                policy_url: None,
+                violations: vec![Violation::new("warn")],
+                notes: Vec::new(),
+                is_fixable: false,
+                analysis_failures: Vec::new(),
+            },
+            RuleResult {
+                rule_id: "disabled".into(),
+                level: Level::Off,
+                policy_url: None,
+                violations: vec![Violation::new("should not appear")],
+                notes: Vec::new(),
+                is_fixable: false,
+                analysis_failures: Vec::new(),
+            },
+        ];
+        let out = run(results);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["summary"]["total_violations"], 1);
+        assert_eq!(v["summary"]["by_severity"]["warning"], 1);
+        assert_eq!(v["summary"]["by_severity"]["error"], 0);
+        assert_eq!(v["summary"]["by_severity"]["info"], 0);
+        let violations = v["violations"].as_array().unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0]["rule_id"], "active");
     }
 }

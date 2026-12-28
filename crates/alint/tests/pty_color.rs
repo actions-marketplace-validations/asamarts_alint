@@ -80,6 +80,9 @@ fn color_auto_emits_ansi_when_stdout_is_a_tty() {
     let tmp = fixture_repo();
 
     let mut cmd = CommandBuilder::new(alint_bin);
+    for (name, value) in crate::hermetic::environment() {
+        cmd.env(name, value);
+    }
     cmd.arg("--color=auto");
     cmd.arg("check");
     cmd.arg(tmp.path());
@@ -87,8 +90,8 @@ fn color_auto_emits_ansi_when_stdout_is_a_tty() {
     // host environment skews the test.
     cmd.env_remove("NO_COLOR");
     cmd.env_remove("CLICOLOR_FORCE");
-    // alint's miette / anstream rely on TERM for some
-    // capability detection. Ensure we look like a real terminal.
+    // alint's anstream relies on TERM for some capability
+    // detection. Ensure we look like a real terminal.
     cmd.env("TERM", "xterm-256color");
     cmd.cwd(tmp.path() as &Path);
 
@@ -146,6 +149,9 @@ fn color_never_strips_ansi_even_on_a_tty() {
     let tmp = fixture_repo();
 
     let mut cmd = CommandBuilder::new(alint_bin);
+    for (name, value) in crate::hermetic::environment() {
+        cmd.env(name, value);
+    }
     cmd.arg("--color=never");
     cmd.arg("check");
     cmd.arg(tmp.path());

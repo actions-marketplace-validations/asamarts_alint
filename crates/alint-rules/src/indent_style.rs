@@ -118,16 +118,16 @@ impl PerFileRule for IndentStyleRule {
         if looks_binary(bytes) {
             return Ok(Vec::new());
         }
-        // The leading-indent scan inspects ASCII whitespace
-        // characters and uses `char_indices` to slice the prefix
-        // -- we keep the UTF-8 validation pass for parity with
-        // the rule-major path. Non-UTF-8 files silently skip.
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        // Decode lossily so non-UTF-8 text (e.g. Latin-1 source) is still
+        // checked for wrong indentation instead of silently passing; keep
+        // reindent fixability restricted to valid UTF-8 so `check` and `fix`
+        // agree.
+        let text = String::from_utf8_lossy(bytes);
+        let is_utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
+        let Some((line_no, reason, fixable)) = first_bad_line(&text, self.style, self.width) else {
             return Ok(Vec::new());
         };
-        let Some((line_no, reason, fixable)) = first_bad_line(text, self.style, self.width) else {
-            return Ok(Vec::new());
-        };
+        let fixable = fixable && is_utf8;
         let msg = self.message.clone().unwrap_or_else(|| match reason {
             BadReason::WrongChar => format!(
                 "line {line_no} indented with the wrong character (expected {})",
@@ -679,18 +679,8 @@ mod tests {
 
     fn eval_keys(yaml: &str, text: &str) -> Vec<Violation> {
         let rule = build(&spec_for(yaml)).unwrap();
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &alint_core::FileIndex::from_entries(Vec::new()),
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let index = alint_core::FileIndex::from_entries(Vec::new());
+        let ctx = Context::new(Path::new("/"), &index);
         rule.as_per_file()
             .unwrap()
             .evaluate_file(&ctx, Path::new("f.txt"), text.as_bytes())
@@ -749,6 +739,28 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_latin1_file_with_wrong_indent_is_flagged_and_marked_unfixable() {
+        let rule = build(&spec_for(FIX_YAML)).unwrap();
+        let index = alint_core::FileIndex::from_entries(Vec::new());
+        let ctx = Context::new(Path::new("/"), &index);
+        let vs = rule
+            .as_per_file()
+            .unwrap()
+            .evaluate_file(&ctx, Path::new("latin1.c"), b"/* caf\xe9 */\n\treturn 0;\n")
+            .unwrap();
+        assert_eq!(vs.len(), 1, "Latin-1 file with tabs must be flagged");
+        assert_eq!(vs[0].line, Some(2));
+        assert!(
+            vs[0]
+                .baseline_key
+                .as_deref()
+                .unwrap()
+                .starts_with(REINDENT_UNFIXABLE_PREFIX),
+            "non-UTF-8 file must not claim reindent fixability"
+        );
+    }
+
+    #[test]
     fn check_only_rule_leaves_the_finding_key_less() {
         // No fix declared -> no key -> the baseline fingerprint is unchanged.
         let v = eval_keys(
@@ -788,15 +800,7 @@ mod tests {
         use tempfile::TempDir;
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("f.rs"), "fn x() {\n\tlet a = 1;\n}\n").unwrap();
-        let ctx = FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: None,
-            process_environment: None,
-        };
+        let ctx = FixContext::new(tmp.path(), false);
         let outcome = reindent_fixer(Applicability::Safe)
             .apply(
                 &Violation::new("x")
@@ -823,15 +827,7 @@ mod tests {
         // line 1 = width-mismatch (UNFIXABLE, the reported first bad line); line 2
         // = pure-tab (would be converted without the guard).
         std::fs::write(tmp.path().join("f.rs"), "   a();\n\tb();\n").unwrap();
-        let ctx = FixContext {
-            root: tmp.path(),
-            dry_run: false,
-            fix_size_limit: None,
-            allow_out_of_root: false,
-            compose: None,
-            stage_ops: None,
-            process_environment: None,
-        };
+        let ctx = FixContext::new(tmp.path(), false);
         let outcome = reindent_fixer(Applicability::Safe)
             .apply(
                 &Violation::new("x")
@@ -860,18 +856,8 @@ mod tests {
         let flag = eval_keys(FIX_YAML, text);
         assert_eq!(flag.len(), 1, "{flag:?}");
         let out = reindent_pure_tabs(text, 4).unwrap();
-        let ctx = Context {
-            root: Path::new("/"),
-            index: &alint_core::FileIndex::from_entries(Vec::new()),
-            registry: None,
-            facts: None,
-            vars: None,
-            git_tracked: None,
-            git_blame: None,
-            analysis_time: None,
-            process_environment: None,
-            trace: None,
-        };
+        let index = alint_core::FileIndex::from_entries(Vec::new());
+        let ctx = Context::new(Path::new("/"), &index);
         let after = rule
             .as_per_file()
             .unwrap()

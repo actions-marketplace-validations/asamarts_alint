@@ -51,10 +51,9 @@ fn build_engine(
         .with_facts(config.facts.clone())
         .with_vars(config.vars.clone())
         .with_fix_size_limit(config.fix_size_limit);
-    let walk_opts = WalkOptions {
-        respect_gitignore: config.respect_gitignore,
-        extra_ignores: config.ignore.clone(),
-    };
+    let walk_opts = support::walk_options()
+        .with_respect_gitignore(config.respect_gitignore)
+        .with_extra_ignores(config.ignore.clone());
     (engine, walk_opts)
 }
 
@@ -91,7 +90,7 @@ fn tempdir() -> tempfile::TempDir {
 }
 
 fn tree_from(yaml: &str) -> TreeSpec {
-    yaml_serde::from_str(yaml).unwrap()
+    alint_core::yaml::from_str(yaml).unwrap()
 }
 
 fn violation_count(report: &Report, rule_id: &str) -> usize {

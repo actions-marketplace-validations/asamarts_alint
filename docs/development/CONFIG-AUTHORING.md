@@ -513,8 +513,8 @@ each `examples/*/README.md` for the gap catalogue feeding it.)
 
 `json_path_matches`, `yaml_path_matches`, and `toml_path_matches` apply
 their `matches:` regex to the *string representation* of the matched
-value. The implementation requires the underlying `serde_json::Value` /
-`serde_yaml::Value` / `toml::Value` to be a string variant. Against a
+value. The implementation requires the underlying JSON, YAML or TOML
+value to be a string. Against a
 bool field (e.g. `[package].publish`, `compilerOptions.strict`,
 `engineStrict`), the rule fires this runtime error on **every match**:
 
@@ -548,7 +548,7 @@ configs** before next.js's case study made the pattern explicit.
 ```
 
 `*_path_equals` deserialises the right-hand side into a generic
-`serde_yaml::Value` and compares with `==`, so it transparently handles
+YAML value and compares with `==`, so it transparently handles
 booleans, numbers, null, arrays, and objects in addition to strings.
 
 **Right (either-of-many bools — `*_path_equals` only matches one literal,
@@ -632,9 +632,12 @@ locally doesn't show up in `git status`).
 
 The `ignore` crate that powers the walker honours `.gitignore` by
 default, so `file_exists` reports "no match" against a file that's on
-disk *and* in `git ls-files` output. Worse: `git_tracked_only: true`
-does NOT help — the engine pre-filters from the walker's emit set, so
-a file the walker never sees can't be intersected back in.
+disk *and* in `git ls-files` output. Before v0.23, `git_tracked_only:
+true` did not help either: the engine built the tracked view from the
+walker's emit set, so a file the walker never saw couldn't be
+intersected back in (#503). From v0.23 the tracked view adds back each
+tracked path that only an ignore file hid, so option D below works. The
+config's `ignore:` still excludes what it lists.
 
 **Wrong:**
 ```yaml
@@ -662,6 +665,22 @@ rules:
     paths: .bazelversion
     level: error
 ```
+
+**Right (option D: `git_tracked_only: true`, v0.23+):**
+```yaml
+- id: bazel-version-pinned
+  kind: file_exists
+  paths: .bazelversion
+  git_tracked_only: true     # ← sees tracked-and-ignored files from v0.23
+  level: error
+```
+
+Option D asks a stricter question, "is it committed?", which is usually
+what a pin check means. Outside a git repository the rule reports an
+analysis failure. It also still honours the config's `ignore:`, where
+option A's literal-path check does not: under `ignore: ["gen/**"]`, a
+tracked `gen/c.log` passes with `respect_gitignore: false` and stays
+missing with `git_tracked_only: true` alone.
 
 **Right (option C — shell out for the existence check):**
 ```yaml
@@ -693,6 +712,8 @@ Regression-locked by
 `crates/alint-e2e/scenarios/check/git/file_exists_per_rule_respect_gitignore_finds_tracked_and_ignored.yml`
 (positive direction) and the matching `_misses_*` companion (negative
 direction — proves the workspace-default behaviour without the override).
+Option D is locked by
+`crates/alint-e2e/scenarios/check/git/git_tracked_only_file_exists_finds_force_added.yml`.
 
 ### 19. `file_exists` with `root_only: true` silently no-matches multi-component literal paths
 
@@ -807,12 +828,11 @@ identical semantic value).
 ### 21. `yaml_path_*` rules error on multi-document YAML files
 
 `yaml_path_equals` and the `yaml_path_*` family parse the YAML body
-through `yaml_serde::from_str::<serde_json::Value>()`, which rejects
-streams containing more than one `---`-separated document. Files that
-contain multi-doc streams (k8s manifests bundled together, release-notes
-stitched into one file, helm-chart-rendered output) trip a runtime
-"more than one document is not supported" error rather than a clean rule
-verdict.
+as a single document, which rejects streams containing more than one
+`---`-separated document. Files that contain multi-doc streams (k8s
+manifests bundled together, release-notes stitched into one file,
+helm-chart-rendered output) trip a runtime "more than one document in
+stream" analysis failure rather than a clean rule verdict.
 
 **Wrong (rule fires runtime error on multi-doc files):**
 <!-- alint:ignore-example -->
@@ -1055,9 +1075,9 @@ Before merging a PR that adds or modifies an `.alint.yml`:
       match must equal X". For "any element of array contains X", use
       `file_content_matches` (or wait for `*_path_contains`).
 - [ ] No `file_exists` rule references a tracked-but-gitignored file
-      without either `respect_gitignore: false` (workspace-level) or
-      a `command:` shellout. `git_tracked_only: true` does not help
-      — the walker pre-filters.
+      without `respect_gitignore: false`, `git_tracked_only: true`
+      (v0.23+) or a `command:` shellout. Before v0.23,
+      `git_tracked_only: true` did not help: the walker pre-filtered.
 - [ ] `root_only: true` is only set when every entry in `paths:` is a
       single-segment literal at the repo root (no `dir/file` literals).
 
@@ -1092,8 +1112,9 @@ catch:
   "any element matches" to "every element must match", firing on every
   element that doesn't.
 - **#18** — a tracked-but-`.gitignore`'d file is invisible to the
-  walker by default; `file_exists` reports "no match" silently, and
-  `git_tracked_only: true` doesn't help because the walker pre-filters.
+  walker by default; `file_exists` reports "no match" silently. Before
+  v0.23, `git_tracked_only: true` didn't help either, because the
+  walker pre-filtered.
 - **#19** — `file_exists` with `root_only: true` silently no-matches
   every multi-component literal in `paths:`; the user sees a generic
   "file does not exist" error, not the configuration mistake.
@@ -1173,9 +1194,22 @@ The JSON shape is stable:
   "valid": true,
   "rule_count": 70,
   "config_path": "examples/clap-rs-clap/.alint.yml",
-  "error": null
+  "config_version": 1,
+  "error": null,
+  "warnings": []
 }
 ```
+
+`config_version` (v0.23) is the loaded config's `version:`; an invalid config's envelope has no
+`config_version` and no `warnings`.
+
+**v2 (experimental).** A `version: 2` config validates like any other, with `"config_version": 2`
+and the experimental warning as the first entry of `warnings`. The human output prints the warning
+on stderr and ends the success line with `(config version 2, experimental)`. Version 2's syntax
+may change in any release until one declares it stable.
+[Version 2 (experimental)](../site/configuration/version-2.md) describes what a version 2 config
+adds (named selectors and relations, aliases on `extends:` entries), what the loader checks of
+it, and its limits in this release.
 
 Use this in a pre-commit hook to fail-fast on the way in, or wire it
 into your editor's LSP runner to surface errors without paying for the
@@ -1197,7 +1231,7 @@ the schema-level pitfalls above at keystroke time — before you ever run
 To opt in, drop a one-line directive at the top of your `.alint.yml`:
 
 ```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/asamarts/alint/main/schemas/v1/config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/main/schemas/v1/config.json
 version: 1
 extends:
   - alint://bundled/oss-baseline@v1
@@ -1206,6 +1240,24 @@ extends:
 
 All 20 case studies under `examples/*/.alint.yml` ship with this line
 as a working reference.
+
+A `version: 2` config (experimental) needs the draft version 2 schema,
+[`schemas/v2/config.json`](../../schemas/v2/config.json), instead. Its `$id` names the release
+that ships it, and the version 1 schema refuses a version 2 config, so a version 2 file names the
+draft in its own modeline:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/zeropier/alint/v0.24.0/schemas/v2/config.json
+version: 2
+selectors:
+  docs: { paths: "docs/**/*.md" }
+rules: []
+```
+
+The draft checks what the loader checks of one file; names that resolve, cycles and the relation
+plan stay the loader's. The
+[version 2 page](../site/configuration/version-2.md#editor-support-the-draft-schema) lists what it
+cannot check.
 
 ### What the schema catches at edit time
 

@@ -15,11 +15,32 @@ use std::path::Path;
 
 use alint_core::{Context, FileEntry, FileIndex, RuleSpec};
 
+/// The environment of a test's own `git` commands: no system or global
+/// configuration file and no global excludes or attributes file
+/// (`$XDG_CONFIG_HOME/git/ignore`, which `GIT_CONFIG_GLOBAL` does not cover;
+/// a path below the null device reads as no file), so a test's repository
+/// does not depend on the Git setup of the machine it runs on.
+pub const HERMETIC_GIT: [(&str, &str); 3] = {
+    const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
+        ("XDG_CONFIG_HOME", NULL_DEVICE),
+    ]
+};
+
+/// The walk options of a test: without the user's global excludes file, which
+/// would leave out the files a test wrote on a machine whose global excludes
+/// list them.
+pub fn walk_options() -> alint_core::WalkOptions {
+    alint_core::WalkOptions::default().with_global_git_excludes(false)
+}
+
 /// Parse a `RuleSpec` from a YAML literal. Panics on parse
 /// errors with a clear message - tests are expected to feed
 /// it well-formed input.
 pub fn spec_yaml(yaml: &str) -> RuleSpec {
-    yaml_serde::from_str(yaml)
+    alint_core::yaml::from_str(yaml)
         .unwrap_or_else(|e| panic!("invalid spec yaml: {e}\n=== input ===\n{yaml}"))
 }
 
@@ -61,18 +82,7 @@ pub fn index_with_dirs(entries: &[(&str, bool)]) -> FileIndex {
 /// or `Path::new("/fake")` when the rule doesn't read the
 /// filesystem) and the previously-built `FileIndex`.
 pub fn ctx<'a>(root: &'a Path, idx: &'a FileIndex) -> Context<'a> {
-    Context {
-        root,
-        index: idx,
-        registry: None,
-        facts: None,
-        vars: None,
-        git_tracked: None,
-        git_blame: None,
-        analysis_time: None,
-        process_environment: None,
-        trace: None,
-    }
+    Context::new(root, idx)
 }
 
 /// A tempdir + matching `FileIndex` populated with files whose

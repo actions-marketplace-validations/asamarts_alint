@@ -93,14 +93,34 @@ impl Rule for MarkdownLinksResolveRule {
     }
 
     fn scope_matches_any(&self, index: &alint_core::FileIndex) -> bool {
-        index
-            .files()
+        self.scope
+            .candidate_files(index)
             .any(|entry| self.scope.matches(&entry.path, index))
+    }
+
+    fn visit_sensitive_paths(
+        &self,
+        explicit: bool,
+        ctx: &Context<'_>,
+        visit: &mut dyn FnMut(&Path),
+    ) {
+        let manifest_sensitive = self.scope.sensitive_manifest_sources().next().is_some();
+        for path in self.scope.sensitive_manifest_sources() {
+            visit(path);
+        }
+        if !explicit && !manifest_sensitive {
+            return;
+        }
+        for entry in self.scope.candidate_files(ctx.index) {
+            if self.scope.matches(&entry.path, ctx.index) {
+                visit(&entry.path);
+            }
+        }
     }
 
     fn evaluate(&self, ctx: &Context<'_>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        for entry in ctx.index.files() {
+        for entry in self.scope.candidate_files(ctx.index) {
             if !self.scope.matches(&entry.path, ctx.index) {
                 continue;
             }
@@ -233,7 +253,7 @@ impl MarkdownLinksResolveRule {
             None
         } else {
             Some(format!(
-                "Markdown link `{raw_target}` resolves to `{}` but no file or directory exists",
+                "Markdown link `{raw_target}` resolves to `{}`, which is missing or ignored",
                 crate::slash(&resolved)
             ))
         }
@@ -323,9 +343,18 @@ pub(crate) fn rendered_route_exists(ctx: &Context<'_>, mapped: &Path) -> bool {
     if mapped.as_os_str().is_empty() || ctx.index.contains_path(mapped) {
         return true;
     }
-    if mapped.extension().is_none() {
-        let mut markdown = mapped.to_path_buf();
-        markdown.set_extension("md");
+    let has_md_ext = mapped
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdx")
+        });
+    if !has_md_ext {
+        let mut os = mapped.as_os_str().to_os_string();
+        os.push(".md");
+        let markdown = PathBuf::from(os);
         if ctx.index.contains_file(&markdown) {
             return true;
         }
@@ -834,5 +863,15 @@ mod tests {
             (bom.links[0].line, bom.links[0].column),
             (plain.links[0].line, plain.links[0].column)
         );
+    }
+
+    #[test]
+    fn dotted_extensionless_doc_link_resolves_to_md() {
+        let (tmp, idx) = tempdir_with_files(&[
+            ("README.md", b"[release](/docs/v1.2)\n"),
+            ("docs/v1.2.md", b"# v1.2\n"),
+        ]);
+        let rule = build(&spec("root: { url_prefix: /docs/, dir: docs }\n")).unwrap();
+        assert!(rule.evaluate(&ctx(tmp.path(), &idx)).unwrap().is_empty());
     }
 }

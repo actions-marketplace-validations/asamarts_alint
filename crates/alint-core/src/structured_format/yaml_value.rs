@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 /// Parse YAML into the family's `serde_json::Value` tree, with two YAML-specific
-/// adaptations a plain `yaml_serde -> serde_json::Value` deserialize lacks:
+/// adaptations a plain YAML `-> serde_json::Value` deserialize lacks:
 ///
 /// - **Merge keys** (YAML 1.1 `<<: *base` / `<<: [*a, *b]`) are APPLIED: the
 ///   merged mapping's keys join the enclosing mapping, explicit keys win, and in
@@ -24,21 +24,24 @@ use serde_json::Value;
 /// `serde_json::Value`'s own visitor, keys are read as strings the same way, and a
 /// duplicate key keeps its last value -- which a test pins on untagged documents.
 pub(super) fn yaml_to_value(text: &str) -> std::result::Result<Value, String> {
-    use serde::de::DeserializeSeed as _;
-    YamlJson { src: text }
-        .deserialize(yaml_serde::Deserializer::from_str(text))
-        .map_err(|e| e.to_string())
+    crate::yaml_backend::json_tree(text).map_err(|e| e.to_string())
 }
 
 /// The [`yaml_to_value`] seed / visitor: builds a `serde_json::Value`, applying
-/// merge keys and stripping custom tags (which `yaml_serde` surfaces as an
+/// merge keys and stripping custom tags (which the parser surfaces as an
 /// enum: variant = tag, newtype payload = the tagged node). Carries the source
 /// text so a key can tell a PLAIN `<<` (a merge key) from a quoted `"<<"` / `'<<'`
 /// (an ordinary string key, per YAML 1.1: the merge type is resolved only from
 /// the plain scalar).
 #[derive(Clone, Copy)]
-struct YamlJson<'t> {
+pub(crate) struct YamlJson<'t> {
     src: &'t str,
+}
+
+/// The [`yaml_to_value`] seed for `text`, which every parser of
+/// [`crate::yaml_backend`] runs.
+pub(crate) fn json_seed(text: &str) -> YamlJson<'_> {
+    YamlJson { src: text }
 }
 
 impl<'de> serde::de::DeserializeSeed<'de> for YamlJson<'_> {
@@ -72,19 +75,14 @@ impl<'de> serde::de::Visitor<'de> for YamlKey<'_> {
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a string key")
     }
-    /// `yaml_serde` lends a scalar straight out of the source text whenever its
-    /// value equals its source span -- always for a single-line plain scalar, and
-    /// for a quoted one minus its quotes. So a borrowed `<<` NOT preceded by a
+    /// The parser (ayaml's compat layer, as `yaml_serde` before it) lends a
+    /// scalar straight out of the source text whenever its value equals its
+    /// source span -- always for a single-line plain scalar, and for a quoted
+    /// one minus its quotes. So a borrowed `<<` NOT preceded by a
     /// quote is the plain merge key; anything else (quoted, escaped, block
     /// scalar -- the owned-string paths below) is an ordinary `"<<"` key.
     fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Key, E> {
-        let merge = v == "<<" && {
-            let src = self.src.as_bytes();
-            (v.as_ptr() as usize)
-                .checked_sub(src.as_ptr() as usize)
-                .filter(|&off| off + v.len() <= src.len())
-                .is_some_and(|off| off == 0 || !matches!(src[off - 1], b'"' | b'\''))
-        };
+        let merge = v == "<<" && is_yaml_merge_key(self.src.as_bytes(), v);
         Ok(Key {
             text: v.to_owned(),
             merge,
@@ -154,10 +152,12 @@ impl<'de> serde::de::Visitor<'de> for YamlJson<'_> {
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut out = serde_json::Map::new();
-        // The value of a PLAIN `<<` key whose value is a mapping (or a sequence
-        // of them), applied after the explicit keys. A quoted `"<<"` key, or a
-        // `<<` whose value is anything else, stays an ordinary key.
-        let mut merge = None;
+        // Values of PLAIN (or explicit `!!merge`) `<<` keys whose values are
+        // mappings (or sequences of them), applied after explicit keys. Collect
+        // every merge key rather than letting a later `<<:` overwrite earlier
+        // ones; a quoted `"<<"` key without `!!merge`, or a `<<` whose value is
+        // not mergeable, stays an ordinary key.
+        let mut merges: Vec<Value> = Vec::new();
         while let Some(key) = map.next_key_seed(YamlKey { src: self.src })? {
             let value = map.next_value_seed(self)?;
             let mergeable = match &value {
@@ -166,14 +166,16 @@ impl<'de> serde::de::Visitor<'de> for YamlJson<'_> {
                 _ => false,
             };
             if key.merge && mergeable {
-                merge = Some(value);
+                merges.push(value);
             } else {
                 out.insert(key.text, value);
             }
         }
-        // Apply the merge key. The merged values were built by this same visitor,
-        // so their own merges are already resolved (nested merges compose).
-        if let Some(merge) = merge {
+        // Apply merge keys after explicit keys. When multiple `<<:` keys appear
+        // in one mapping, later merge keys win over earlier ones (matching YAML
+        // duplicate-key precedence) while retaining keys from every source;
+        // within a single sequence `<<: [*a, *b]`, earlier items win over later.
+        for merge in merges.into_iter().rev() {
             let sources = match merge {
                 Value::Array(items) => items,
                 single => vec![single],
@@ -193,6 +195,81 @@ impl<'de> serde::de::Visitor<'de> for YamlJson<'_> {
         // A custom tag: drop it (the variant name) and keep the tagged node.
         let (_tag, variant) = data.variant::<serde::de::IgnoredAny>()?;
         variant.newtype_variant_seed(self)
+    }
+}
+
+/// Inspect the YAML node properties (tags `!..` and anchors `&..`, possibly
+/// spanning preceding property-only lines) right before a borrowed `<<` key:
+/// - Explicit `!!merge` / `!<tag:yaml.org,2002:merge>` -> merge key (even when
+///   quoted, e.g. `!!merge "<<"`, matching `duplicate_keys.rs`).
+/// - Any other explicit tag (`!!str`, `!`, `!custom`, including `!!str &k <<`
+///   and multiline `!!str\n  <<`) -> literal string key, NOT a merge.
+/// - No explicit tag -> merge key iff unquoted (plain scalar).
+fn is_yaml_merge_key(src: &[u8], borrowed: &str) -> bool {
+    let Some(off) = (borrowed.as_ptr() as usize)
+        .checked_sub(src.as_ptr() as usize)
+        .filter(|&off| off + borrowed.len() <= src.len())
+    else {
+        return false;
+    };
+    let quoted = off > 0 && matches!(src[off - 1], b'"' | b'\'');
+    let prop_end = if quoted { off - 1 } else { off };
+    let mut cursor = prop_end;
+    let mut explicit_tag: Option<&[u8]> = None;
+    loop {
+        // Skip whitespace and YAML `# ...` comments on preceding lines.
+        let skipped = skip_yaml_ws_and_comments_backwards(src, cursor);
+        if skipped == 0 {
+            break;
+        }
+        // Scan backwards across the preceding non-whitespace/non-flow token.
+        let tok_end = skipped;
+        let mut tok_start = tok_end;
+        while tok_start > 0
+            && !matches!(
+                src[tok_start - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b',' | b'['
+            )
+        {
+            tok_start -= 1;
+        }
+        let tok = &src[tok_start..tok_end];
+        if tok.starts_with(b"!") {
+            explicit_tag = Some(tok);
+            cursor = tok_start;
+        } else if tok.starts_with(b"&") {
+            // Anchor property (`&k`): keep scanning left for a preceding tag.
+            cursor = tok_start;
+        } else {
+            break;
+        }
+    }
+    match explicit_tag {
+        Some(tag) => tag == b"!!merge" || tag == b"!<tag:yaml.org,2002:merge>",
+        None => !quoted,
+    }
+}
+
+fn skip_yaml_ws_and_comments_backwards(src: &[u8], mut pos: usize) -> usize {
+    loop {
+        while pos > 0 && matches!(src[pos - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            pos -= 1;
+        }
+        // Check if `pos` sits at the end of a `# ...` comment on its line.
+        let line_start = src[..pos]
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
+            .map_or(0, |i| i + 1);
+        let line = &src[line_start..pos];
+        if let Some(hash) = line
+            .iter()
+            .position(|&b| b == b'#')
+            .filter(|&i| i == 0 || matches!(line[i - 1], b' ' | b'\t'))
+        {
+            pos = line_start + hash;
+            continue;
+        }
+        return pos;
     }
 }
 
@@ -299,7 +376,7 @@ mod tests {
     fn yaml_conversion_matches_the_plain_serde_path_on_untagged_documents() {
         // The tag/merge-aware conversion must not change anything else: on
         // documents without tags or merge keys it equals a plain
-        // `yaml_serde -> serde_json::Value` deserialize, value for value.
+        // YAML `-> serde_json::Value` deserialize, value for value.
         let docs = [
             "a: 1\nb: -2\nc: 1.5\nd: 18446744073709551615\ne: .inf\nf: .nan\ng: ~\nh: true\n",
             "a: 'q'\nb: \"x\\ty\"\nc: yes\nd: 0x1F\ne: 2002-12-14\nf: 1e3\n",
@@ -312,8 +389,31 @@ mod tests {
             "s: |\n  multi\n  line\nf: >-\n  folded\n  text\n",
         ];
         for doc in docs {
-            let plain = yaml_serde::from_str::<serde_json::Value>(doc).map_err(|e| e.to_string());
+            let plain = crate::yaml::from_str::<serde_json::Value>(doc).map_err(|e| e.to_string());
             assert_eq!(Format::Yaml.parse(doc), plain, "diverged on {doc:?}");
         }
+    }
+
+    #[test]
+    fn yaml_merge_key_respects_tags_anchors_multiline_and_multiple_merges() {
+        // Explicit `!!str` (with anchor or across lines) disables merge semantics.
+        for doc in [
+            "base: &b {x: 1}\nd:\n  !!str &k <<: *b\n",
+            "base: &b {x: 1}\nd:\n  !!str\n  <<: *b\n",
+            "base: &b {x: 1}\nd:\n  !!str # comment\n  <<: *b\n",
+        ] {
+            let v = Format::Yaml.parse(doc).unwrap();
+            assert_eq!(v["d"], json!({"<<": {"x": 1}}), "{doc:?}");
+        }
+        // Explicit `!!merge` enables merge even on quoted `"<<"`.
+        let v = Format::Yaml
+            .parse("base: &b {x: 1}\nd:\n  !!merge \"<<\": *b\n  y: 2\n")
+            .unwrap();
+        assert_eq!(v["d"], json!({"x": 1, "y": 2}));
+        // Multiple `<<:` keys in one mapping merge ALL sources rather than dropping earlier ones.
+        let v = Format::Yaml
+            .parse("a: &a {x: 1, shared: from_a}\nb: &b {y: 2, shared: from_b}\nc:\n  <<: *a\n  <<: *b\n")
+            .unwrap();
+        assert_eq!(v["c"], json!({"x": 1, "y": 2, "shared": "from_b"}));
     }
 }

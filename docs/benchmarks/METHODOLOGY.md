@@ -316,7 +316,13 @@ At release, `bench-record.yml` runs three more checks on the tagged commit:
 - **`micro-det` job** (GitHub-hosted, in parallel): the full criterion suite
   in instructions, vs the previous release (+3% per gated bench) and the
   anchor (+10%). A regression fails the job; the results PR's checklist
-  requires it to be green.
+  requires it to be green. One narrow exception: the results PR may merge
+  with this job red only when every regression it reports is already fixed
+  on `main` by a merged pull request, and the PR body names that pull
+  request and lists each reported benchmark with its delta. The fix then
+  ships in the next release. v0.21.0's record (#424) merged this way:
+  `cross_file/for_each_dir` was +3.05% (100) and +3.14% (1000) over v0.20.1,
+  already fixed by #422. See [`RELEASING.md`](../../RELEASING.md).
 - **Same-session micro A/B** (report-only): the previous release's criterion
   suite runs first on the bench host as baseline `prev`, then the new
   ref's with `--baseline-lenient prev`, so the PR shows each benchmark's
@@ -340,7 +346,13 @@ micro-det` makes the micro suite deterministic:
    per-iteration `__inv_measure` frame and the rayon jobs it dispatches.
    `(Ir(K) - Ir(1)) / (K - 1)` is the exact steady-state instruction count
    of one iteration on every thread, with setup and first-call warm-up
-   excluded.
+   excluded. K is 6 by default, 1001 for tiny benches, 2 for heavy ones and
+   51 for `fix_throughput/trim_trailing_whitespace`, which writes a fresh
+   tree of real files every iteration: at K = 6 one build of its `/100`
+   case spanned 3.3% between runs, enough to fail a +3% gate on noise. Each
+   run's `TMPDIR` sits under a scratch directory whose name has the same
+   length for every run (`job-00007`), because the length of the path those
+   files sit under moved the same count by up to 0.9%.
 3. Head is compared with base (and the anchor). The gate covers every
    benchmark whose count is stable: in calibration (two full runs of v0.19.0
    and v0.20.0) 56+ benchmarks moved under 1% between identical runs. Two
